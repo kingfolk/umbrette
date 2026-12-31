@@ -1,6 +1,7 @@
 // umbrette command line: imports TPC-H columns, runs Q6 and measures it.
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -192,11 +193,62 @@ void bench(const TableView<Lineitem>& table, int repeats) {
   }
 }
 
+/// The date before which about `share` of the rows were shipped.
+Date shipdateQuantile(const TableView<Lineitem>& table, double share) {
+  std::vector<uint64_t> histogram(Lineitem::shipdate.max + 1u);
+  const uint16_t* days = table.data(Lineitem::shipdate);
+  for (uint64_t i = 0; i < table.rows(); ++i) ++histogram[days[i]];
+  const auto target = static_cast<uint64_t>(share * static_cast<double>(table.rows()));
+  uint64_t rows = 0, day = 0;
+  while (day < histogram.size() && rows < target) rows += histogram[day++];
+  return {day};
+}
+
+/// Times every strategy at rising selectivity and prints CSV with ns per row, best of `repeats`.
+///   1 predicate:  only the date range restricts; the other two predicates always hold and fold away
+///   3 predicates: each keeps about the cube root of the target, which is hardest to predict
+void selectivity(const TableView<Lineitem>& table, int repeats) {
+  Compiler compiler;
+  std::println("predicates,selectivity,A,B,B',C");
+  for (int predicates : {1, 3}) {
+    for (double target : {.01, .02, .05, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, .98}) {
+      Q6Params q{.from = {0}, .discountLo = {0}, .discountHi = {10}, .quantity = {51}};
+      double date = target;
+      if (predicates == 3) {
+        if (target > .85) continue; // the discount alone removes one row in eleven
+        const double each = std::cbrt(target);
+        const auto discounts = static_cast<uint64_t>(std::clamp(std::lround(each * 11), 1l, 10l));
+        const auto quantities = static_cast<uint64_t>(std::clamp(std::lround(each * 50), 1l, 49l));
+        q.discountHi = {discounts - 1};
+        q.quantity = {quantities + 1};
+        date = std::min(.98, target / (static_cast<double>(discounts) / 11 * static_cast<double>(quantities) / 50));
+      }
+      q.to = shipdateQuantile(table, date);
+      const Q6State want = q6Reference(table, q);
+      std::vector<Pipeline<Lineitem, Q6State>> pipelines;
+      for (Strategy s : kStrategies) pipelines.push_back(compileQ6(compiler, table.rows(), s, q));
+      std::vector<uint64_t> best(pipelines.size(), ~0ull);
+      for (int i = 0; i < repeats; ++i) {
+        for (size_t s = 0; s < pipelines.size(); ++s) {
+          const uint64_t start = nowNs();
+          const Q6State got = runQ6(pipelines[s], table);
+          best[s] = std::min(best[s], nowNs() - start);
+          if (got != want) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
+        }
+      }
+      std::print("{},{:.4f}", predicates, static_cast<double>(want.rows.raw) / static_cast<double>(table.rows()));
+      for (uint64_t ns : best) std::print(",{:.3f}", static_cast<double>(ns) / static_cast<double>(table.rows()));
+      std::println("");
+    }
+  }
+}
+
 int usage() {
   std::println(stderr, "usage: umbrette import <dir>          read integer CSV from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette q6 <dir>              run Q6 with generated code\n"
                        "       umbrette sweep <dir>           run Q6 with every TPC-H parameter set\n"
                        "       umbrette bench <dir> [runs]    measure compilation and execution\n"
+                       "       umbrette selectivity <dir> [runs]  time all strategies from 1% to 98% matching rows\n"
                        "       umbrette cold                  time the first compilation of the process, in ns\n"
                        "       umbrette dump [strategy 0-3]   print IR and machine code as assembler input");
   return 2;
@@ -214,7 +266,9 @@ int main(int argc, char** argv) try {
   if (args[0] == "import") return importCsv<Lineitem>(args[1]), 0;
   const MappedTable<Lineitem> table(args[1]);
   if (args[0] == "sweep") return sweep(table.view()), 0;
-  if (args[0] == "bench") return bench(table.view(), args.size() > 2 ? std::max(1, std::atoi(argv[3])) : 31), 0;
+  const int runs = args.size() > 2 ? std::max(1, std::atoi(argv[3])) : 31;
+  if (args[0] == "bench") return bench(table.view(), runs), 0;
+  if (args[0] == "selectivity") return selectivity(table.view(), runs), 0;
   if (args[0] != "q6") return usage();
   Compiler compiler;
   std::println("{}", show(runQ6(compileQ6(compiler, table.view().rows(), Strategy::Branchless, {}), table.view())));

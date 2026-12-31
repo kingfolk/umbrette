@@ -1,12 +1,16 @@
 // Unit and differential tests. No framework: CHECK counts failures, main reports them.
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <print>
 #include <random>
 #include <source_location>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "queries/q1.h"
+#include "queries/q3.h"
 #include "queries/q6.h"
 
 using namespace umb;
@@ -47,6 +51,10 @@ static_assert(std::same_as<decltype(std::declval<Val<Dec<2>>>() * std::declval<V
 static_assert(Accumulates<Ref<Dec<4>>, Val<Dec<4>>> && !Accumulates<Ref<Dec<4>>, Val<Dec<2>>>);
 static_assert(Counts<Ref<Count>> && !Counts<Ref<Dec<4>>>);
 
+template <class S, class K> concept LooksUp = requires(S s, K k) { s.lookup(&Q3State::orders, k); };
+static_assert(LooksUp<Scan<Orders, Q3State>, Val<Key<Orders>>>);
+static_assert(!LooksUp<Scan<Orders, Q3State>, Val<Key<Customer>>>, "keys of different tables do not join");
+
 static_assert(std::same_as<decltype(0.05_dec), Dec<2>> && (0.05_dec).raw == 5 && (24_dec).raw == 24);
 static_assert(date(1992, 1, 1).raw == 0 && date(1994, 1, 1).raw == 731 && date(1998, 12, 31).raw == 2556);
 
@@ -75,7 +83,7 @@ struct WideData {
 struct LineitemData {
   std::vector<uint16_t> shipdate;
   std::vector<uint8_t> discount, quantity, tax, returnflag, linestatus;
-  std::vector<uint32_t> price;
+  std::vector<uint32_t> price, orderkey;
   LineitemData(size_t rows, uint64_t seed) {
     std::mt19937_64 rng(seed);
     const auto pick = [&](const auto& c) { return static_cast<decltype(c.min)>(c.min + rng() % (uint64_t{c.max} - c.min + 1)); };
@@ -87,11 +95,12 @@ struct LineitemData {
       tax.push_back(pick(Lineitem::tax));
       returnflag.push_back(pick(Lineitem::returnflag));
       linestatus.push_back(pick(Lineitem::linestatus));
+      orderkey.push_back(pick(Lineitem::orderkey));
     }
   }
   TableView<Lineitem> view() const {
     return TableView<Lineitem>::check({shipdate.data(), discount.data(), quantity.data(), price.data(), tax.data(),
-                                       returnflag.data(), linestatus.data()}, shipdate.size());
+                                       returnflag.data(), linestatus.data(), orderkey.data()}, shipdate.size());
   }
 };
 
@@ -155,7 +164,7 @@ void testQ6Edges(Strategy strategy) {
   for (size_t rows : {0, 1, 2, 3, 65535, 65536, 65537, 200000}) {
     const LineitemData data(rows, rows);
     const auto pipeline = compiler.compile<Lineitem, Q6State>(rows, strategy, [](auto s) { planQ6(s, {}); });
-    Q6State state{{99}, {99}}; // run() must reset it
+    Q6State state;
     check(pipeline.run(data.view(), state) == Status::Ok && state == q6Reference(data.view(), {}), std::format("{} rows", rows));
     check(q6Baseline(data.view(), {}) == state && q6ShortCircuit(data.view(), {}) == state &&
               q6Neon(data.view(), {}) == state, "C++ variants agree");
@@ -339,16 +348,19 @@ void testOverflow(Strategy strategy) {
   };
   const uint32_t m = UINT32_MAX;
   const auto pipeline = compiler.compile<Wide, WideState>(100'000, strategy, plan);
-  WideState state;
-  check(pipeline.run(WideData({m}, {m}).view(), state) == Status::Ok && state.sum.raw == uint64_t{m} * m, "largest product fits");
+  const auto run = [](const auto& p, const WideData& data) {
+    WideState state;
+    return p.run(data.view(), state) == Status::Ok ? std::optional(state.sum.raw) : std::nullopt;
+  };
+  check(run(pipeline, WideData({m}, {m})) == uint64_t{m} * m, "largest product fits");
   // m*m + 2m = 2^64 - 1, the largest representable sum
-  check(pipeline.run(WideData({m, m}, {m, 2}).view(), state) == Status::Ok && state.sum.raw == ~0ull, "largest sum fits");
-  check(pipeline.run(WideData({m, m, 1}, {m, 2, 1}).view(), state) == Status::Overflow, "one more overflows in the loop");
+  check(run(pipeline, WideData({m, m}, {m, 2})) == ~0ull, "largest sum fits");
+  check(!run(pipeline, WideData({m, m, 1}, {m, 2, 1})), "one more overflows in the loop");
   std::vector<uint32_t> x(70'000, 0), y(70'000, 1); // two morsels, each fits on its own
   x[0] = y[0] = x[69'999] = y[69'999] = m;
-  check(pipeline.run(WideData(x, y).view(), state) == Status::Overflow, "overflow while merging into the state");
+  check(!run(pipeline, WideData(x, y)), "overflow while merging into the state");
   // One row cannot overflow, so the check disappears.
-  check(compiler.compile<Wide, WideState>(1, strategy, plan).run(WideData({m}, {m}).view(), state) == Status::Ok, "unchecked sum");
+  check(run(compiler.compile<Wide, WideState>(1, strategy, plan), WideData({m}, {m})) == uint64_t{m} * m, "unchecked sum");
 }
 
 void testQ1(Strategy strategy) {
@@ -416,6 +428,238 @@ void testGroups(Strategy strategy) {
   checkThrows<ir::CompileError>([&] {
     compiler.compile<Lineitem, Small>(1, strategy, [](auto s) { ++s.groupBy(&Small::groups, s[Lineitem::linestatus])[&Group::rows]; });
   }, "ten groups in nine places");
+}
+
+// ---- Joins -----------------------------------------------------------------------------------------
+
+struct PlainEntry {
+  using Key = Dec<0>;
+  EntryHeader header;
+};
+
+void testHashTable() {
+  std::mt19937_64 rng(47);
+  for (size_t rows : {0, 1, 2, 3, 1000, 50000}) {
+    std::unordered_set<uint32_t> keys;
+    while (keys.size() < rows) keys.insert(static_cast<uint32_t>(rng() >> (32 + rng() % 16)));
+    HashTable<PlainEntry> table;
+    table.reserve(rows, sizeof(PlainEntry));
+    for (uint32_t k : keys) table.append(k);
+    table.build();
+    bool ok = table.entries().size() == rows;
+    for (uint32_t k : keys) ok &= table.find(k) && table.find(k)->header.key == k;
+    for (size_t i = 0; i < 100'000; ++i) {
+      const auto k = static_cast<uint32_t>(rng() >> (32 + rng() % 16));
+      ok &= (table.find(k) != nullptr) == keys.contains(k);
+    }
+    check(ok, std::format("hash table with {} keys", rows));
+  }
+  HashTable<PlainEntry> twice;
+  twice.reserve(2, sizeof(PlainEntry));
+  twice.append(7), twice.append(7);
+  checkThrows<std::runtime_error>([&] { twice.build(); }, "duplicate join key");
+  checkThrows<std::logic_error>([&] { twice.reserve(2, sizeof(PlainEntry)); }, "filling a table twice");
+}
+
+void testShortString() {
+  check(ShortString("BUILDING").view() == "BUILDING" && ShortString("twelve bytes").view() == "twelve bytes", "round trip");
+  check(ShortString("BUILDING") != ShortString("BUILDIN") && ShortString("") == ShortString{}, "length counts");
+  checkThrows<std::length_error>([] { ShortString("thirteen byte"); }, "string that does not fit");
+  // Equality compares whole words, so bytes after the end must be zero.
+  const uint32_t key = 1;
+  ShortString dirty("ABC"), tooLong("ABC");
+  dirty.chars[7] = 'x';
+  tooLong.length = 13;
+  checkThrows<std::runtime_error>([&] { TableView<Customer>::check({&key, &dirty}, 1); }, "string with a dirty tail");
+  checkThrows<std::runtime_error>([&] { TableView<Customer>::check({&key, &tooLong}, 1); }, "string with a bad length");
+}
+
+/// `count` distinct keys, dense or spread over all 32 bits.
+std::vector<uint32_t> distinctKeys(size_t count, bool dense, std::mt19937_64& rng) {
+  std::unordered_set<uint32_t> seen;
+  std::vector<uint32_t> keys;
+  while (keys.size() < count) {
+    const auto k = dense ? static_cast<uint32_t>(keys.size() + 1) : static_cast<uint32_t>(rng() | 1);
+    if (seen.insert(k).second) keys.push_back(k);
+  }
+  std::ranges::shuffle(keys, rng);
+  return keys;
+}
+
+struct Q3Data {
+  std::vector<uint32_t> custkey, orderkey, orderCustkey;
+  std::vector<ShortString> segment;
+  std::vector<uint16_t> orderdate;
+  std::vector<uint8_t> shippriority;
+  LineitemData lineitem;
+
+  Q3Data(size_t customers, size_t orders, size_t lineitems, bool dense, uint64_t seed) : lineitem(lineitems, seed) {
+    // The third is a prefix of the second, and the last two differ only in the second word.
+    constexpr std::string_view kSegments[]{"AUTOMOBILE", "BUILDING", "BUIL", "MACHINERY", "MACHINERZ"};
+    std::mt19937_64 rng(seed);
+    custkey = distinctKeys(customers, dense, rng);
+    orderkey = distinctKeys(orders, dense, rng);
+    const auto keyFrom = [&](const auto& keys) { // one in eight usually has no partner
+      return keys.empty() || rng() % 8 == 0 ? static_cast<uint32_t>(rng() | 1) : keys[rng() % keys.size()];
+    };
+    for (size_t i = 0; i < customers; ++i) segment.emplace_back(kSegments[rng() % std::size(kSegments)]);
+    for (size_t i = 0; i < orders; ++i) {
+      orderCustkey.push_back(keyFrom(custkey));
+      orderdate.push_back(static_cast<uint16_t>(rng() % 2558));
+      shippriority.push_back(0);
+    }
+    for (uint32_t& k : lineitem.orderkey) k = keyFrom(orderkey);
+  }
+  Q3Tables view() const {
+    return {TableView<Customer>::check({custkey.data(), segment.data()}, custkey.size()),
+            TableView<Orders>::check({orderkey.data(), orderCustkey.data(), orderdate.data(), shippriority.data()}, orderkey.size()),
+            lineitem.view()};
+  }
+};
+
+void testQ3(Strategy strategy) {
+  Compiler compiler;
+  size_t rows = 0;
+  uint64_t seed = 53;
+  for (const auto& [customers, orders, lineitems] : {std::array<size_t, 3>{0, 0, 0}, {1, 1, 1}, {0, 5, 5}, {5, 0, 5}, {5, 5, 0},
+                                                     {40, 300, 900}, {1000, 9000, 70000}}) {
+    for (bool dense : {false, true}) {
+      const Q3Data data(customers, orders, lineitems, dense, ++seed);
+      const Q3Tables tables = data.view();
+      for (std::string_view segment : {"BUILDING", "BUIL", "MACHINERY", "MACHINERZ", "NONE"}) {
+        for (uint64_t day : {0, 1200, 2557}) {
+          const Q3Params q{segment, {day}};
+          const Q3Result want = q3Reference(tables, q);
+          rows += want.size();
+          check(Q3Query(compiler, tables, strategy, q).run(tables) == want && q3Baseline(tables, q) == want,
+                std::format("Q3 with {} lineitems, segment {}, day {}", lineitems, segment, day));
+        }
+      }
+    }
+  }
+  check(rows > 100, "the queries find something");
+}
+
+/// Strings in a pipeline whose other predicate can move to a precompiled filter.
+void testStringColumn(Strategy strategy) {
+  struct State {
+    Count rows;
+  };
+  const Q3Data data(5000, 0, 0, true, 61);
+  const auto view = data.view().customer;
+  Compiler compiler;
+  for (std::string_view segment : {"BUILDING", "BUIL", "MACHINERZ"}) {
+    const auto pipeline = compiler.compile<Customer, State>(view.rows(), strategy, [&](auto s) {
+      s.filter(s[Customer::custkey] <= Key<Customer>{3000}, s[Customer::mktsegment] == ShortString(segment));
+      ++s.state(&State::rows);
+    });
+    State state;
+    uint64_t want = 0;
+    for (size_t i = 0; i < view.rows(); ++i) want += data.custkey[i] <= 3000 && data.segment[i].view() == segment;
+    check(pipeline.run(view, state) == Status::Ok && state.rows.raw == want && want > 100, std::format("customers in {}", segment));
+  }
+}
+
+struct Narrow {
+  static constexpr Column<Narrow, Dec<0>, uint16_t> k{0, "k", 0, 4095};
+  static constexpr Column<Narrow, Dec<0>, uint32_t> v{1, "v", 0, 1'000'000};
+  static constexpr Column<Narrow, Dec<0>, uint8_t> w{2, "w", 0, 15};
+  static constexpr auto columns() { return std::tuple{k, v, w}; }
+};
+
+/// Entry fields of every width, two lookups in one pipeline whose entries are both used later, a key that
+/// is computed, and an insert with more predicates after a lookup.
+void testJoinFields(Strategy strategy) {
+  struct Entry {
+    using Key = Dec<0>;
+    EntryHeader header;
+    Stored<Dec<0>, uint32_t> b;
+    Stored<Dec<0>, uint16_t> c;
+    Stored<Dec<0>, uint8_t> small;
+    Dec<0> sum;
+    Count rows;
+    Dec<0> other;
+  };
+  struct State {
+    HashTable<Entry> left, right, copy;
+    Dec<0> total;
+    Count rows;
+  };
+  std::mt19937_64 rng(59);
+  std::vector<uint32_t> a = distinctKeys(3000, true, rng), b;
+  for (size_t i = 0; i < a.size(); ++i) b.push_back(static_cast<uint32_t>(rng()));
+  const WideData build(a, b);
+  std::vector<uint16_t> k;
+  std::vector<uint32_t> v;
+  std::vector<uint8_t> w;
+  for (size_t i = 0; i < 5000; ++i) k.push_back(rng() % 4096), v.push_back(rng() % 1'000'001), w.push_back(rng() % 16);
+  const auto probe = TableView<Narrow>::check({k.data(), v.data(), w.data()}, k.size());
+
+  Compiler compiler;
+  const auto fill = [&](auto table, uint32_t limit) {
+    return compiler.compile<Wide, State>(a.size(), strategy, [&](auto s) {
+      s.filter(s[Wide::a] <= Dec<0>{limit}, s[Wide::b] >= Dec<0>{1000});
+      const auto e = s.insert(table, s[Wide::a]);
+      e.set(&Entry::b, s[Wide::b]);
+      e.set(&Entry::c, s[Wide::c]);
+      e.set(&Entry::small, s[Wide::c]);
+    });
+  };
+  const auto left = fill(&State::left, 2500), right = fill(&State::right, 40'000);
+  const auto join = compiler.compile<Narrow, State>(k.size(), strategy, [](auto s) {
+    s.filter(s[Narrow::w] < 14_dec);
+    const auto l = s.lookup(&State::left, s[Narrow::k]);
+    const auto r = s.lookup(&State::right, 1_dec + s[Narrow::w] * s[Narrow::w]);
+    s.filter(s[Narrow::v] > 1000_dec);
+    l[&Entry::sum] += s[Narrow::v];
+    ++l[&Entry::rows];
+    r[&Entry::other] += s[Narrow::v] * s[Narrow::w];
+    s.state(&State::total) += s[Narrow::v];
+    ++s.state(&State::rows);
+  });
+
+  State state;
+  checkThrows<std::logic_error>([&] { (void)join.run(probe, state); }, "lookup before the table is built");
+  const auto view = build.view();
+  check(left.run(view, state) == Status::Ok && right.run(view, state) == Status::Ok && join.run(probe, state) == Status::Ok, "status");
+  checkThrows<std::logic_error>([&] { (void)left.run(view, state); }, "filling a table twice");
+
+  struct Want {
+    uint32_t b;
+    uint64_t sum = 0, rows = 0, other = 0;
+  };
+  std::unordered_map<uint32_t, Want> wantLeft, wantRight;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (b[i] < 1000) continue;
+    if (a[i] <= 2500) wantLeft[a[i]] = {b[i]};
+    wantRight[a[i]] = {b[i]};
+  }
+  uint64_t total = 0, rows = 0;
+  for (size_t i = 0; i < k.size(); ++i) {
+    const auto l = wantLeft.find(k[i]), r = wantRight.find(w[i] * w[i] + 1u);
+    if (w[i] >= 14 || l == wantLeft.end() || r == wantRight.end() || v[i] <= 1000) continue;
+    l->second.sum += v[i], ++l->second.rows, r->second.other += uint64_t{v[i]} * w[i], total += v[i], ++rows;
+  }
+  check(state.total.raw == total && state.rows.raw == rows && rows > 1000, "sums in the state");
+  for (const auto& [table, want] : {std::pair{&state.left, &wantLeft}, {&state.right, &wantRight}}) {
+    bool ok = table->entries().size() == want->size();
+    for (const Entry& e : table->entries()) {
+      const auto x = want->find(e.header.key);
+      ok = ok && x != want->end() && e.b.raw == x->second.b && e.c.raw == 7 && e.small.raw == 7 && e.sum.raw == x->second.sum &&
+           e.rows.raw == x->second.rows && e.other.raw == x->second.other;
+    }
+    check(ok, "entries hold the stored fields and sums");
+  }
+
+  checkThrows<ir::CompileError>([&] {
+    (void)compiler.compile<Wide, State>(1, strategy, [](auto s) { s.insert(&State::copy, s[Wide::a]).set(&Entry::c, s[Wide::b]); });
+  }, "a field that is too narrow");
+  checkThrows<ir::CompileError>([&] {
+    (void)compiler.compile<Wide, State>(1, strategy, [](auto s) { s.insert(&State::copy, s[Wide::a]), s.insert(&State::copy, s[Wide::b]); });
+  }, "two inserts into one table");
+  checkThrows<ir::CompileError>([&] {
+    (void)compiler.compile<Wide, State>(1, strategy, [](auto s) { s.lookup(&State::left, s[Wide::a] * s[Wide::b]); });
+  }, "a key of more than 32 bits");
 }
 
 /// Fills x19-x28 with 1 to 10, calls fn(morsel, state) and stores what the registers hold then.
@@ -494,6 +738,8 @@ int main() {
   testTypes();
   testIr();
   testSelectRows();
+  testHashTable();
+  testShortString();
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -507,6 +753,9 @@ int main() {
     testQ1(s);
     testGroups(s);
     testSavedRegisters(s);
+    testQ3(s);
+    testJoinFields(s);
+    testStringColumn(s);
     if (failures) {
       std::println(stderr, "with strategy {}", name(s));
       break;

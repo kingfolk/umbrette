@@ -1,10 +1,15 @@
 #pragma once
 // Logical SQL types. A plain `Date` or `Dec<S>` is a constant known while code is being generated;
 // `Val<Date>` (codegen.h) is the same type of value, but known only when the generated code runs.
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace umb {
 
@@ -25,6 +30,28 @@ struct Dec {
 struct Char {
   uint64_t raw = 0;
   auto operator<=>(const Char&) const = default;
+};
+
+/// Primary key of a table. Keys of different tables do not compare.
+template <class Table>
+struct Key {
+  uint64_t raw = 0;
+  auto operator<=>(const Key&) const = default;
+};
+
+/// A string of up to 12 bytes in Umbra's 16-byte layout: length, then the characters, padded with zeros.
+/// Two of them are equal if both 8-byte words are. (Longer strings would keep a prefix and a pointer.)
+struct ShortString {
+  uint32_t length = 0;
+  std::array<char, 12> chars{};
+  constexpr ShortString() = default;
+  constexpr ShortString(std::string_view s) : length(static_cast<uint32_t>(s.size())) {
+    if (s.size() > chars.size()) throw std::length_error("string is longer than 12 bytes");
+    std::ranges::copy(s, chars.begin());
+  }
+  constexpr std::array<uint64_t, 2> words() const { return std::bit_cast<std::array<uint64_t, 2>>(*this); }
+  std::string_view view() const { return {chars.data(), length}; }
+  bool operator==(const ShortString&) const = default;
 };
 
 /// Number of rows.
@@ -56,6 +83,12 @@ consteval auto operator""_dec() {
     return r;
   }();
   return Dec<parsed.scale>{parsed.raw};
+}
+
+inline std::string toString(Date d) {
+  const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::year{1992} / 1 / 1} + std::chrono::days{d.raw}};
+  return std::format("{:04}-{:02}-{:02}", static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
+                     static_cast<unsigned>(ymd.day()));
 }
 
 template <unsigned Scale>

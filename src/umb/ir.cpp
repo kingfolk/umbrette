@@ -26,11 +26,11 @@ ValueId Function::append(Inst inst, Range range) {
 
 ValueId Function::constant(uint64_t v) { return append({.op = Op::Const}, {v, v}); }
 
-ValueId Function::load(uint32_t column, uint8_t bytes, Range range) {
+ValueId Function::load(uint32_t column, uint8_t bytes, Range range, uint32_t offset) {
   if (range.isPoint()) return constant(range.lo);
   for (uint32_t i = 0; i < insts_.size(); ++i) // a pipeline reads a handful of columns
-    if (insts_[i].op == Op::Load && insts_[i].a == column) return {i};
-  return append({.op = Op::Load, .bytes = bytes, .a = column}, range);
+    if (insts_[i].op == Op::Load && insts_[i].a == column && insts_[i].offset == offset) return {i};
+  return append({.op = Op::Load, .bytes = bytes, .offset = fieldOffset(offset), .a = column}, range);
 }
 
 ValueId Function::inRange(ValueId v, Range interval) {
@@ -102,6 +102,34 @@ void Function::filter(std::span<const ValueId> predicates) {
     append({.op = Op::Filter, .a = first, .b = n}, {0, 0});
 }
 
+void Function::addTable(Table table) {
+  for (const Table& t : tables_) {
+    if (t.stateOffset != table.stateOffset) continue;
+    if (t.entryBytes || table.entryBytes) throw CompileError("a pipeline that fills a hash table cannot use it again");
+    return;
+  }
+  tables_.push_back(table);
+}
+
+ValueId Function::lookup(uint32_t tableOffset, ValueId key) {
+  if (range(key).hi > UINT32_MAX) throw CompileError("join keys have 32 bits");
+  addTable({tableOffset, 0});
+  if (unreachable_) return constant(0); // whatever uses it is dropped as well
+  return append({.op = Op::Lookup, .a = key.index, .b = tableOffset}, {0, kMax});
+}
+
+ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes) {
+  addTable({tableOffset, entryBytes});
+  if (unreachable_) return constant(0);
+  return append({.op = Op::Insert, .offset = fieldOffset(entryBytes), .b = tableOffset}, {0, kMax});
+}
+
+void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
+  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
+  if (unreachable_) return;
+  append({.op = Op::Store, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
+}
+
 void Function::sum(ValueId target, uint32_t offset, ValueId v) {
   if (unreachable_) return;
   append({.op = Op::Sum, .checked = !productFits(range(v).hi, maxRows_), .offset = fieldOffset(offset), .a = v.index,
@@ -120,6 +148,11 @@ void Function::countUses() {
     switch (i.op) {
     case Op::Filter:
       for (ValueId v : operands(i)) ++insts_[v.index].uses;
+      break;
+    case Op::Lookup: ++insts_[i.a].uses; break;
+    case Op::Store:
+      ++insts_[i.a].uses;
+      ++insts_[i.b].uses;
       break;
     case Op::Sum:
       ++insts_[i.a].uses;
@@ -140,7 +173,8 @@ void Function::countUses() {
       if (i.uses) ++insts_[i.a].uses;
       break;
     case Op::Const:
-    case Op::Load: break;
+    case Op::Load:
+    case Op::Insert: break;
     }
   }
 }
@@ -155,7 +189,10 @@ std::string Function::dump() const {
     const Range r = ranges_[n];
     switch (i.op) {
     case Op::Const: out += std::format("%{} = const {}", n, r.lo); break;
-    case Op::Load: out += std::format("%{} = load.u{} col{}  ; [{}, {}]", n, i.bytes * 8, i.a, r.lo, r.hi); break;
+    case Op::Load:
+      out += std::format("%{} = load.u{} col{}", n, i.bytes * 8, i.a);
+      out += i.bytes == 8 ? std::format("+{}", unsigned{i.offset}) : std::format("  ; [{}, {}]", r.lo, r.hi);
+      break;
     case Op::InRange: out += std::format("%{} = inrange %{}, {}, {}", n, i.a, interval(i).lo, interval(i).hi); break;
     case Op::Add: out += std::format("%{} = add %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
     case Op::Sub: out += std::format("%{} = sub %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
@@ -165,6 +202,9 @@ std::string Function::dump() const {
       out += "filter";
       for (ValueId v : operands(i)) out += std::format(" %{}", v.index);
       break;
+    case Op::Lookup: out += std::format("%{} = lookup [state+{}], %{}", n, i.b, i.a); break;
+    case Op::Insert: out += std::format("%{} = insert [state+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
+    case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Sum: out += std::format("sum{} {}, %{}", i.checked ? ".checked" : "", target(i), i.a); break;
     case Op::Count: out += std::format("count {}", target(i)); break;
     }

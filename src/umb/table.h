@@ -25,8 +25,34 @@ struct Column {
   T min, max;
 };
 
-/// TPC-H lineitem, reduced to what the queries need.
+template <class Table>
+struct Column<Table, ShortString, ShortString> {
+  using Logical = ShortString;
+  using Storage = ShortString;
+  uint32_t index;
+  const char* name;
+};
+
+// The TPC-H tables, reduced to what the queries need.
+
+struct Customer {
+  static constexpr const char* kName = "customer";
+  static constexpr Column<Customer, Key<Customer>, uint32_t> custkey{0, "custkey", 1, UINT32_MAX};
+  static constexpr Column<Customer, ShortString, ShortString> mktsegment{1, "mktsegment"};
+  static constexpr auto columns() { return std::tuple{custkey, mktsegment}; }
+};
+
+struct Orders {
+  static constexpr const char* kName = "orders";
+  static constexpr Column<Orders, Key<Orders>, uint32_t> orderkey{0, "orderkey", 1, UINT32_MAX};
+  static constexpr Column<Orders, Key<Customer>, uint32_t> custkey{1, "custkey", 1, UINT32_MAX};
+  static constexpr Column<Orders, Date, uint16_t> orderdate{2, "orderdate", 0, 2557};
+  static constexpr Column<Orders, Dec<0>, uint8_t> shippriority{3, "shippriority", 0, 0}; // always 0 in TPC-H
+  static constexpr auto columns() { return std::tuple{orderkey, custkey, orderdate, shippriority}; }
+};
+
 struct Lineitem {
+  static constexpr const char* kName = "lineitem";
   static constexpr Column<Lineitem, Date, uint16_t> shipdate{0, "shipdate", 0, 2557};
   static constexpr Column<Lineitem, Dec<2>, uint8_t> discount{1, "discount", 0, 10};
   static constexpr Column<Lineitem, Dec<0>, uint8_t> quantity{2, "quantity", 1, 50};
@@ -34,8 +60,9 @@ struct Lineitem {
   static constexpr Column<Lineitem, Dec<2>, uint8_t> tax{4, "tax", 0, 8};
   static constexpr Column<Lineitem, Char, uint8_t> returnflag{5, "returnflag", 'A', 'R'};
   static constexpr Column<Lineitem, Char, uint8_t> linestatus{6, "linestatus", 'F', 'O'};
+  static constexpr Column<Lineitem, Key<Orders>, uint32_t> orderkey{7, "orderkey", 1, UINT32_MAX};
   static constexpr auto columns() {
-    return std::tuple{shipdate, discount, quantity, extendedprice, tax, returnflag, linestatus};
+    return std::tuple{shipdate, discount, quantity, extendedprice, tax, returnflag, linestatus, orderkey};
   }
 };
 
@@ -57,14 +84,20 @@ public:
   static TableView check(const Pointers& pointers, uint64_t rows) {
     forEachColumn<Table>([&]<class L, class T>(const Column<Table, L, T>& c) {
       const std::span values(static_cast<const T*>(pointers[c.index]), rows);
-      T lo = c.max, hi = c.min;
-      for (T v : values) { // vectorizes, unlike an early exit
-        lo = v < lo ? v : lo;
-        hi = v > hi ? v : hi;
+      if constexpr (std::same_as<T, ShortString>) {
+        for (const T& v : values)
+          if (v.length > v.chars.size() || v != ShortString(v.view()))
+            throw std::runtime_error(std::format("column {}: malformed string", c.name));
+      } else {
+        T lo = c.max, hi = c.min;
+        for (T v : values) { // vectorizes, unlike an early exit
+          lo = v < lo ? v : lo;
+          hi = v > hi ? v : hi;
+        }
+        if (rows && (lo < c.min || hi > c.max))
+          throw std::runtime_error(std::format("column {}: values [{}, {}] are outside the schema bounds [{}, {}]",
+                                               c.name, lo, hi, c.min, c.max));
       }
-      if (rows && (lo < c.min || hi > c.max))
-        throw std::runtime_error(std::format("column {}: values [{}, {}] are outside the schema bounds [{}, {}]",
-                                             c.name, lo, hi, c.min, c.max));
     });
     return TableView(pointers, rows);
   }
@@ -97,7 +130,7 @@ private:
   size_t size_ = 0;
 };
 
-/// A directory with one raw little-endian array per column, named `<column>.bin`.
+/// One raw little-endian array per column, in `<dir>/<table>/<column>.bin`.
 template <class Table>
 class MappedTable {
 public:
@@ -107,7 +140,7 @@ public:
 private:
   using Files = std::array<MappedFile, columnCount<Table>>;
   static Files open(const std::filesystem::path& dir) {
-    return std::apply([&](const auto&... c) { return Files{MappedFile(dir / std::format("{}.bin", c.name))...}; },
+    return std::apply([&](const auto&... c) { return Files{MappedFile(dir / Table::kName / std::format("{}.bin", c.name))...}; },
                       Table::columns());
   }
   static TableView<Table> makeView(const Files& files) {

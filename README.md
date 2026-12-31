@@ -4,18 +4,19 @@ A minimal query compiler in the spirit of [Umbra](https://umbra-db.com): a typed
 small SSA expression IR, and the IR becomes AArch64 machine code in about a microsecond. No LLVM, no
 MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
 
-Status: TPC-H Q1 and Q6, with four ways to lower a filter from the same plan and IR.
+Status: TPC-H Q1, Q3 and Q6, with four ways to lower a filter from the same plan and IR.
 
-| Strategy | Lowering | Q6 | Q1 |
-|---|---|---|---|
-| A, short-circuit | one early exit per predicate | 9.9 ms | 16.3 ms |
-| B, merged branch | `cmp` + `ccmp` chain, one branch | 5.3 ms | 16.2 ms |
-| B', branchless | the same chain into a mask, rejected rows add zero | 4.3 ms | 16.3 ms |
-| C, vector filter | precompiled NEON filters select rows, generated code processes them | 1.2 ms | 17.8 ms |
-| C++ `-O2`, fastest scalar loop, for Q1 the same algorithm | | 5.7 ms | 19.3 ms |
-| C++ `-O2`, fastest NEON loop | | 1.6 ms | |
+| Strategy | Lowering | Q6 | Q1 | Q3 |
+|---|---|---|---|---|
+| A, short-circuit | one early exit per predicate | 9.9 ms | 16.3 ms | 21.5 ms |
+| B, merged branch | `cmp` + `ccmp` chain, one branch | 5.3 ms | 16.2 ms | 20.8 ms |
+| B', branchless | the same chain into a mask, rejected rows add zero | 4.3 ms | 16.3 ms | as B |
+| C, vector filter | precompiled NEON filters select rows, generated code processes them | 1.2 ms | 17.8 ms | 11.1 ms |
+| C++ `-O2`, fastest scalar loop, for Q1 and Q3 the same algorithm | | 5.7 ms | 19.3 ms | 20.3 ms |
+| C++ `-O2`, fastest NEON loop | | 1.6 ms | | |
 
-SF1, one thread, best of 41 to 101 runs on an Apple M1. Compiling takes about 1 us with a warm context.
+SF1, one thread, best of 41 to 101 runs on an Apple M1. With a warm context, compiling takes about
+1 us for Q1 and Q6 and 3 us for the three pipelines of Q3.
 
 ## Build and run
 
@@ -27,7 +28,7 @@ cmake -S . -B build && cmake --build build -j
 ctest --test-dir build          # unit and differential tests, no data needed
 scripts/gen_tpch.sh 1           # TPC-H SF1 into data/sf1
 build/umbrette run q6 data/sf1  # 123141078.2283
-scripts/check.sh q1 1           # all parameter sets of a query against DuckDB
+scripts/check.sh q3 1           # all parameter sets of a query against DuckDB
 build/umbrette bench q1 data/sf1 # compile latency and execution time
 ```
 
@@ -66,7 +67,19 @@ Three predicates of equal selectivity, the worst case for branch prediction:
 - A beats B once more than about a third of the rows pass three predicates; below that B is better.
 
 This holds for Q6, where little happens after the filter. In Q1 98.6% of the rows pass and most of the
-time goes into the sums, so the selection vector only adds work and C is the slowest of the four.
+time goes into the sums, so the selection vector only adds work and C is the slowest of the four. In Q3
+54% of the lineitems pass the date filter, close to the worst case for a branch, and C takes about half
+as long as the others.
+
+## Joins
+
+Q3 has three pipelines: customer fills a hash table, orders probes it and fills a second one, and
+lineitem probes that and adds the revenue directly to the order's entry. Generated code never calls the
+runtime. It appends entries to an array that is reserved for the largest possible number of rows, and the
+runtime links them into the hash table when the pipeline is done. A row without a partner goes to the
+next iteration, just like a row that fails a filter, so the IR still needs no control flow.
+
+Join keys must be unique on the build side; the runtime rejects duplicates.
 
 ## Layout
 
@@ -78,6 +91,7 @@ time goes into the sums, so the selection vector only adds work and C is the slo
 | `src/umb/ir.h` | the IR; value ranges drive folding and decide which sums need overflow checks |
 | `src/umb/lower_a64.cpp` | IR to AArch64: fixed registers for columns and sums, a small pool for the rest |
 | `src/umb/vector_filter.*` | NEON filter primitives that turn predicates into a selection vector |
+| `src/umb/hash_table.*` | hash table for joins: chained entries, Bloom tags in the directory |
 | `src/umb/run.cpp` | feeds morsels or selection vectors to generated code |
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
 | `src/queries/` | the plans and independent C++ versions |

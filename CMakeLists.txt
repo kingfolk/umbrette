@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_FLAGS_RELEASE "-O2") # keep asserts; the C++ baseline is defined at -O2
-option(UMBRETTE_SANITIZE "Build with ASan and UBSan" OFF)
+set(UMBRETTE_SANITIZE "" CACHE STRING "Sanitizers to build with: address,undefined or thread")
 
 # AsmJit is only our instruction encoder: everything above the AArch64 assembler is switched off.
 include(FetchContent)
@@ -29,15 +29,17 @@ add_library(umb STATIC
   src/umb/run.cpp
   src/umb/table.cpp
   src/umb/vector_filter.cpp
+  src/umb/worker_pool.cpp
   src/queries/q1.cpp
   src/queries/q3.cpp
   src/queries/q6.cpp)
 target_include_directories(umb PUBLIC src)
-target_link_libraries(umb PRIVATE asmjit::asmjit)
+find_package(Threads REQUIRED)
+target_link_libraries(umb PRIVATE asmjit::asmjit PUBLIC Threads::Threads)
 target_compile_options(umb PUBLIC -Wall -Wextra -Werror)
 if(UMBRETTE_SANITIZE)
-  target_compile_options(umb PUBLIC -fsanitize=address,undefined -fno-sanitize-recover=all)
-  target_link_options(umb PUBLIC -fsanitize=address,undefined)
+  target_compile_options(umb PUBLIC -fsanitize=${UMBRETTE_SANITIZE} -fno-sanitize-recover=all)
+  target_link_options(umb PUBLIC -fsanitize=${UMBRETTE_SANITIZE})
 endif()
 
 add_executable(umbrette tools/main.cpp)

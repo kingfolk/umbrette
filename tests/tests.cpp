@@ -1,10 +1,12 @@
 // Unit and differential tests. No framework: CHECK counts failures, main reports them.
 #include <algorithm>
+#include <atomic>
 #include <numeric>
 #include <optional>
 #include <print>
 #include <random>
 #include <source_location>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -430,6 +432,80 @@ void testGroups(Strategy strategy) {
   }, "ten groups in nine places");
 }
 
+// ---- Several workers -------------------------------------------------------------------------------
+
+void testWorkerPool() {
+  for (unsigned size : {1u, 2u, 5u, 8u}) {
+    WorkerPool pool(size);
+    check(pool.size() == size, "pool size");
+    std::vector<std::atomic<bool>> active(size);
+    for (uint64_t items : {0, 1, 7, 8, 9, 1000, 50'000}) {
+      for (uint64_t grain : {1, 8, 1000}) {
+        std::vector<std::atomic<int>> visits(items);
+        std::atomic<bool> ok = true;
+        pool.parallelFor(items, grain, [&](unsigned worker, uint64_t begin, uint64_t end) {
+          if (worker >= size || begin >= end || begin % grain || active[worker].exchange(true)) ok = false;
+          for (uint64_t i = begin; i < end; ++i) ++visits[i];
+          active[worker] = false;
+        });
+        check(ok && std::ranges::all_of(visits, [](const auto& n) { return n == 1; }), std::format("{} items by {} workers", items, size));
+      }
+    }
+    // Loops that end before anybody can help, back to back: nobody may join a loop that is over.
+    uint64_t want = 0;
+    std::atomic<uint64_t> sum = 0;
+    for (uint64_t round = 0; round < 20'000; ++round) {
+      pool.parallelFor(3, 1, [&, round](unsigned, uint64_t begin, uint64_t end) { sum.fetch_add((end - begin) * round, std::memory_order_relaxed); });
+      want += 3 * round;
+    }
+    check(sum == want, "short loops");
+    // A loop inside a loop and loops of several threads at once.
+    sum = 0;
+    std::vector<std::thread> callers;
+    for (int t = 0; t < 4; ++t)
+      callers.emplace_back([&] {
+        for (int round = 0; round < 200; ++round)
+          pool.parallelFor(16, 1, [&](unsigned, uint64_t begin, uint64_t end) {
+            pool.parallelFor((end - begin) * 10, 1, [&](unsigned, uint64_t from, uint64_t to) { sum += to - from; });
+          });
+      });
+    for (std::thread& t : callers) t.join();
+    check(sum == 4 * 200 * 160, "a pool that is busy");
+  }
+}
+
+void testParallelScans(Strategy strategy) {
+  WorkerPool pool(6);
+  Compiler compiler;
+  const LineitemData data(300'000, 67);
+  const auto view = data.view();
+  const auto q6 = compiler.compile<Lineitem, Q6State>(view.rows(), strategy, [](auto s) { planQ6(s, {}); });
+  const auto q1 = compiler.compile<Lineitem, Q1State>(view.rows(), strategy, [](auto s) { planQ1(s, {}); });
+  const Q6State want6 = q6Reference(view, {});
+  const Q1State want1 = q1Reference(view, {});
+  for (int i = 0; i < 20; ++i) {
+    Q6State got6;
+    Q1State got1;
+    check(q6.run(view, got6, pool) == Status::Ok && got6 == want6, "Q6 by several workers");
+    check(q1.run(view, got1, pool) == Status::Ok && got1 == want1, "Q1 by several workers");
+  }
+
+  // Each worker's sum may fit although the total does not.
+  const uint32_t m = UINT32_MAX;
+  std::vector<uint32_t> x(100'000, 0), y(100'000, 1);
+  x[0] = y[0] = m;
+  const auto product = compiler.compile<Wide, WideState>(x.size(), strategy, [](auto s) { s.state(&WideState::sum) += s[Wide::a] * s[Wide::b]; });
+  for (size_t second : {size_t{1}, size_t{50'000}, size_t{99'999}}) {
+    x[second] = m, y[second] = 2; // m*m + 2m = 2^64 - 1
+    WideState fits, overflows;
+    check(product.run(WideData(x, y).view(), fits, pool) == Status::Ok && fits.sum.raw == ~0ull, "largest sum by several workers");
+    x[second / 2 + 1] = m;
+    y[second / 2 + 1] = m;
+    check(product.run(WideData(x, y).view(), overflows, pool) == Status::Overflow, "overflow by several workers");
+    x[second] = x[second / 2 + 1] = 0;
+  }
+}
+
 // ---- Joins -----------------------------------------------------------------------------------------
 
 struct PlainEntry {
@@ -740,6 +816,7 @@ int main() {
   testSelectRows();
   testHashTable();
   testShortString();
+  testWorkerPool();
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -756,6 +833,7 @@ int main() {
     testQ3(s);
     testJoinFields(s);
     testStringColumn(s);
+    testParallelScans(s);
     if (failures) {
       std::println(stderr, "with strategy {}", name(s));
       break;

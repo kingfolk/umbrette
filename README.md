@@ -29,7 +29,8 @@ ctest --test-dir build          # unit and differential tests, no data needed
 scripts/gen_tpch.sh 1           # TPC-H SF1 into data/sf1
 build/umbrette run q6 data/sf1  # 123141078.2283
 scripts/check.sh q3 1           # all parameter sets of a query against DuckDB
-build/umbrette bench q1 data/sf1 # compile latency and execution time
+build/umbrette bench q1 data/sf1 # compile latency and execution time on one thread
+build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
 ```
 
 To read the generated code:
@@ -71,6 +72,38 @@ time goes into the sums, so the selection vector only adds work and C is the slo
 54% of the lineitems pass the date filter, close to the worst case for a branch, and C takes about half
 as long as the others.
 
+## Several cores
+
+A pipeline runs on a `WorkerPool`. Every worker calls the same generated code with a state of its own, and
+the runtime adds the states up at the end, so generated code needs no locks and does not know about
+threads. Median in ms with strategy A for Q1 and C for Q6, on the four performance and four efficiency
+cores of an M1:
+
+| Workers | Q1 SF1 | Q1 SF10 | Q6 SF1 | Q6 SF10 |
+|---|---|---|---|---|
+| 1 | 16.3 | 159.7 | 1.35 | 13.2 |
+| 2 | 8.5 | 81.2 | 0.83 | 8.3 |
+| 4 | 4.9 | 42.6 | 0.72 | 7.8 |
+| 8 | 3.7 | 31.6 | 0.69 | 7.3 |
+
+Q6 stops scaling because of memory: it reads 8 bytes per row, which is 66 GB/s with 8 workers.
+
+Ways to share out the rows, 8 workers, median in ms, all with the same generated code:
+
+| Scheduler | Q1 SF1 | Q1 SF10 | Q6 SF1 | Q6 SF10 |
+|---|---|---|---|---|
+| **shrinking blocks from a shared counter** | 3.10 | 31.3 | 0.68 | 7.4 |
+| work stealing between ranges | 3.15 | 31.2 | 0.67 | 7.5 |
+| fixed blocks, workers wait on a condition variable | 3.17 | 31.6 | 0.80 | 7.9 |
+| Grand Central Dispatch | 3.16 | 31.6 | 0.79 | 7.9 |
+| a fiber per block, as in LingoDB | 3.22 | 32.0 | 0.81 | 7.9 |
+| new threads for every pipeline | 3.24 | 31.8 | 0.88 | 8.0 |
+| one equal part per worker | 4.34 | 35.7 | 0.78 | 7.6 |
+
+- Equal parts lose because the efficiency cores finish last.
+- Fibers pay off when tasks wait for each other. Generated code never waits, so they only add switches.
+- Shrinking blocks and work stealing tie. The former needs one atomic counter, so that is what we use.
+
 ## Joins
 
 Q3 has three pipelines: customer fills a hash table, orders probes it and fills a second one, and
@@ -92,6 +125,7 @@ Join keys must be unique on the build side; the runtime rejects duplicates.
 | `src/umb/lower_a64.cpp` | IR to AArch64: fixed registers for columns and sums, a small pool for the rest |
 | `src/umb/vector_filter.*` | NEON filter primitives that turn predicates into a selection vector |
 | `src/umb/hash_table.*` | hash table for joins: chained entries, Bloom tags in the directory |
-| `src/umb/run.cpp` | feeds morsels or selection vectors to generated code |
+| `src/umb/run.cpp` | feeds morsels or selection vectors to generated code, one state per worker |
+| `src/umb/worker_pool.*` | threads that share the work of a loop |
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
 | `src/queries/` | the plans and independent C++ versions |

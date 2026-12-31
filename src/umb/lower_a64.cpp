@@ -1,4 +1,4 @@
-// Lowers the pipeline IR to AArch64, strategy A: one fused loop, one early exit per predicate.
+// Lowers the pipeline IR to one fused AArch64 loop. The strategies differ in how a Filter is lowered.
 //
 // Register plan. Generated code is a leaf function and touches caller-saved registers only.
 //   x0       morsel, then scratch once its fields are loaded
@@ -12,6 +12,7 @@
 
 #include <bit>
 #include <format>
+#include <optional>
 
 #include "umb/codegen.h"
 
@@ -49,8 +50,8 @@ private:
 
 class Lowering {
 public:
-  Lowering(const ir::Function& fn, a64::Assembler& a, std::pmr::memory_resource* arena)
-      : fn_(fn), a_(a), slots_(fn.insts().size(), Slot{}, arena) {
+  Lowering(const ir::Function& fn, Strategy strategy, a64::Assembler& a, std::pmr::memory_resource* arena)
+      : fn_(fn), strategy_(strategy), a_(a), slots_(fn.insts().size(), Slot{}, arena) {
     for (uint32_t i = 0; i < slots_.size(); ++i) slots_[i].usesLeft = fn.insts()[i].uses;
   }
 
@@ -75,6 +76,7 @@ public:
 
       a_.bind(loop);
       for (uint32_t i = 0; i < insts.size(); ++i) emitRoot(i);
+      if (mask_ != kNone) freeTemp(std::exchange(mask_, kNone));
       a_.bind(nextRow_);
       a_.add(row_, row_, 1);
       a_.cmp(row_, end_);
@@ -165,39 +167,105 @@ private:
     const Inst& i = fn_.insts()[index];
     switch (i.op) {
     case Op::Filter:
-      for (ValueId p : fn_.operands(i)) skipUnless(p);
+      if (strategy_ == Strategy::ShortCircuit) {
+        for (ValueId p : fn_.operands(i)) a_.b(asmjit::arm::negate_cond(compare(test(p))), nextRow_);
+      } else {
+        mergeFilter(fn_.operands(i));
+      }
       break;
-    case Op::Count: a_.add(x(slots_[index].fixed), x(slots_[index].fixed), 1); break;
+    case Op::Count: {
+      const Gp acc = x(slots_[index].fixed);
+      if (mask_ == kNone) a_.add(acc, acc, 1);
+      else a_.sub(acc, acc, x(mask_)); // the mask of a matching row is -1
+      break;
+    }
     case Op::Sum: accumulate(i, x(slots_[index].fixed)); break;
     default: break; // values are computed on demand
     }
   }
 
-  void skipUnless(ValueId predicate) {
+  /// A predicate reduced to one unsigned comparison: `reg <= imm` or `reg >= imm`.
+  struct Test {
+    uint8_t reg;
+    bool narrow, atMost;
+    uint64_t imm;
+    std::optional<ValueId> value; // held by `reg`; if empty, `reg` is a temporary of the test
+    CondCode passes() const { return atMost ? CondCode::kLS : CondCode::kHS; }
+  };
+
+  /// Computes the operand of a predicate's comparison, to be passed on to `compare` or `compareIf`.
+  Test test(ValueId predicate) {
     const Inst& p = fn_[predicate];
     if (p.op != Op::InRange) throw CompileError("filter operand is not a predicate");
     const ValueId v{p.a};
     const Range known = fn_.range(v), want = fn_.interval(p);
     const bool narrow = is32(known);
-    const uint8_t r = get(v);
-    if (want.lo == known.lo) {
-      compare(r, want.hi, narrow);
-      a_.b_hi(nextRow_);
-    } else if (want.hi == known.hi) {
-      compare(r, want.lo, narrow);
-      a_.b_lo(nextRow_);
-    } else { // lo <= v <= hi  <=>  v - lo <= hi - lo, unsigned
-      const uint8_t t = allocTemp();
-      withImmediate(want.lo, [&](const auto& lo) {
-        if (narrow) a_.sub(w(t), w(r), lo.w);
-        else a_.sub(x(t), x(r), lo.x);
-      });
-      compare(t, want.hi - want.lo, narrow);
-      a_.b_hi(nextRow_);
-      freeTemp(t);
-    }
-    done(v);
     --slots_[predicate.index].usesLeft;
+    const uint8_t r = get(v);
+    if (want.lo == known.lo) return {r, narrow, true, want.hi, v};
+    if (want.hi == known.hi) return {r, narrow, false, want.lo, v};
+    // lo <= v <= hi  <=>  v - lo <= hi - lo, unsigned
+    const uint8_t t = allocTemp();
+    withImmediate(want.lo, [&](const auto& lo) {
+      if (narrow) a_.sub(w(t), w(r), lo.w);
+      else a_.sub(x(t), x(r), lo.x);
+    });
+    done(v);
+    return {t, narrow, true, want.hi - want.lo, std::nullopt};
+  }
+
+  void release(const Test& t) {
+    if (t.value) done(*t.value);
+    else freeTemp(t.reg);
+  }
+
+  CondCode compare(const Test& t) {
+    withImmediate(t.imm, [&](const auto& i) {
+      if (t.narrow) a_.cmp(w(t.reg), i.w);
+      else a_.cmp(x(t.reg), i.x);
+    });
+    release(t);
+    return t.passes();
+  }
+
+  /// Compares if `condition` holds, else sets the flags so that the test fails.
+  CondCode compareIf(CondCode condition, const Test& t) {
+    const uint32_t failed = t.atMost ? 0b0010 : 0b0000; // carry set means higher or same
+    if (t.imm < 32) {
+      if (t.narrow) a_.ccmp(w(t.reg), t.imm, failed, condition);
+      else a_.ccmp(x(t.reg), t.imm, failed, condition);
+    } else {
+      const uint8_t imm = allocTemp();
+      a_.mov(x(imm), t.imm);
+      if (t.narrow) a_.ccmp(w(t.reg), w(imm), failed, condition);
+      else a_.ccmp(x(t.reg), x(imm), failed, condition);
+      freeTemp(imm);
+    }
+    release(t);
+    return t.passes();
+  }
+
+  /// Evaluates all predicates into the flags. Everything `test` emits leaves the flags alone.
+  void mergeFilter(std::span<const ValueId> predicates) {
+    // The first comparison takes 12-bit immediates and the others 5-bit ones, so start with the largest.
+    const auto first = std::ranges::max_element(predicates, {}, [&](ValueId p) { return immediateOf(p); });
+    CondCode passes = compare(test(*first));
+    for (auto p = predicates.begin(); p != predicates.end(); ++p)
+      if (p != first) passes = compareIf(passes, test(*p));
+
+    if (strategy_ == Strategy::MergedBranch) {
+      a_.b(asmjit::arm::negate_cond(passes), nextRow_);
+    } else if (mask_ == kNone) {
+      mask_ = allocTemp();
+      a_.csetm(x(mask_), passes);
+    } else {
+      a_.csel(x(mask_), x(mask_), a64::xzr, passes);
+    }
+  }
+  uint64_t immediateOf(ValueId predicate) const {
+    const Inst& p = fn_[predicate];
+    const Range known = fn_.range({p.a}), want = fn_.interval(p);
+    return want.lo == known.lo ? want.hi : want.hi == known.hi ? want.lo : want.hi - want.lo;
   }
 
   void accumulate(const Inst& i, const Gp& acc) {
@@ -207,13 +275,23 @@ private:
     if (!i.checked && value.op == Op::Mul && s.reg == kNone && s.usesLeft == 1 && is32(fn_.range({value.a})) &&
         is32(fn_.range({value.b}))) {
       const uint8_t l = get({value.a}), r = get({value.b});
-      a_.umaddl(acc, w(l), w(r), acc);
+      withMask(l, [&](uint8_t masked) { a_.umaddl(acc, w(masked), w(r), acc); });
       done({value.a});
       done({value.b});
       return;
     }
-    add(acc, acc, x(get(v)), i.checked);
+    withMask(get(v), [&](uint8_t masked) { add(acc, acc, x(masked), i.checked); });
     done(v);
+  }
+
+  /// Passes on a register with the value of `r`, or zero if a branchless filter rejected the row.
+  template <class F>
+  void withMask(uint8_t r, F&& f) {
+    if (mask_ == kNone) return f(r);
+    const uint8_t t = allocTemp();
+    a_.and_(x(t), x(r), x(mask_));
+    f(t);
+    freeTemp(t);
   }
 
   void flush(const Inst& i, const Gp& acc) {
@@ -234,13 +312,6 @@ private:
     a_.b_hs(overflow_); // carry set
   }
 
-  void compare(uint8_t r, uint64_t imm, bool narrow) {
-    withImmediate(imm, [&](const auto& i) {
-      if (narrow) a_.cmp(w(r), i.w);
-      else a_.cmp(x(r), i.x);
-    });
-  }
-
   /// Passes `imm` as an instruction operand if it encodes as one, else in a temporary register.
   template <class F>
   void withImmediate(uint64_t imm, F&& f) {
@@ -257,12 +328,14 @@ private:
   }
 
   const ir::Function& fn_;
+  const Strategy strategy_;
   a64::Assembler& a_;
   std::pmr::vector<Slot> slots_;
   const Gp morsel_ = a64::x0, state_ = a64::x1, row_ = a64::x2, end_ = a64::x3;
   const asmjit::Label nextRow_ = a_.new_label();
   asmjit::Label overflow_;
   bool overflowUsed_ = false;
+  uint8_t mask_ = kNone; // Branchless: all ones if the current row passed the filters, else zero
   uint8_t nextFixed_ = 4;
   uint32_t freeTemps_ = 0b111111u << 12; // x12-x17
 };
@@ -285,11 +358,11 @@ Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
 
 Compiler::~Compiler() = default;
 
-PipelineFn Compiler::publish(const ir::Function& fn) {
+PipelineFn Compiler::publish(const ir::Function& fn, Strategy strategy) {
   Backend& b = *backend_;
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
-  Lowering(fn, b.assembler, &arena_).run();
+  Lowering(fn, strategy, b.assembler, &arena_).run();
   b.errors.rethrow();
   PipelineFn result = nullptr;
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.

@@ -139,11 +139,11 @@ void testIr() {
   }
 }
 
-void testQ6Edges() {
+void testQ6Edges(Strategy strategy) {
   Compiler compiler;
   for (size_t rows : {0, 1, 2, 3, 65535, 65536, 65537, 200000}) {
     const LineitemData data(rows, rows);
-    const auto pipeline = compiler.compile<Lineitem, Q6State>(rows, [](auto s) { planQ6(s, {}); });
+    const auto pipeline = compiler.compile<Lineitem, Q6State>(rows, strategy, [](auto s) { planQ6(s, {}); });
     Q6State state{{99}, {99}}; // run() must reset it
     check(pipeline.run(data.view(), state) == Status::Ok && state == q6Reference(data.view(), {}), std::format("{} rows", rows));
     check(q6Baseline(data.view(), {}) == state && q6ShortCircuit(data.view(), {}) == state, "C++ variants agree");
@@ -151,19 +151,19 @@ void testQ6Edges() {
   const LineitemData data(1000, 1);
   Q6Params none;
   none.from = date(2005, 1, 1), none.to = date(2006, 1, 1);
-  const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, [&](auto s) { planQ6(s, none); });
+  const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, strategy, [&](auto s) { planQ6(s, none); });
   Q6State state;
   check(pipeline.run(data.view(), state) == Status::Ok && !state.result(), "SUM over no rows is NULL");
-  const auto small = compiler.compile<Lineitem, Q6State>(999, [](auto s) { planQ6(s, {}); });
+  const auto small = compiler.compile<Lineitem, Q6State>(999, strategy, [](auto s) { planQ6(s, {}); });
   checkThrows<std::invalid_argument>([&] { (void)small.run(data.view(), state); }, "more rows than compiled for");
 }
 
 /// A morsel must read exactly rows [begin, end) and add to what the state already holds.
-void testMorsels() {
+void testMorsels(Strategy strategy) {
   const LineitemData data(1000, 5);
   const auto view = data.view();
   Compiler compiler;
-  const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, [](auto s) { planQ6(s, {}); });
+  const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, strategy, [](auto s) { planQ6(s, {}); });
   Q6State state;
   for (uint64_t begin = 0, step = 1; begin < 1000; begin += step, step = step * 2 + 1) {
     const Morsel m{view.pointers(), begin, std::min<uint64_t>(begin + step, 1000)};
@@ -173,14 +173,14 @@ void testMorsels() {
 }
 
 /// Random parameters, including inverted and out-of-domain intervals.
-void testQ6Random() {
+void testQ6Random(Strategy strategy) {
   Compiler compiler;
   const LineitemData data(3000, 7);
   const auto view = data.view();
   std::mt19937_64 rng(11);
   for (int i = 0; i < 3000; ++i) {
     const Q6Params q{{rng() % 2700}, {rng() % 2700}, {rng() % 13}, {rng() % 13}, {rng() % 53}};
-    const auto pipeline = compiler.compile<Lineitem, Q6State>(view.rows(), [&](auto s) { planQ6(s, q); });
+    const auto pipeline = compiler.compile<Lineitem, Q6State>(view.rows(), strategy, [&](auto s) { planQ6(s, q); });
     Q6State state;
     check(pipeline.run(view, state) == Status::Ok && state == q6Reference(view, q),
           std::format("Q6 from={} to={} disc=[{},{}] qty<{}", q.from.raw, q.to.raw, q.discountLo.raw, q.discountHi.raw, q.quantity.raw));
@@ -188,7 +188,7 @@ void testQ6Random() {
 }
 
 /// Bounds that do not fit an instruction, 64-bit comparisons and every comparison operator.
-void testWide() {
+void testWide(Strategy strategy) {
   Compiler compiler;
   std::mt19937_64 rng(3);
   const auto random32 = [&] { return static_cast<uint32_t>(rng() >> (32 + rng() % 32)); };
@@ -201,7 +201,7 @@ void testWide() {
     const uint64_t p = rng() >> (rng() % 64);
     const int op = round % 5;
     // sum(a) where a <op> k and a * b >= p; the product is a 64-bit value
-    const auto pipeline = compiler.compile<Wide, WideState>(a.size(), [&](auto s) {
+    const auto pipeline = compiler.compile<Wide, WideState>(a.size(), strategy, [&](auto s) {
       const auto x = s[Wide::a];
       const Dec<0> c{k};
       s.filter(op == 0 ? x < c : op == 1 ? x <= c : op == 2 ? x > c : op == 3 ? x >= c : x == c, x * s[Wide::b] >= Dec<0>{p});
@@ -220,10 +220,10 @@ void testWide() {
 }
 
 /// One predicate in two filters: its operand must stay available for the second one.
-void testRepeatedPredicate() {
+void testRepeatedPredicate(Strategy strategy) {
   const LineitemData data(500, 17);
   Compiler compiler;
-  const auto pipeline = compiler.compile<Lineitem, Q6State>(500, [](auto s) {
+  const auto pipeline = compiler.compile<Lineitem, Q6State>(500, strategy, [](auto s) {
     const auto cheap = s[Lineitem::discount] <= 0.04_dec;
     s.filter(cheap);
     s.filter(s[Lineitem::quantity] < 30_dec, cheap);
@@ -235,8 +235,37 @@ void testRepeatedPredicate() {
             got == q6Reference(data.view(), {{0}, {9999}, {0}, {4}, {30}}), "predicate used by two filters");
 }
 
+/// Accumulators before, between and after two filters see different rows.
+void testTwoFilters(Strategy strategy) {
+  struct State {
+    Count all, some;
+    Dec<2> price;
+    Count few;
+  } got, want;
+  const LineitemData data(2000, 13);
+  for (size_t i = 0; i < data.price.size(); ++i) {
+    ++want.all.raw;
+    if (data.discount[i] < 3 || data.quantity[i] > 40) continue;
+    ++want.some.raw;
+    if (data.shipdate[i] < 1000 || data.price[i] < 5'000'001) continue;
+    want.price.raw += data.price[i];
+    ++want.few.raw;
+  }
+  Compiler compiler;
+  const auto pipeline = compiler.compile<Lineitem, State>(2000, strategy, [](auto s) {
+    ++s.state(&State::all);
+    s.filter(s[Lineitem::discount] >= 0.03_dec, s[Lineitem::quantity] <= 40_dec);
+    ++s.state(&State::some);
+    s.filter(s[Lineitem::shipdate] >= Date{1000}, s[Lineitem::extendedprice] > 50000.00_dec);
+    s.state(&State::price) += s[Lineitem::extendedprice];
+    ++s.state(&State::few);
+  });
+  check(pipeline.run(data.view(), got) == Status::Ok && got.all == want.all && got.some == want.some &&
+            got.price == want.price && got.few == want.few, "two filters");
+}
+
 /// Products whose factors themselves exceed 32 bits.
-void testProductChain() {
+void testProductChain(Strategy strategy) {
   LineitemData data(1000, 9);
   data.price[0] = Lineitem::extendedprice.max, data.discount[0] = 10, data.quantity[0] = 50;
   struct ChainState {
@@ -245,21 +274,21 @@ void testProductChain() {
   for (size_t i = 0; i < data.price.size(); ++i)
     want.sum.raw += uint64_t{data.price[i]} * data.discount[i] * data.quantity[i] * data.discount[i];
   Compiler compiler;
-  const auto pipeline = compiler.compile<Lineitem, ChainState>(1000, [](auto s) {
+  const auto pipeline = compiler.compile<Lineitem, ChainState>(1000, strategy, [](auto s) {
     const auto discount = s[Lineitem::discount];
     s.state(&ChainState::sum) += s[Lineitem::extendedprice] * discount * s[Lineitem::quantity] * discount;
   });
   check(pipeline.run(data.view(), got) == Status::Ok && got.sum == want.sum, "price * discount * quantity * discount");
 }
 
-void testOverflow() {
+void testOverflow(Strategy strategy) {
   Compiler compiler;
   const auto plan = [](auto s) {
     s.state(&WideState::sum) += s[Wide::a] * s[Wide::b];
     ++s.state(&WideState::rows);
   };
   const uint32_t m = UINT32_MAX;
-  const auto pipeline = compiler.compile<Wide, WideState>(100'000, plan);
+  const auto pipeline = compiler.compile<Wide, WideState>(100'000, strategy, plan);
   WideState state;
   check(pipeline.run(WideData({m}, {m}).view(), state) == Status::Ok && state.sum.raw == uint64_t{m} * m, "largest product fits");
   // m*m + 2m = 2^64 - 1, the largest representable sum
@@ -269,17 +298,17 @@ void testOverflow() {
   x[0] = y[0] = x[69'999] = y[69'999] = m;
   check(pipeline.run(WideData(x, y).view(), state) == Status::Overflow, "overflow while merging into the state");
   // One row cannot overflow, so the check disappears.
-  check(compiler.compile<Wide, WideState>(1, plan).run(WideData({m}, {m}).view(), state) == Status::Ok, "unchecked sum");
+  check(compiler.compile<Wide, WideState>(1, strategy, plan).run(WideData({m}, {m}).view(), state) == Status::Ok, "unchecked sum");
 }
 
-void testSchema() {
+void testSchema(Strategy strategy) {
   WideData data({1}, {1});
   data.c[0] = 8;
   checkThrows<std::runtime_error>([&] { data.view(); }, "value outside the schema bounds");
   data.c[0] = 7;
   Compiler compiler;
   // c is always 7, so the sum is over a constant.
-  const auto pipeline = compiler.compile<Wide, WideState>(1, [](auto s) { s.state(&WideState::sum) += s[Wide::a] * s[Wide::c]; });
+  const auto pipeline = compiler.compile<Wide, WideState>(1, strategy, [](auto s) { s.state(&WideState::sum) += s[Wide::a] * s[Wide::c]; });
   WideState state;
   check(pipeline.run(data.view(), state) == Status::Ok && state.sum.raw == 7, "constant column");
 }
@@ -289,14 +318,21 @@ void testSchema() {
 int main() {
   testTypes();
   testIr();
-  testQ6Edges();
-  testMorsels();
-  testQ6Random();
-  testWide();
-  testRepeatedPredicate();
-  testProductChain();
-  testOverflow();
-  testSchema();
+  for (Strategy s : kStrategies) {
+    testQ6Edges(s);
+    testMorsels(s);
+    testQ6Random(s);
+    testWide(s);
+    testTwoFilters(s);
+    testRepeatedPredicate(s);
+    testProductChain(s);
+    testOverflow(s);
+    testSchema(s);
+    if (failures) {
+      std::println(stderr, "with strategy {}", name(s));
+      break;
+    }
+  }
   if (failures) std::println(stderr, "{} checks failed", failures);
   else std::println("all tests passed");
   return failures != 0;

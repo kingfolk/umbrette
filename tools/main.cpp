@@ -40,8 +40,8 @@ double percentile(std::vector<uint64_t>& v, double p) {
   return static_cast<double>(v[static_cast<size_t>(p * static_cast<double>(v.size() - 1))]);
 }
 
-auto compileQ6(Compiler& compiler, uint64_t maxRows, const Q6Params& params) {
-  return compiler.compile<Lineitem, Q6State>(maxRows, [&](auto scan) { planQ6(scan, params); });
+auto compileQ6(Compiler& compiler, uint64_t maxRows, Strategy strategy, const Q6Params& params) {
+  return compiler.compile<Lineitem, Q6State>(maxRows, strategy, [&](auto scan) { planQ6(scan, params); });
 }
 
 std::string show(const Q6State& s) {
@@ -102,21 +102,23 @@ std::vector<Q6Params> specParams() {
 void sweep(const TableView<Lineitem>& table) {
   Compiler compiler;
   for (const Q6Params& q : specParams()) {
-    const Q6State jit = runQ6(compileQ6(compiler, table.rows(), q), table);
-    if (jit != q6Reference(table, q)) throw std::runtime_error("generated code and C++ reference disagree");
-    std::println("{},{},{},{},{}", q.from.raw, q.discountLo.raw, q.quantity.raw, show(jit), jit.rows.raw);
+    const Q6State want = q6Reference(table, q);
+    for (Strategy s : kStrategies)
+      if (runQ6(compileQ6(compiler, table.rows(), s, q), table) != want)
+        throw std::runtime_error(std::format("strategy {} and the C++ reference disagree", name(s)));
+    std::println("{},{},{},{},{}", q.from.raw, q.discountLo.raw, q.quantity.raw, show(want), want.rows.raw);
   }
 }
 
 /// Prints the IR and the machine code as an assembler source file.
-void dump(uint64_t maxRows) {
+void dump(uint64_t maxRows, Strategy strategy) {
   ir::Function fn(std::pmr::get_default_resource(), maxRows);
   planQ6(Scan<Lineitem, Q6State>(&fn), {});
   std::string text = fn.dump();
   for (size_t at = 0; (at = text.find('\n', at)) != text.npos && ++at < text.size();) text.insert(at, "// ");
-  std::print("// {}", text);
+  std::print("// Strategy {}\n// {}", name(strategy), text);
   Compiler compiler;
-  const auto pipeline = compileQ6(compiler, maxRows, {});
+  const auto pipeline = compileQ6(compiler, maxRows, strategy, {});
   for (uint32_t word : compiler.lastCode()) std::println(".long {:#010x}", word);
 }
 
@@ -127,7 +129,7 @@ void cold() {
   Q6State state;
   const uint64_t start = nowNs();
   Compiler compiler;
-  const auto pipeline = compileQ6(compiler, 6'001'215, {});
+  const auto pipeline = compileQ6(compiler, 6'001'215, Strategy::ShortCircuit, {});
   pipeline.function()(&morsel, &state);
   std::println("{}", nowNs() - start);
 }
@@ -137,41 +139,44 @@ void bench(const TableView<Lineitem>& table, int repeats) {
   const void* none[columnCount<Lineitem>]{};
   const Morsel empty{none, 0, 0};
   Q6State state;
-  std::vector<uint64_t> build, publish, total;
-  for (int i = 0; i < 20'000; ++i) {
-    uint64_t planned = 0;
-    const uint64_t start = nowNs();
-    const auto pipeline = compiler.compile<Lineitem, Q6State>(table.rows(), [&](auto scan) {
-      planQ6(scan, {});
-      planned = nowNs();
-    });
-    pipeline.function()(&empty, &state);
-    const uint64_t end = nowNs();
-    build.push_back(planned - start);
-    publish.push_back(end - planned);
-    total.push_back(end - start);
+  std::println("compile, warm context, 10000 runs (us)   plan to IR      IR to called code   total");
+  std::println("                                          P50    P99      P50    P99       P50    P99");
+  for (Strategy s : kStrategies) {
+    std::vector<uint64_t> build, publish, total;
+    for (int i = 0; i < 10'000; ++i) {
+      uint64_t planned = 0;
+      const uint64_t start = nowNs();
+      const auto pipeline = compiler.compile<Lineitem, Q6State>(table.rows(), s, [&](auto scan) {
+        planQ6(scan, {});
+        planned = nowNs();
+      });
+      pipeline.function()(&empty, &state);
+      const uint64_t end = nowNs();
+      build.push_back(planned - start);
+      publish.push_back(end - planned);
+      total.push_back(end - start);
+    }
+    std::print("  {:36}", name(s));
+    for (auto* v : {&build, &publish, &total}) std::print("  {:5.2f}  {:5.2f}   ", percentile(*v, .5) / 1e3, percentile(*v, .99) / 1e3);
+    std::println("");
   }
-  std::println("compile, warm context, 20000 runs (us)   P50      P99");
-  const auto line = [](const char* name, std::vector<uint64_t>& v) {
-    std::println("  {:36} {:6.2f}   {:6.2f}", name, percentile(v, .5) / 1e3, percentile(v, .99) / 1e3);
-  };
-  line("plan to IR", build);
-  line("IR to called machine code", publish);
-  line("total", total);
 
   const Q6State expected = q6Reference(table, {});
   std::println("\nexecute, {} rows, {:.2f}% match, {} runs (ms)   min   median   ns/row", table.rows(),
                100.0 * static_cast<double>(expected.rows.raw) / static_cast<double>(table.rows()), repeats);
-  const auto pipeline = compileQ6(compiler, table.rows(), {});
   struct Variant {
-    const char* name;
+    std::string name;
     std::function<Q6State()> run;
     std::vector<uint64_t> times = {};
-  } variants[] = {
-      {"JIT A, short-circuit", [&] { return runQ6(pipeline, table); }},
+  };
+  std::vector<Variant> variants{
       {"C++ -O2, short-circuit", [&] { return q6ShortCircuit(table, {}); }},
       {"C++ -O2, fastest scalar (baseline)", [&] { return q6Baseline(table, {}); }},
   };
+  std::vector<Pipeline<Lineitem, Q6State>> pipelines;
+  for (Strategy s : kStrategies) pipelines.push_back(compileQ6(compiler, table.rows(), s, {}));
+  for (size_t i = 0; i < pipelines.size(); ++i)
+    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return runQ6(pipelines[i], table); });
   for (int i = 0; i < repeats; ++i) { // take turns, so that other load on the machine hits all of them
     for (Variant& v : variants) {
       const uint64_t start = nowNs();
@@ -192,7 +197,7 @@ int usage() {
                        "       umbrette sweep <dir>           run Q6 with every TPC-H parameter set\n"
                        "       umbrette bench <dir> [runs]    measure compilation and execution\n"
                        "       umbrette cold                  time the first compilation of the process, in ns\n"
-                       "       umbrette dump                  print IR and machine code as assembler input");
+                       "       umbrette dump [strategy 0-2]   print IR and machine code as assembler input");
   return 2;
 }
 
@@ -203,7 +208,7 @@ int main(int argc, char** argv) try {
   if (args.empty()) return usage();
   preferPerformanceCores();
   if (args[0] == "cold") return cold(), 0;
-  if (args[0] == "dump") return dump(6'001'215), 0;
+  if (args[0] == "dump") return dump(6'001'215, kStrategies.at(args.size() > 1 ? std::strtoul(argv[2], nullptr, 10) : 0)), 0;
   if (args.size() < 2) return usage();
   if (args[0] == "import") return importCsv<Lineitem>(args[1]), 0;
   const MappedTable<Lineitem> table(args[1]);
@@ -211,7 +216,7 @@ int main(int argc, char** argv) try {
   if (args[0] == "bench") return bench(table.view(), args.size() > 2 ? std::max(1, std::atoi(argv[3])) : 31), 0;
   if (args[0] != "q6") return usage();
   Compiler compiler;
-  std::println("{}", show(runQ6(compileQ6(compiler, table.view().rows(), {}), table.view())));
+  std::println("{}", show(runQ6(compileQ6(compiler, table.view().rows(), Strategy::Branchless, {}), table.view())));
   return 0;
 } catch (const std::exception& e) {
   std::println(stderr, "umbrette: {}", e.what());

@@ -98,6 +98,22 @@ private:
   ir::Function* fn_;
 };
 
+/// How a filter is lowered. The plan and the IR do not depend on it.
+enum class Strategy : uint8_t {
+  ShortCircuit, // A: one early exit per predicate
+  MergedBranch, // B: evaluate all predicates, then take one branch
+  Branchless,   // B': evaluate all predicates, then accumulate zero for rows that fail
+};
+inline constexpr std::array kStrategies{Strategy::ShortCircuit, Strategy::MergedBranch, Strategy::Branchless};
+constexpr const char* name(Strategy s) {
+  switch (s) {
+  case Strategy::ShortCircuit: return "A, short-circuit";
+  case Strategy::MergedBranch: return "B, merged branch";
+  case Strategy::Branchless: return "B', branchless";
+  }
+  return "?";
+}
+
 class Compiler;
 
 /// Executable code of one pipeline. Must not outlive the Compiler that made it.
@@ -138,12 +154,12 @@ public:
 
   /// `plan(Scan<Table, State>)` describes the pipeline.
   template <class Table, class State, class Plan>
-  Pipeline<Table, State> compile(uint64_t maxRows, Plan&& plan) {
+  Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan) {
     arena_.release();
     ir::Function fn(&arena_, maxRows);
     plan(Scan<Table, State>(&fn));
     fn.countUses();
-    return {this, publish(fn), maxRows};
+    return {this, publish(fn, strategy), maxRows};
   }
 
   /// Machine code of the last compilation, for disassembly.
@@ -151,7 +167,7 @@ public:
   void release(PipelineFn fn) noexcept;
 
 private:
-  PipelineFn publish(const ir::Function& fn);
+  PipelineFn publish(const ir::Function& fn, Strategy strategy);
   struct Backend;
   std::array<std::byte, 8192> buffer_;
   std::pmr::monotonic_buffer_resource arena_{buffer_.data(), buffer_.size()};

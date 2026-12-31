@@ -4,7 +4,16 @@ A minimal query compiler in the spirit of [Umbra](https://umbra-db.com): a typed
 small SSA expression IR, and the IR becomes AArch64 machine code in about a microsecond. No LLVM, no
 MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
 
-Status: TPC-H Q6 with strategy A, one fused loop with an early exit per predicate.
+Status: TPC-H Q6, with three ways to lower its filter from the same plan and IR.
+
+| Strategy | Lowering | Q6, SF1, one thread |
+|---|---|---|
+| A, short-circuit | one early exit per predicate | 10.1 ms |
+| B, merged branch | `cmp` + `ccmp` chain, one branch | 5.4 ms |
+| B', branchless | the same chain into a mask, rejected rows add zero | 4.6 ms |
+| C++ `-O2`, fastest scalar loop | | 5.8 ms |
+
+Best of 101 runs on an Apple M1. Compiling takes about 1 us with a warm context.
 
 ## Build and run
 
@@ -23,7 +32,7 @@ build/umbrette bench data/sf1   # compile latency and execution time
 To read the generated code:
 
 ```sh
-build/umbrette dump > q6.s && clang -c -x assembler q6.s -o q6.o && otool -tv q6.o
+build/umbrette dump 1 > q6.s && clang -c -x assembler q6.s -o q6.o && otool -tv q6.o
 ```
 
 ## Layout

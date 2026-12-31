@@ -1,10 +1,11 @@
 # umbrette
 
 A minimal query compiler in the spirit of [Umbra](https://umbra-db.com): a typed C++ plan becomes a
-small SSA expression IR, and the IR becomes AArch64 machine code in about a microsecond. No LLVM, no
-MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
+small SSA expression IR, and the IR becomes AArch64 machine code in about a microsecond per pipeline. No
+LLVM, no MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
 
-Status: TPC-H Q1, Q3 and Q6, with four ways to lower a filter from the same plan and IR.
+Status: all 22 queries of TPC-H, on one or several cores, with four ways to lower a filter from the same
+plan and IR.
 
 | Strategy | Lowering | Q6 | Q1 | Q3 |
 |---|---|---|---|---|
@@ -15,8 +16,53 @@ Status: TPC-H Q1, Q3 and Q6, with four ways to lower a filter from the same plan
 | C++ `-O2`, fastest scalar loop, for Q1 and Q3 the same algorithm | | 5.7 ms | 19.3 ms | 19.3 ms |
 | C++ `-O2`, fastest NEON loop | | 1.6 ms | | |
 
-SF1, one thread, best of 31 to 101 runs on an Apple M1. With a warm context, compiling takes about
-1 us for Q1 and Q6 and 3 us for the three pipelines of Q3.
+SF1, one thread, best of 31 to 101 runs on an Apple M1.
+
+## All of TPC-H
+
+Median in ms on an Apple M1 with 16 GB, next to DuckDB 2.0.1 with the same data and as many threads. All
+queries use strategy C, the validation parameters of the specification and a warm context for compiling.
+
+| Query | Pipelines | Compile | SF1, 1 thread | DuckDB | SF1, 8 threads | DuckDB | SF10, 8 threads | DuckDB |
+|---|---|---|---|---|---|---|---|---|
+| Q1 | 1 | 1.4 us | 17.5 | 94.8 | 3.61 | 21.4 | 35.7 | 190 |
+| Q2 | 6 | 7.2 us | 1.23 | 9.33 | 0.41 | 6.70 | 3.76 | 20.6 |
+| Q3 | 3 | 2.9 us | 10.1 | 47.6 | 2.80 | 15.6 | 54.2 | 123 |
+| Q4 | 2 | 1.8 us | 20.4 | 41.4 | 3.92 | 13.0 | 39.0 | 117 |
+| Q5 | 6 | 5.5 us | 7.51 | 52.4 | 1.93 | 16.5 | 18.7 | 125 |
+| Q6 | 1 | 0.8 us | 1.32 | 30.6 | 0.72 | 7.01 | 7.20 | 59.9 |
+| Q7 | 5 | 5.4 us | 6.13 | 52.0 | 1.92 | 16.8 | 18.7 | 128 |
+| Q8 | 8 | 7.8 us | 8.60 | 50.6 | 2.37 | 16.7 | 25.3 | 117 |
+| Q9 | 6 | 6.2 us | 14.9 | 180 | 4.42 | 49.8 | 76.6 | 534 |
+| Q10 | 4 | 3.4 us | 6.24 | 81.4 | 2.27 | 31.1 | 33.6 | 237 |
+| Q11 | 3 | 2.6 us | 0.96 | 9.09 | 0.45 | 4.92 | 3.98 | 21.8 |
+| Q12 | 2 | 2.3 us | 4.98 | 59.1 | 1.39 | 15.1 | 14.9 | 132 |
+| Q13 | 2 | 1.5 us | 21.4 | 174 | 10.7 | 51.6 | 86.8 | 430 |
+| Q14 | 2 | 1.9 us | 1.64 | 40.2 | 0.70 | 14.2 | 7.11 | 115 |
+| Q15 | 2 | 1.6 us | 1.54 | 33.9 | 1.59 | 9.60 | 14.6 | 85.4 |
+| Q16 | 3 | 4.0 us | 4.76 | 29.7 | 3.97 | 17.1 | 15.1 | 94.8 |
+| Q17 | 3 | 2.6 us | 10.1 | 52.9 | 1.99 | 14.8 | 23.1 | 122 |
+| Q18 | 3 | 2.4 us | 15.9 | 176 | 3.58 | 37.0 | 35.6 | 390 |
+| Q19 | 2 | 3.1 us | 1.65 | 51.7 | 0.77 | 18.3 | 7.93 | 101 |
+| Q20 | 6 | 6.0 us | 5.21 | 58.6 | 1.53 | 18.4 | 15.0 | 125 |
+| Q21 | 5 | 5.0 us | 23.9 | 121 | 5.67 | 32.6 | 101 | 286 |
+| Q22 | 3 | 4.7 us | 2.97 | 28.0 | 0.93 | 19.0 | 7.32 | 64.2 |
+| Sum | | | 189 | 1475 | 57.6 | 447 | 645 | 3620 |
+
+umbrette reads columns that are mapped into memory and as narrow as their values, and somebody has written
+each plan by hand. DuckDB parses, plans and optimizes SQL, which takes up to 3 ms of its times, and reads its own
+compressed file. So the table shows what generated code can do with a good plan, not that one system could
+replace the other.
+`build/umbrette tpch data/sf1` and `scripts/bench_duckdb.py 1 8` print the columns.
+
+- umbrette is faster on every query: at SF1 by a factor of 2 to 31 with one thread and 3 to 24 with eight, and
+  at SF10 by 2 to 16 with eight. The geometric means are 9, 9 and 6.
+- Compiling takes 1 to 8 us for a whole query.
+- Q13 and Q15 are slower with eight workers than with four (10.6 ms against 7.3 ms and 1.6 ms against 1.2 ms
+  at SF1). All workers add to the same few counters, and the performance and the efficiency cores take the
+  cache lines from each other. Sums per worker would avoid that, but are not implemented.
+- Q16 hardly gains from more workers, because sorting and printing its 18,000 rows takes most of the time and
+  one thread does it.
 
 ## Build and run
 
@@ -29,6 +75,7 @@ ctest --test-dir build          # unit and differential tests, no data needed
 scripts/gen_tpch.sh 1           # TPC-H SF1 into data/sf1
 build/umbrette run q6 data/sf1  # 123141078.2283
 scripts/check.sh q3 1           # all parameter sets of a query against DuckDB
+build/umbrette tpch data/sf1    # compile and execution times of all queries
 build/umbrette bench q1 data/sf1 # compile latency and execution time on one thread
 build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
 ```
@@ -121,21 +168,56 @@ takes twice as long on one thread, and with all eight cores it was slower than w
 performance and the efficiency cores have separate L2 caches and take the directory's cache lines from
 each other.
 
-The memory of the last eight arrays and directories is kept for the next query. New pages are slow to touch
+The memory of the last sixteen arrays and directories is kept for the next query. New pages are slow to touch
 first, and eight workers are no faster at it than one. Q3 at SF10 uses 100 MB in total.
+
+## The other queries
+
+Each query is one file in `src/queries/`: its pipelines, a few lines of C++ that sort and print the result, its
+parameter sets, and the same in SQL. `scripts/check.sh` compares them with DuckDB, 772 parameter sets in
+all. (Q11 has a constant that should shrink with the scale factor. It does not here, as in DuckDB's version, so
+at SF10 the result is empty.) A handful of operators is enough for all of them:
+
+- **Dense tables.** The keys of TPC-H are numbers without large gaps, so most joins, and every GROUP BY such a
+  key, use an array with an entry for each key instead of a hash table. All entries start as zero, which
+  stands for "no partner". A row whose key lies beyond the end goes to the next iteration.
+- **Marks and optional fields.** `EXISTS` sets a flag in an entry, and `NOT EXISTS` skips rows that find one. A
+  `Maybe<L>` field holds nothing or a value, so one lookup answers both whether there is a partner and what
+  its nation is.
+- **Merged entries.** If the type of an entry says how to merge two of them, its hash table accepts several
+  entries with the same key. That is a `GROUP BY` or a `DISTINCT` over keys of up to 64 bits.
+- **Minimum and maximum** in a shared entry, with one atomic instruction each. Q21 needs no more than these: an
+  order has another supplier if the smallest and the largest supplier key differ.
+- **Names from a fixed list**, such as nations and part types, are stored as their position in the sorted
+  list. `LIKE`, `IN` and `CASE` on them are evaluated for every name while compiling and become a range check
+  or a table of bytes behind the code.
+- **Text.** The runtime evaluates `LIKE` on a comment or a part name for a whole vector at once: it searches the
+  text of all its rows for the first piece of the pattern with NEON and looks at the hits only.
+- **Scalar subqueries** are pipelines of their own, whose result goes into a table with one entry.
+
+Generated code still never calls the runtime.
+
+What this does not do: `LIKE` with `_`, more than 4 GB of text in one column, and keys above 2^32. A dense table
+takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| `src/umb/types.h` | `Date`, `Dec<Scale>`: SQL types whose unit and scale are part of the C++ type |
-| `src/umb/table.h` | schema with value bounds, checked when a table is loaded; mmap column store |
-| `src/umb/codegen.h` | typed plan API (`Scan`, `Val`, `Pred`, `Ref`), `Compiler`, `Pipeline` |
+| `src/umb/types.h` | `Date`, `Dec<Scale>`, `Enum`, `Maybe`: SQL types whose unit and scale are part of the C++ type |
+| `src/umb/schema.h` | the tables of TPC-H, with bounds for the values of each column |
+| `src/umb/table.h` | checks the bounds when a table is loaded; mmap column store |
+| `src/umb/codegen.h` | typed plan API (`Scan`, `Val`, `Pred`, `Place`, `Ref`), `Compiler`, `Pipeline` |
 | `src/umb/ir.h` | the IR; value ranges drive folding and decide which sums need overflow checks |
 | `src/umb/lower_a64.cpp` | IR to AArch64: fixed registers for columns and sums, a small pool for the rest |
 | `src/umb/vector_filter.*` | NEON filter primitives that turn predicates into a selection vector |
-| `src/umb/hash_table.*` | hash table for joins: chained entries, Bloom tags in the directory |
+| `src/umb/like.*` | `LIKE` patterns |
+| `src/umb/hash_table.*` | hash table for joins and groups: chained entries, Bloom tags in the directory |
+| `src/umb/dense_table.*` | table with an entry for every key up to the largest one |
+| `src/umb/memory.*` | keeps the memory of tables for the next query |
 | `src/umb/run.cpp` | feeds morsels or selection vectors to generated code, one state per worker |
 | `src/umb/worker_pool.*` | threads that share the work of a loop |
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
-| `src/queries/` | the plans and independent C++ versions |
+| `src/queries/program.h` | a query as a sequence of pipelines, and the list of all queries |
+| `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6 |
+| `tools/main.cpp` | the command line |

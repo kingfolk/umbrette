@@ -32,12 +32,12 @@ Q3Query::Q3Query(Compiler& compiler, const Q3Tables& t, Strategy s, const Q3Para
       orders_(compiler.compile<Orders, Q3State>(t.orders.rows(), s, [&](auto scan) { planQ3Orders(scan, q); })),
       lineitem_(compiler.compile<Lineitem, Q3State>(t.lineitem.rows(), s, [&](auto scan) { planQ3Lineitem(scan, q); })) {}
 
-Q3Result Q3Query::run(const Q3Tables& t) const {
+Q3Result Q3Query::run(const Q3Tables& t, WorkerPool& pool) const {
   Q3State state;
-  if (customer_.run(t.customer, state) != Status::Ok || orders_.run(t.orders, state) != Status::Ok ||
-      lineitem_.run(t.lineitem, state) != Status::Ok)
+  if (customer_.run(t.customer, state, pool) != Status::Ok || orders_.run(t.orders, state, pool) != Status::Ok ||
+      lineitem_.run(t.lineitem, state, pool) != Status::Ok)
     throw std::overflow_error("Q3 revenue exceeds 64 bits");
-  return topQ3(state);
+  return topQ3(state, pool);
 }
 
 namespace {
@@ -47,20 +47,37 @@ bool ranksBefore(const Q3Row& a, const Q3Row& b) {
   if (a.orderdate != b.orderdate) return a.orderdate < b.orderdate;
   return a.orderkey < b.orderkey;
 }
+
+/// Adds a row to a heap of the best rows, whose front is the worst of them.
+void offer(Q3Result& top, const Q3Row& row) {
+  top.push_back(row);
+  std::ranges::push_heap(top, ranksBefore);
+  if (top.size() > kLimit) {
+    std::ranges::pop_heap(top, ranksBefore);
+    top.pop_back();
+  }
+}
 } // namespace
 
-Q3Result topQ3(const Q3State& state) {
-  Q3Result top; // a heap whose front is the worst row kept
-  for (const OrderEntry& e : state.orders.entries()) {
-    if (!e.rows.raw) continue;
-    if (top.size() == kLimit && e.revenue < top.front().revenue) continue; // almost every order
-    top.push_back({{e.header.key}, e.revenue, e.orderdate.value(), e.shippriority.value()});
-    std::ranges::push_heap(top, ranksBefore);
-    if (top.size() > kLimit) {
-      std::ranges::pop_heap(top, ranksBefore);
-      top.pop_back();
-    }
-  }
+Q3Result topQ3(const Q3State& state, WorkerPool& pool) {
+  struct alignas(kCacheLine) Local {
+    Q3Result top;
+  };
+  std::vector<Local> locals(pool.size());
+  constexpr uint64_t kGrain = 4096;
+  pool.parallelFor(state.orders.size(), kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
+    Q3Result& top = locals[worker].top;
+    state.orders.forEachSpan(begin, end, [&](std::span<const OrderEntry> orders) {
+      for (const OrderEntry& e : orders) {
+        if (!e.rows.raw) continue;
+        if (top.size() == kLimit && e.revenue < top.front().revenue) continue; // almost every order
+        offer(top, {{e.header.key}, e.revenue, e.orderdate.value(), e.shippriority.value()});
+      }
+    });
+  });
+  Q3Result top;
+  for (const Local& local : locals)
+    for (const Q3Row& row : local.top) offer(top, row);
   std::ranges::sort_heap(top, ranksBefore);
   return top;
 }

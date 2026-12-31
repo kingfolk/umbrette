@@ -1,9 +1,13 @@
 #pragma once
 // Hash table for joins on a unique key, filled by one pipeline and then probed by others.
 //
-// Building has two phases. Generated code appends entries to one contiguous array; the array is
-// reserved for the largest possible number of rows, so appending only moves a cursor and generated code
-// never calls out. Then `build` links the entries into a directory of the right size.
+// Building has two phases. Generated code appends entries to a contiguous array, one per worker. The
+// arrays are reserved for the largest possible number of rows, so appending only moves a cursor and
+// generated code never calls out. Then `build` links the entries into a directory of the right size.
+//
+// Workers link without atomic instructions: the top bits of the hash divide the directory into partitions,
+// and one worker links all entries of a partition. The entries are sorted into partitions right after
+// they were written, while they are in the cache.
 //
 // A directory slot holds the address of a chain's first entry in its upper 48 bits and a small Bloom
 // filter over the chain in its lower 16. Most probes that find nothing stop there.
@@ -13,6 +17,9 @@
 #include <cstdint>
 #include <span>
 #include <type_traits>
+#include <vector>
+
+#include "umb/worker_pool.h"
 
 namespace umb {
 
@@ -35,27 +42,51 @@ inline constexpr auto kBloomTags = [] {
   return tags;
 }();
 
-/// Generated code relies on the member order and on the constants below.
+/// What generated code knows about a hash table. It relies on the member order.
+struct HashTableAccess {
+  uint64_t* directory = nullptr; // null until built
+  uint64_t shift = 0;            // slot = hash >> shift
+  std::byte* cursor = nullptr;   // where the worker's next entry goes
+};
+
+/// Generated code relies on the constants.
 class HashTableBase {
 public:
   static constexpr uint64_t kHashFactor = 0x9e3779b97f4a7c15; // the slot comes from the top bits of key * factor
   static constexpr uint32_t kTagShift = 21, kTagBits = 11;
+  static constexpr uint32_t kPartitionBits = 6, kPartitions = 1u << kPartitionBits;
 
   constexpr HashTableBase() = default;
   HashTableBase(const HashTableBase&) = delete;
   HashTableBase& operator=(const HashTableBase&) = delete;
   constexpr ~HashTableBase() {
-    if (begin) free();
+    if (memory) free();
   }
 
-  /// Makes room for `rows` zeroed entries. A table can be filled only once.
-  void reserve(uint64_t rows, uint32_t entryBytes);
+  /// Makes room for `rows` zeroed entries per worker. A table can be filled only once.
+  void reserve(uint64_t rows, uint32_t entryBytes, unsigned workers = 1);
+  /// Adds the entries that a worker has written behind its last one, up to `end`.
+  void publish(unsigned worker, std::byte* end) {
+    Run& run = runs[worker];
+    if (runs.size() > 1)
+      for (std::byte* p = run.end; p != end; p += stride) {
+        auto* entry = reinterpret_cast<EntryHeader*>(p);
+        run.partitions[entry->key * kHashFactor >> (64 - kPartitionBits)].push_back(entry);
+      }
+    run.end = end;
+  }
   /// Links the entries. Throws if two of them have the same key.
-  void build();
+  void build(WorkerPool& pool = WorkerPool::serial());
+
+  uint64_t size() const {
+    uint64_t bytes = 0;
+    for (const Run& run : runs) bytes += run.bytes();
+    return bytes / stride;
+  }
   /// What generated code does for a lookup. Returns null if there is no such key.
   const EntryHeader* find(uint32_t key) const {
     const uint64_t hash = key * kHashFactor;
-    const uint64_t slot = directory[hash >> shift];
+    const uint64_t slot = access.directory[hash >> access.shift];
     if (tagOf(hash) & ~slot) return nullptr;
     auto* entry = reinterpret_cast<const EntryHeader*>(slot >> 16);
     while (entry && entry->key != key) entry = reinterpret_cast<const EntryHeader*>(entry->next);
@@ -63,15 +94,22 @@ public:
   }
   static uint16_t tagOf(uint64_t hash) { return kBloomTags[hash >> kTagShift & ((1u << kTagBits) - 1)]; }
 
-  // All data is public: that keeps the layout standard, and generated code reads the first three anyway.
-  uint64_t* directory = nullptr; // null until built
-  uint64_t shift = 0;            // slot = hash >> shift
-  std::byte* cursor = nullptr;   // end of the entries
-  std::byte* begin = nullptr;
+  /// The entries of one worker.
+  struct alignas(kCacheLine) Run {
+    std::byte *begin = nullptr, *end = nullptr;
+    std::array<std::vector<EntryHeader*>, kPartitions> partitions; // unused if there is only one worker
+    uint64_t bytes() const { return static_cast<uint64_t>(end - begin); }
+  };
+
+  // All data is public: that keeps the layout standard. The access comes first, where generated code looks.
+  HashTableAccess access; // without a cursor; every worker has its own copy in its state
+  std::vector<Run> runs;
+  std::byte* memory = nullptr;
   uint64_t reservedBytes = 0, slots = 0;
-  uint32_t stride = 0;
+  uint32_t stride = 1;
 
 private:
+  bool link(EntryHeader& entry) noexcept;
   void free() noexcept;
 };
 
@@ -80,15 +118,23 @@ class HashTable : public HashTableBase {
   static_assert(offsetof(Entry, header) == 0 && std::is_same_v<decltype(Entry::header), EntryHeader>);
 
 public:
-  std::span<const Entry> entries() const {
-    return {reinterpret_cast<const Entry*>(begin), reinterpret_cast<const Entry*>(cursor)};
+  /// Calls f(entries) for spans that together hold the entries at positions [from, to).
+  template <class F>
+  void forEachSpan(uint64_t from, uint64_t to, F&& f) const {
+    for (const Run& run : runs) {
+      const uint64_t count = run.bytes() / sizeof(Entry);
+      if (from < count && from < to) f(std::span(reinterpret_cast<const Entry*>(run.begin), count).subspan(from, std::min(to, count) - from));
+      from -= std::min(from, count);
+      to -= std::min(to, count);
+    }
   }
   Entry* find(uint32_t key) { return const_cast<Entry*>(reinterpret_cast<const Entry*>(HashTableBase::find(key))); }
   /// Appends an entry from C++.
-  Entry& append(uint32_t key) {
-    Entry& e = *reinterpret_cast<Entry*>(cursor);
-    cursor += sizeof(Entry);
+  Entry& append(uint32_t key, unsigned worker = 0) {
+    std::byte* const p = runs[worker].end;
+    Entry& e = *reinterpret_cast<Entry*>(p);
     e.header.key = key;
+    publish(worker, p + sizeof(Entry));
     return e;
   }
 };

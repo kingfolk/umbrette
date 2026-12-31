@@ -508,6 +508,18 @@ void testParallelScans(Strategy strategy) {
 
 // ---- Joins -----------------------------------------------------------------------------------------
 
+/// `count` distinct keys, dense or spread over all 32 bits.
+std::vector<uint32_t> distinctKeys(size_t count, bool dense, std::mt19937_64& rng) {
+  std::unordered_set<uint32_t> seen;
+  std::vector<uint32_t> keys;
+  while (keys.size() < count) {
+    const auto k = dense ? static_cast<uint32_t>(keys.size() + 1) : static_cast<uint32_t>(rng() | 1);
+    if (seen.insert(k).second) keys.push_back(k);
+  }
+  std::ranges::shuffle(keys, rng);
+  return keys;
+}
+
 struct PlainEntry {
   using Key = Dec<0>;
   EntryHeader header;
@@ -522,7 +534,7 @@ void testHashTable() {
     table.reserve(rows, sizeof(PlainEntry));
     for (uint32_t k : keys) table.append(k);
     table.build();
-    bool ok = table.entries().size() == rows;
+    bool ok = table.size() == rows;
     for (uint32_t k : keys) ok &= table.find(k) && table.find(k)->header.key == k;
     for (size_t i = 0; i < 100'000; ++i) {
       const auto k = static_cast<uint32_t>(rng() >> (32 + rng() % 16));
@@ -537,6 +549,43 @@ void testHashTable() {
   checkThrows<std::logic_error>([&] { twice.reserve(2, sizeof(PlainEntry)); }, "filling a table twice");
 }
 
+/// Entries that several workers appended, some of them none or all.
+void testParallelBuild() {
+  std::mt19937_64 rng(71);
+  WorkerPool pool(5);
+  for (size_t rows : {0, 1, 63, 64, 65, 4095, 4096, 100'000}) {
+    for (unsigned spread : {1u, 3u, 5u}) {
+      const std::vector<uint32_t> keys = distinctKeys(rows, rows % 2, rng);
+      HashTable<PlainEntry> table;
+      table.reserve(rows, sizeof(PlainEntry), pool.size());
+      for (uint32_t k : keys) table.append(k, static_cast<unsigned>(rng() % spread) + 5 - spread);
+      table.build(pool);
+      bool ok = table.size() == rows;
+      for (uint32_t k : keys) ok &= table.find(k) && table.find(k)->header.key == k;
+      const std::unordered_set<uint32_t> known(keys.begin(), keys.end());
+      for (size_t i = 0; i < 10'000; ++i) {
+        const auto k = static_cast<uint32_t>(rng());
+        ok &= (table.find(k) != nullptr) == known.contains(k);
+      }
+      // Parts of any size cover every entry once.
+      std::unordered_multiset<uint32_t> seen;
+      for (uint64_t from = 0, step = 1; from < rows; from += step, step = step * 3 + 1)
+        table.forEachSpan(from, std::min<uint64_t>(from + step, rows), [&](std::span<const PlainEntry> entries) {
+          for (const PlainEntry& e : entries) seen.insert(e.header.key);
+        });
+      ok &= seen.size() == rows && std::ranges::all_of(keys, [&](uint32_t k) { return seen.count(k) == 1; });
+      check(ok, std::format("{} keys from {} workers", rows, spread));
+
+      if (rows == 0) continue;
+      HashTable<PlainEntry> twice;
+      twice.reserve(rows + 1, sizeof(PlainEntry), pool.size());
+      for (uint32_t k : keys) twice.append(k, static_cast<unsigned>(rng() % 5));
+      twice.append(keys[rng() % rows], static_cast<unsigned>(rng() % 5));
+      checkThrows<std::runtime_error>([&] { twice.build(pool); }, "duplicate join key among several workers");
+    }
+  }
+}
+
 void testShortString() {
   check(ShortString("BUILDING").view() == "BUILDING" && ShortString("twelve bytes").view() == "twelve bytes", "round trip");
   check(ShortString("BUILDING") != ShortString("BUILDIN") && ShortString("") == ShortString{}, "length counts");
@@ -548,18 +597,6 @@ void testShortString() {
   tooLong.length = 13;
   checkThrows<std::runtime_error>([&] { TableView<Customer>::check({&key, &dirty}, 1); }, "string with a dirty tail");
   checkThrows<std::runtime_error>([&] { TableView<Customer>::check({&key, &tooLong}, 1); }, "string with a bad length");
-}
-
-/// `count` distinct keys, dense or spread over all 32 bits.
-std::vector<uint32_t> distinctKeys(size_t count, bool dense, std::mt19937_64& rng) {
-  std::unordered_set<uint32_t> seen;
-  std::vector<uint32_t> keys;
-  while (keys.size() < count) {
-    const auto k = dense ? static_cast<uint32_t>(keys.size() + 1) : static_cast<uint32_t>(rng() | 1);
-    if (seen.insert(k).second) keys.push_back(k);
-  }
-  std::ranges::shuffle(keys, rng);
-  return keys;
 }
 
 struct Q3Data {
@@ -614,6 +651,63 @@ void testQ3(Strategy strategy) {
     }
   }
   check(rows > 100, "the queries find something");
+
+  WorkerPool pool(6);
+  const Q3Data data(20'000, 60'000, 200'000, false, 73);
+  const Q3Tables tables = data.view();
+  for (uint64_t day : {500, 1200, 2000}) {
+    const Q3Params q{std::string_view("BUILDING"), {day}};
+    const Q3Query query(compiler, tables, strategy, q);
+    const Q3Result want = q3Reference(tables, q);
+    for (int i = 0; i < 10; ++i) check(query.run(tables, pool) == want && want.size() == 10, "Q3 by several workers");
+  }
+}
+
+/// Many workers add to a few entries at once.
+void testSharedSums(Strategy strategy) {
+  struct Entry {
+    using Key = Dec<0>;
+    EntryHeader header;
+    Dec<0> sum, product;
+    Count rows;
+  };
+  struct State {
+    HashTable<Entry> table;
+    Count rows;
+  };
+  WorkerPool pool(6);
+  Compiler compiler;
+  const WideData build({0, 1, 2}, {0, 0, 0});
+  std::mt19937_64 rng(79);
+  std::vector<uint32_t> a, b;
+  for (size_t i = 0; i < 200'000; ++i) a.push_back(static_cast<uint32_t>(rng() % 4)), b.push_back(static_cast<uint32_t>(rng()));
+  const auto fill = compiler.compile<Wide, State>(3, strategy, [](auto s) { s.insert(&State::table, s[Wide::a]); });
+  const auto probe = compiler.compile<Wide, State>(a.size(), strategy, [](auto s) {
+    const auto e = s.lookup(&State::table, s[Wide::a]);
+    e[&Entry::sum] += s[Wide::b];                  // cannot overflow
+    e[&Entry::product] += s[Wide::b] * s[Wide::b]; // needs a check
+    ++e[&Entry::rows];
+    ++s.state(&State::rows);
+  });
+  const auto run = [&](State& state) {
+    check(fill.run(build.view(), state) == Status::Ok, "three entries");
+    return probe.run(WideData(a, b).view(), state, pool);
+  };
+  State overflows;
+  check(run(overflows) == Status::Overflow, "overflow of a shared sum");
+
+  for (uint32_t& v : b) v >>= 9; // now even the squares fit
+  std::array<Entry, 4> want{};
+  for (size_t i = 0; i < a.size(); ++i) want[a[i]].sum.raw += b[i], want[a[i]].product.raw += uint64_t{b[i]} * b[i], ++want[a[i]].rows.raw;
+  for (int i = 0; i < 10; ++i) {
+    State state;
+    bool ok = run(state) == Status::Ok && state.rows.raw == a.size() - want[3].rows.raw;
+    for (uint32_t key = 0; key < 3; ++key) {
+      const Entry* e = state.table.find(key);
+      ok = ok && e && e->sum == want[key].sum && e->product == want[key].product && e->rows == want[key].rows;
+    }
+    check(ok, "shared sums");
+  }
 }
 
 /// Strings in a pipeline whose other predicate can move to a precompiled filter.
@@ -718,12 +812,14 @@ void testJoinFields(Strategy strategy) {
   }
   check(state.total.raw == total && state.rows.raw == rows && rows > 1000, "sums in the state");
   for (const auto& [table, want] : {std::pair{&state.left, &wantLeft}, {&state.right, &wantRight}}) {
-    bool ok = table->entries().size() == want->size();
-    for (const Entry& e : table->entries()) {
-      const auto x = want->find(e.header.key);
-      ok = ok && x != want->end() && e.b.raw == x->second.b && e.c.raw == 7 && e.small.raw == 7 && e.sum.raw == x->second.sum &&
-           e.rows.raw == x->second.rows && e.other.raw == x->second.other;
-    }
+    bool ok = table->size() == want->size();
+    table->forEachSpan(0, table->size(), [&](std::span<const Entry> entries) {
+      for (const Entry& e : entries) {
+        const auto x = want->find(e.header.key);
+        ok = ok && x != want->end() && e.b.raw == x->second.b && e.c.raw == 7 && e.small.raw == 7 && e.sum.raw == x->second.sum &&
+             e.rows.raw == x->second.rows && e.other.raw == x->second.other;
+      }
+    });
     check(ok, "entries hold the stored fields and sums");
   }
 
@@ -817,6 +913,7 @@ int main() {
   testHashTable();
   testShortString();
   testWorkerPool();
+  testParallelBuild();
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -834,6 +931,7 @@ int main() {
     testJoinFields(s);
     testStringColumn(s);
     testParallelScans(s);
+    testSharedSums(s);
     if (failures) {
       std::println(stderr, "with strategy {}", name(s));
       break;

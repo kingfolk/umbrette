@@ -20,7 +20,7 @@ SF1, one thread, best of 41 to 101 runs on an Apple M1. With a warm context, com
 
 ## Build and run
 
-Needs an AArch64 machine, CMake 3.25+, a C++23 compiler and DuckDB (for data and reference results).
+Needs an AArch64 machine with LSE atomics (Armv8.1), CMake 3.25+, a C++23 compiler and DuckDB (for data and reference results).
 Developed on Apple Silicon.
 
 ```sh
@@ -76,15 +76,16 @@ as long as the others.
 
 A pipeline runs on a `WorkerPool`. Every worker calls the same generated code with a state of its own, and
 the runtime adds the states up at the end, so generated code needs no locks and does not know about
-threads. Median in ms with strategy A for Q1 and C for Q6, on the four performance and four efficiency
-cores of an M1:
+threads. The exception are sums in the entry of a hash table, which all workers share: those take an atomic
+instruction. Median in ms with strategy A for Q1 and C for Q3 and Q6, on the four performance and four
+efficiency cores of an M1:
 
-| Workers | Q1 SF1 | Q1 SF10 | Q6 SF1 | Q6 SF10 |
-|---|---|---|---|---|
-| 1 | 16.3 | 159.7 | 1.35 | 13.2 |
-| 2 | 8.5 | 81.2 | 0.83 | 8.3 |
-| 4 | 4.9 | 42.6 | 0.72 | 7.8 |
-| 8 | 3.7 | 31.6 | 0.69 | 7.3 |
+| Workers | Q1 SF1 | Q1 SF10 | Q3 SF1 | Q3 SF10 | Q6 SF1 | Q6 SF10 |
+|---|---|---|---|---|---|---|
+| 1 | 16.3 | 159.7 | 10.7 | 192.0 | 1.35 | 13.2 |
+| 2 | 8.5 | 81.2 | 6.0 | 111.3 | 0.83 | 8.3 |
+| 4 | 4.9 | 42.6 | 3.5 | 66.1 | 0.72 | 7.8 |
+| 8 | 3.7 | 31.6 | 3.3 | 52.7 | 0.69 | 7.3 |
 
 Q6 stops scaling because of memory: it reads 8 bytes per row, which is 66 GB/s with 8 workers.
 
@@ -113,6 +114,12 @@ runtime links them into the hash table when the pipeline is done. A row without 
 next iteration, just like a row that fails a filter, so the IR still needs no control flow.
 
 Join keys must be unique on the build side; the runtime rejects duplicates.
+
+With several workers, each appends to an array of its own. The top bits of the hash divide the directory
+into 64 partitions, and one worker links all entries of a partition. Linking with compare-and-swap instead
+takes twice as long on one thread, and with all eight cores it was slower than with four, because the
+performance and the efficiency cores have separate L2 caches and take the directory's cache lines from
+each other.
 
 ## Layout
 

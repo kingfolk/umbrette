@@ -3,7 +3,6 @@
 //   Date, Dec<S>        known while generating code; ordinary C++ values
 //   Val<Date>, Pred     known only when the generated code runs; not convertible to bool
 //   Ref<L>              a field of the runtime state; can only be accumulated into
-#include <algorithm>
 #include <array>
 #include <concepts>
 #include <memory>
@@ -13,6 +12,7 @@
 #include "umb/ir.h"
 #include "umb/table.h"
 #include "umb/types.h"
+#include "umb/vector_filter.h"
 
 namespace umb {
 
@@ -103,16 +103,30 @@ enum class Strategy : uint8_t {
   ShortCircuit, // A: one early exit per predicate
   MergedBranch, // B: evaluate all predicates, then take one branch
   Branchless,   // B': evaluate all predicates, then accumulate zero for rows that fail
+  VectorFilter, // C: precompiled SIMD filters select the rows, generated code processes them
 };
-inline constexpr std::array kStrategies{Strategy::ShortCircuit, Strategy::MergedBranch, Strategy::Branchless};
+inline constexpr std::array kStrategies{Strategy::ShortCircuit, Strategy::MergedBranch, Strategy::Branchless,
+                                        Strategy::VectorFilter};
 constexpr const char* name(Strategy s) {
   switch (s) {
   case Strategy::ShortCircuit: return "A, short-circuit";
   case Strategy::MergedBranch: return "B, merged branch";
   case Strategy::Branchless: return "B', branchless";
+  case Strategy::VectorFilter: return "C, vector filter";
   }
   return "?";
 }
+
+/// Generated code and the filters that the runtime applies before calling it.
+struct PipelineCode {
+  static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
+  PipelineFn fn = nullptr;
+  uint32_t filterCount = 0;
+  std::array<ColumnFilter, kMaxFilters> filters{};
+};
+
+/// Runs the pipeline over rows [0, rows), one morsel or selection vector at a time.
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state) noexcept;
 
 class Compiler;
 
@@ -120,28 +134,23 @@ class Compiler;
 template <class Table, class State>
 class Pipeline {
 public:
-  Pipeline(Pipeline&& o) noexcept : owner_(o.owner_), fn_(std::exchange(o.fn_, nullptr)), maxRows_(o.maxRows_) {}
+  Pipeline(Pipeline&& o) noexcept : owner_(o.owner_), code_(std::exchange(o.code_, {})), maxRows_(o.maxRows_) {}
   Pipeline& operator=(Pipeline&&) = delete;
   inline ~Pipeline();
 
-  /// Runs over the whole table, morsel by morsel.
+  /// Runs over the whole table.
   Status run(const TableView<Table>& table, State& state) const {
-    static constexpr uint64_t kMorselRows = 1 << 16;
     if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
     state = {};
-    for (uint64_t begin = 0; begin < table.rows(); begin += kMorselRows) {
-      const Morsel morsel{table.pointers(), begin, std::min(begin + kMorselRows, table.rows())};
-      if (const Status s = fn_(&morsel, &state); s != Status::Ok) return s;
-    }
-    return Status::Ok;
+    return runPipeline(code_, table.pointers(), table.rows(), &state);
   }
-  PipelineFn function() const { return fn_; }
+  const PipelineCode& code() const { return code_; }
 
 private:
   friend class Compiler;
-  Pipeline(Compiler* owner, PipelineFn fn, uint64_t maxRows) : owner_(owner), fn_(fn), maxRows_(maxRows) {}
+  Pipeline(Compiler* owner, const PipelineCode& code, uint64_t maxRows) : owner_(owner), code_(code), maxRows_(maxRows) {}
   Compiler* owner_;
-  PipelineFn fn_;
+  PipelineCode code_;
   uint64_t maxRows_;
 };
 
@@ -167,7 +176,7 @@ public:
   void release(PipelineFn fn) noexcept;
 
 private:
-  PipelineFn publish(const ir::Function& fn, Strategy strategy);
+  PipelineCode publish(const ir::Function& fn, Strategy strategy);
   struct Backend;
   std::array<std::byte, 8192> buffer_;
   std::pmr::monotonic_buffer_resource arena_{buffer_.data(), buffer_.size()};
@@ -176,7 +185,7 @@ private:
 
 template <class Table, class State>
 Pipeline<Table, State>::~Pipeline() {
-  if (fn_) owner_->release(fn_);
+  if (code_.fn) owner_->release(code_.fn);
 }
 
 } // namespace umb

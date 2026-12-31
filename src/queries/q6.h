@@ -28,6 +28,7 @@ void planQ6(Scan<Lineitem, Q6State> scan, const Q6Params& params);
 /// Independent C++ versions. They share the column layout with the generated code and nothing else.
 Q6State q6Reference(const TableView<Lineitem>& t, const Q6Params& params);  // written for clarity, 128-bit sum
 Q6State q6Baseline(const TableView<Lineitem>& t, const Q6Params& params);   // fastest scalar loop we know
+Q6State q6Neon(const TableView<Lineitem>& t, const Q6Params& params);       // fastest SIMD loop we know
 Q6State q6ShortCircuit(const TableView<Lineitem>& t, const Q6Params& params); // strategy A written in C++
 
 } // namespace umb

@@ -3,15 +3,17 @@
 // Register plan. Generated code is a leaf function and touches caller-saved registers only.
 //   x0       morsel, then scratch once its fields are loaded
 //   x1       state
-//   x2, x3   current row, end row
-//   x4-x11   column base addresses and accumulators, fixed for the whole loop
+//   x2, x3   current row, end row; positions in the selection vector if there is one
+//   x4-x11   column base addresses, accumulators and the selection vector, fixed for the whole loop
 //   x12-x17  temporaries, each freed at the last use of its value
 // x18 belongs to the platform on macOS.
 #include <asmjit/a64.h>
 #include <asmjit/core.h>
 
+#include <algorithm>
 #include <bit>
 #include <format>
+#include <iterator>
 #include <optional>
 
 #include "umb/codegen.h"
@@ -51,7 +53,7 @@ private:
 class Lowering {
 public:
   Lowering(const ir::Function& fn, Strategy strategy, a64::Assembler& a, std::pmr::memory_resource* arena)
-      : fn_(fn), strategy_(strategy), a_(a), slots_(fn.insts().size(), Slot{}, arena) {
+      : fn_(fn), strategy_(strategy), a_(a), slots_(fn.insts().size(), Slot{}, arena), filters_(arena) {
     for (uint32_t i = 0; i < slots_.size(); ++i) slots_[i].usesLeft = fn.insts()[i].uses;
   }
 
@@ -60,26 +62,41 @@ public:
     const auto isAccumulator = [](const Inst& i) { return i.op == Op::Sum || i.op == Op::Count; };
     const asmjit::Label loop = a_.new_label(), done = a_.new_label();
     if (std::ranges::any_of(insts, isAccumulator)) {
-      a_.ldp(row_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
+      if (strategy_ == Strategy::VectorFilter) pushDownFilter();
+      const bool selects = !filters_.empty();
+      Gp selection, base;
+      if (selects) {
+        selection = x(nextFixed());
+        base = x(allocTemp());
+        a_.ldp(selection, base, a64::ptr(morsel_, offsetof(Morsel, selection)));
+      }
+      a_.ldp(cursor_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
       a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
       for (uint32_t i = 0; i < insts.size(); ++i) {
-        if (insts[i].op == Op::Load && insts[i].uses) {
+        if (insts[i].op == Op::Load && slots_[i].usesLeft) {
           slots_[i].fixed = nextFixed();
-          a_.ldr(x(slots_[i].fixed), a64::ptr(morsel_, static_cast<int32_t>(insts[i].a * sizeof(void*))));
+          const Gp column = x(slots_[i].fixed);
+          a_.ldr(column, a64::ptr(morsel_, static_cast<int32_t>(insts[i].a * sizeof(void*))));
+          if (selects) a_.add(column, column, base, a64::lsl(std::countr_zero(insts[i].bytes)));
         } else if (isAccumulator(insts[i])) {
           slots_[i].fixed = nextFixed();
           a_.mov(x(slots_[i].fixed), 0);
         }
       }
-      a_.cmp(row_, end_);
+      if (selects) freeTemp(static_cast<uint8_t>(base.id()));
+      a_.cmp(cursor_, end_);
       a_.b_hs(done);
 
       a_.bind(loop);
+      if (selects) {
+        row_ = x(allocTemp());
+        a_.ldrh(row_.w(), a64::ptr(selection, cursor_, a64::lsl(1)));
+      }
       for (uint32_t i = 0; i < insts.size(); ++i) emitRoot(i);
       if (mask_ != kNone) freeTemp(std::exchange(mask_, kNone));
       a_.bind(nextRow_);
-      a_.add(row_, row_, 1);
-      a_.cmp(row_, end_);
+      a_.add(cursor_, cursor_, 1);
+      a_.cmp(cursor_, end_);
       a_.b_lo(loop);
 
       for (uint32_t i = 0; i < insts.size(); ++i)
@@ -94,6 +111,9 @@ public:
       a_.ret(a64::x30);
     }
   }
+
+  /// Predicates left to the runtime.
+  std::span<const ColumnFilter> filters() const { return filters_; }
 
 private:
   static constexpr uint8_t kNone = 0xff;
@@ -184,6 +204,21 @@ private:
     }
   }
 
+  /// Moves predicates on plain columns out of the first filter, unless an accumulator comes before it.
+  void pushDownFilter() {
+    const auto insts = fn_.insts();
+    const auto root = std::ranges::find_if(insts, [](const Inst& i) { return i.op >= Op::Filter; });
+    if (root->op != Op::Filter) return;
+    for (ValueId p : fn_.operands(*root)) {
+      const Inst& load = insts[fn_[p].a];
+      if (fn_[p].op != Op::InRange || load.op != Op::Load || filters_.size() == PipelineCode::kMaxFilters) continue;
+      const Range want = fn_.interval(fn_[p]);
+      filters_.push_back({load.a, load.bytes, static_cast<uint32_t>(want.lo), static_cast<uint32_t>(want.hi - want.lo)});
+      // Every selected row passes, so later filters need not test it either.
+      slots_[fn_[p].a].usesLeft -= std::exchange(slots_[p.index].usesLeft, 0);
+    }
+  }
+
   /// A predicate reduced to one unsigned comparison: `reg <= imm` or `reg >= imm`.
   struct Test {
     uint8_t reg;
@@ -246,14 +281,17 @@ private:
   }
 
   /// Evaluates all predicates into the flags. Everything `test` emits leaves the flags alone.
-  void mergeFilter(std::span<const ValueId> predicates) {
+  void mergeFilter(std::span<const ValueId> all) {
+    std::pmr::vector<ValueId> predicates(filters_.get_allocator());
+    std::ranges::copy_if(all, std::back_inserter(predicates), [&](ValueId p) { return slots_[p.index].usesLeft > 0; });
+    if (predicates.empty()) return;
     // The first comparison takes 12-bit immediates and the others 5-bit ones, so start with the largest.
     const auto first = std::ranges::max_element(predicates, {}, [&](ValueId p) { return immediateOf(p); });
     CondCode passes = compare(test(*first));
     for (auto p = predicates.begin(); p != predicates.end(); ++p)
       if (p != first) passes = compareIf(passes, test(*p));
 
-    if (strategy_ == Strategy::MergedBranch) {
+    if (strategy_ != Strategy::Branchless) {
       a_.b(asmjit::arm::negate_cond(passes), nextRow_);
     } else if (mask_ == kNone) {
       mask_ = allocTemp();
@@ -331,7 +369,9 @@ private:
   const Strategy strategy_;
   a64::Assembler& a_;
   std::pmr::vector<Slot> slots_;
-  const Gp morsel_ = a64::x0, state_ = a64::x1, row_ = a64::x2, end_ = a64::x3;
+  std::pmr::vector<ColumnFilter> filters_;
+  const Gp morsel_ = a64::x0, state_ = a64::x1, cursor_ = a64::x2, end_ = a64::x3;
+  Gp row_ = cursor_; // VectorFilter: a temporary with the selected row
   const asmjit::Label nextRow_ = a_.new_label();
   asmjit::Label overflow_;
   bool overflowUsed_ = false;
@@ -358,15 +398,18 @@ Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
 
 Compiler::~Compiler() = default;
 
-PipelineFn Compiler::publish(const ir::Function& fn, Strategy strategy) {
+PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   Backend& b = *backend_;
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
-  Lowering(fn, strategy, b.assembler, &arena_).run();
+  Lowering lowering(fn, strategy, b.assembler, &arena_);
+  lowering.run();
   b.errors.rethrow();
-  PipelineFn result = nullptr;
+  PipelineCode result;
+  result.filterCount = static_cast<uint32_t>(lowering.filters().size());
+  std::ranges::copy(lowering.filters(), result.filters.begin());
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
-  if (const auto err = b.runtime.add(&result, &b.code); err != asmjit::Error::kOk)
+  if (const auto err = b.runtime.add(&result.fn, &b.code); err != asmjit::Error::kOk)
     throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
   return result;
 }

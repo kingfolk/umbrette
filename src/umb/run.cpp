@@ -43,7 +43,7 @@ private:
 };
 
 /// Adds a worker's state to the result and returns whether every sum fits. This needs no description of
-/// the state, because generated code only ever adds 64-bit numbers to it: all other words are zero.
+/// the state, because apart from its access to hash tables there are only 64-bit sums in it.
 bool addState(std::byte* to, const std::byte* from, size_t bytes) {
   uint64_t carry = 0;
   for (size_t at = 0; at < bytes; at += sizeof(uint64_t)) {
@@ -62,33 +62,41 @@ bool addState(std::byte* to, const std::byte* from, size_t bytes) {
 Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state, size_t stateBytes,
                    WorkerPool& pool) {
   const auto tables = std::span(code.tables).first(code.tableCount);
-  const auto at = [&](const ir::Table& t) -> HashTableBase& {
+  const auto table = [&](const ir::Table& t) -> HashTableBase& {
     return *reinterpret_cast<HashTableBase*>(static_cast<std::byte*>(state) + t.stateOffset);
   };
-  if (!tables.empty()) { // hash tables cannot be shared yet
-    for (const auto& t : tables) {
-      if (t.entryBytes) at(t).reserve(rows, t.entryBytes);
-      else if (!at(t).directory) throw std::logic_error("lookup in a hash table that is not built yet");
+  const LocalStates locals(stateBytes, pool.size());
+  const auto access = [&](unsigned worker, const ir::Table& t) -> HashTableAccess& {
+    return *reinterpret_cast<HashTableAccess*>(locals[worker] + t.stateOffset);
+  };
+  for (const ir::Table& t : tables) {
+    if (t.entryBytes) table(t).reserve(rows, t.entryBytes, pool.size());
+    else if (!table(t).access.directory) throw std::logic_error("lookup in a hash table that is not built yet");
+    for (unsigned worker = 0; worker < pool.size(); ++worker) {
+      access(worker, t) = table(t).access;
+      if (t.entryBytes) access(worker, t).cursor = table(t).runs[worker].begin;
     }
-    const Status status = scan(code, columns, 0, rows, state);
-    if (status == Status::Ok)
-      for (const auto& t : tables)
-        if (t.entryBytes) at(t).build();
-    return status;
   }
 
   constexpr uint64_t kGrain = 8 * kVectorRows;
-  const LocalStates locals(stateBytes, pool.size());
   std::atomic<bool> overflow = false;
   pool.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
     if (overflow.load(std::memory_order_relaxed)) return;
     if (scan(code, columns, begin, end, locals[worker]) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
+    for (const ir::Table& t : tables)
+      if (t.entryBytes) table(t).publish(worker, access(worker, t).cursor);
   });
   if (overflow.load(std::memory_order_relaxed)) return Status::Overflow;
+
   bool fits = true;
-  for (unsigned worker = 0; worker < pool.size(); ++worker)
+  for (unsigned worker = 0; worker < pool.size(); ++worker) {
+    for (const ir::Table& t : tables) access(worker, t) = {};
     fits &= addState(static_cast<std::byte*>(state), locals[worker], stateBytes);
-  return fits ? Status::Ok : Status::Overflow;
+  }
+  if (!fits) return Status::Overflow;
+  for (const ir::Table& t : tables)
+    if (t.entryBytes) table(t).build(pool);
+  return Status::Ok;
 }
 
 } // namespace umb

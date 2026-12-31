@@ -64,7 +64,7 @@ void planQ3Lineitem(Scan<Lineitem, Q3State> scan, const Q3Params& params);
 class Q3Query {
 public:
   Q3Query(Compiler& compiler, const Q3Tables& tables, Strategy strategy, const Q3Params& params);
-  Q3Result run(const Q3Tables& tables) const;
+  Q3Result run(const Q3Tables& tables, WorkerPool& pool = WorkerPool::serial()) const;
 
 private:
   Pipeline<Customer, Q3State> customer_;
@@ -73,7 +73,7 @@ private:
 };
 
 /// The ten rows with the highest revenue; ties go to the earlier date, then to the smaller key.
-Q3Result topQ3(const Q3State& state);
+Q3Result topQ3(const Q3State& state, WorkerPool& pool = WorkerPool::serial());
 
 Q3Result q3Reference(const Q3Tables& tables, const Q3Params& params); // std::unordered_map, 128-bit sums
 Q3Result q3Baseline(const Q3Tables& tables, const Q3Params& params);  // the generated algorithm written in C++

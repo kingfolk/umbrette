@@ -135,9 +135,12 @@ private:
   }
   static bool hasEffect(const Inst& i) { return isAccumulator(i) || i.op == Op::Insert; } // a store needs an insert
   static a64::Mem cursorField(const Inst& insert) {
-    return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableBase, cursor)));
+    return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableAccess, cursor)));
   }
   static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kState; }
+  /// Whether other workers may add to the same field. A new entry belongs to the worker that inserts it, but
+  /// one that a lookup finds is shared.
+  bool isShared(const Inst& i) const { return isAccumulator(i) && i.b != ir::kState && fn_[{i.b}].op == Op::Lookup; }
   bool selects() const { return !filters_.empty(); }
 
   uint8_t alloc(uint32_t preferred) {
@@ -195,8 +198,8 @@ private:
         }
         s.fixed = allocFixed();
         s.shift = allocFixed();
-        static_assert(offsetof(HashTableBase, shift) == offsetof(HashTableBase, directory) + 8);
-        a_.ldp(x(s.fixed), x(s.shift), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(HashTableBase, directory))));
+        static_assert(offsetof(HashTableAccess, shift) == offsetof(HashTableAccess, directory) + 8);
+        a_.ldp(x(s.fixed), x(s.shift), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(HashTableAccess, directory))));
       }
       if (!s.usesLeft) continue;
       switch (inst.op) {
@@ -330,6 +333,8 @@ private:
       }
     } else if (inRegister(i)) {
       accumulate(i, x(s.fixed));
+    } else if (isShared(i)) {
+      accumulateShared(i);
     } else if (isAccumulator(i)) {
       const uint8_t address = get({i.b});
       const auto field = a64::ptr(x(address), unsigned{i.offset});
@@ -507,6 +512,27 @@ private:
       withMask(get({i.a}), [&](uint8_t masked) { add(acc, acc, x(masked), i.checked); });
       done({i.a});
     }
+  }
+
+  /// Adds with one atomic instruction. Pipelines with a lookup are never branchless, so there is no mask.
+  void accumulateShared(const Inst& i) {
+    if (!a_.code()->cpu_features().arm().has_lse()) throw CompileError("joins need a CPU with LSE atomics (Armv8.1)");
+    const uint8_t v = i.op == Op::Sum ? get({i.a}) : allocTemp();
+    if (i.op == Op::Count) a_.mov(x(v), 1);
+    const uint8_t field = allocTemp();
+    a_.add(x(field), x(get({i.b})), unsigned{i.offset});
+    if (i.checked) {
+      const uint8_t old = allocTemp();
+      a_.ldadd(x(v), x(old), a64::ptr(x(field)));
+      add(x(old), x(old), x(v), true);
+      freeTemp(old);
+    } else {
+      a_.stadd(x(v), a64::ptr(x(field)));
+    }
+    freeTemp(field);
+    if (i.op == Op::Sum) done({i.a});
+    else freeTemp(v);
+    done({i.b});
   }
 
   /// Passes on a register with the value of `r`, or zero if a branchless filter rejected the row.

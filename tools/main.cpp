@@ -151,7 +151,7 @@ struct Q3 {
   static Tables oneRowEach() { return {oneRow<Customer>(), oneRow<Orders>(), oneRow<Lineitem>()}; }
   static uint64_t lineitems(const Tables& t) { return t.lineitem.rows(); }
   static Compiled compile(Compiler& compiler, const Tables& t, Strategy s, const Params& q) { return {compiler, t, s, q}; }
-  static Result execute(const Compiled& query, const Tables& t, WorkerPool&) { return query.run(t); }
+  static Result execute(const Compiled& query, const Tables& t, WorkerPool& pool) { return query.run(t, pool); }
   template <class F>
   static void forEachPipeline(F&& f) {
     f.template operator()<Customer, Q3State>([](auto scan) { planQ3Customer(scan, {}); });

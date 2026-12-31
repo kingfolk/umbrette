@@ -35,8 +35,27 @@ add_library(umb STATIC
   src/umb/worker_pool.cpp
   src/queries/program.cpp
   src/queries/q1.cpp
+  src/queries/q2.cpp
   src/queries/q3.cpp
-  src/queries/q6.cpp)
+  src/queries/q4.cpp
+  src/queries/q5.cpp
+  src/queries/q6.cpp
+  src/queries/q7.cpp
+  src/queries/q8.cpp
+  src/queries/q9.cpp
+  src/queries/q10.cpp
+  src/queries/q11.cpp
+  src/queries/q12.cpp
+  src/queries/q13.cpp
+  src/queries/q14.cpp
+  src/queries/q15.cpp
+  src/queries/q16.cpp
+  src/queries/q17.cpp
+  src/queries/q18.cpp
+  src/queries/q19.cpp
+  src/queries/q20.cpp
+  src/queries/q21.cpp
+  src/queries/q22.cpp)
 target_include_directories(umb PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(umb PRIVATE asmjit::asmjit PUBLIC Threads::Threads)

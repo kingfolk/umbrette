@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request: # no branch filter: a stacked pull request is based on another branch than main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests and DuckDB comparison
+    runs-on: macos-15 # Apple Silicon; the generated code is AArch64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cmake -S . -B build && cmake --build build -j "$(sysctl -n hw.ncpu)"
+      - name: Unit and differential tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Install DuckDB
+        run: brew install duckdb
+      - name: Generate TPC-H data
+        run: scripts/gen_tpch.sh 0.01
+      - name: Compare with DuckDB
+        run: for query in q1 q6; do scripts/check.sh $query 0.01; done
+
+  sanitizers:
+    name: Tests with ASan and UBSan
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cmake -S . -B build -DUMBRETTE_SANITIZE=ON && cmake --build build -j "$(sysctl -n hw.ncpu)" --target umb_tests
+      - name: Unit and differential tests
+        run: ctest --test-dir build --output-on-failure

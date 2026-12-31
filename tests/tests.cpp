@@ -1,4 +1,5 @@
 // Unit and differential tests. No framework: CHECK counts failures, main reports them.
+#include <algorithm>
 #include <print>
 #include <random>
 #include <source_location>
@@ -146,7 +147,8 @@ void testQ6Edges(Strategy strategy) {
     const auto pipeline = compiler.compile<Lineitem, Q6State>(rows, strategy, [](auto s) { planQ6(s, {}); });
     Q6State state{{99}, {99}}; // run() must reset it
     check(pipeline.run(data.view(), state) == Status::Ok && state == q6Reference(data.view(), {}), std::format("{} rows", rows));
-    check(q6Baseline(data.view(), {}) == state && q6ShortCircuit(data.view(), {}) == state, "C++ variants agree");
+    check(q6Baseline(data.view(), {}) == state && q6ShortCircuit(data.view(), {}) == state &&
+              q6Neon(data.view(), {}) == state, "C++ variants agree");
   }
   const LineitemData data(1000, 1);
   Q6Params none;
@@ -166,10 +168,48 @@ void testMorsels(Strategy strategy) {
   const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, strategy, [](auto s) { planQ6(s, {}); });
   Q6State state;
   for (uint64_t begin = 0, step = 1; begin < 1000; begin += step, step = step * 2 + 1) {
-    const Morsel m{view.pointers(), begin, std::min<uint64_t>(begin + step, 1000)};
-    check(pipeline.function()(&m, &state) == Status::Ok, "morsel status");
+    const uint64_t end = std::min<uint64_t>(begin + step, 1000);
+    Morsel m{view.pointers(), begin, end};
+    SelectionBuffer selection;
+    if (const auto& code = pipeline.code(); code.filterCount) {
+      const std::span filters(code.filters.data(), code.filterCount);
+      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, selection),
+           selection.data(), begin};
+    }
+    check(pipeline.code().fn(&m, &state) == Status::Ok, "morsel status");
   }
   check(state == q6Reference(view, {}), "morsels of growing size add up");
+}
+
+/// Every element type, vector length and density, against a scalar loop.
+void testSelectRows() {
+  std::mt19937_64 rng(23);
+  std::vector<uint8_t> a(3000);
+  std::vector<uint16_t> b(3000);
+  std::vector<uint32_t> c(3000);
+  for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(rng()), b[i] = static_cast<uint16_t>(rng()), c[i] = static_cast<uint32_t>(rng());
+  const void* columns[]{a.data(), b.data(), c.data()};
+  const auto value = [&](uint32_t column, size_t row) -> uint32_t { return column == 0 ? a[row] : column == 1 ? b[row] : c[row]; };
+  for (int round = 0; round < 4000; ++round) {
+    const uint64_t begin = rng() % 1900;
+    const auto rows = static_cast<uint32_t>(round % 3 ? rng() % (kVectorRows + 1) : kVectorRows);
+    std::vector<ColumnFilter> filters(1 + rng() % 3);
+    for (auto& f : filters) {
+      f.column = static_cast<uint32_t>(rng() % 3), f.bytes = 1u << f.column;
+      const uint32_t max = f.bytes == 4 ? UINT32_MAX : (1u << 8 * f.bytes) - 1;
+      f.lo = static_cast<uint32_t>(rng() >> (rng() % 32)) & max;
+      f.span = static_cast<uint32_t>(rng() >> (rng() % 32)) & max;
+      f.span = std::min(f.span, max - f.lo);
+      if (rng() % 4 == 0) f.lo = 0, f.span = max; // everything passes
+    }
+    std::vector<uint16_t> want;
+    for (uint32_t i = 0; i < rows; ++i)
+      if (std::ranges::all_of(filters, [&](const auto& f) { return value(f.column, begin + i) - f.lo <= f.span; }))
+        want.push_back(static_cast<uint16_t>(i));
+    SelectionBuffer got;
+    const uint32_t n = selectRows(columns, begin, rows, filters, got);
+    check(std::ranges::equal(std::span(got).first(n), want), std::format("selection round {}", round));
+  }
 }
 
 /// Random parameters, including inverted and out-of-domain intervals.
@@ -318,6 +358,7 @@ void testSchema(Strategy strategy) {
 int main() {
   testTypes();
   testIr();
+  testSelectRows();
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);

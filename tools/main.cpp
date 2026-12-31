@@ -130,7 +130,7 @@ void cold() {
   const uint64_t start = nowNs();
   Compiler compiler;
   const auto pipeline = compileQ6(compiler, 6'001'215, Strategy::ShortCircuit, {});
-  pipeline.function()(&morsel, &state);
+  pipeline.code().fn(&morsel, &state);
   std::println("{}", nowNs() - start);
 }
 
@@ -150,7 +150,7 @@ void bench(const TableView<Lineitem>& table, int repeats) {
         planQ6(scan, {});
         planned = nowNs();
       });
-      pipeline.function()(&empty, &state);
+      pipeline.code().fn(&empty, &state);
       const uint64_t end = nowNs();
       build.push_back(planned - start);
       publish.push_back(end - planned);
@@ -172,6 +172,7 @@ void bench(const TableView<Lineitem>& table, int repeats) {
   std::vector<Variant> variants{
       {"C++ -O2, short-circuit", [&] { return q6ShortCircuit(table, {}); }},
       {"C++ -O2, fastest scalar (baseline)", [&] { return q6Baseline(table, {}); }},
+      {"C++ -O2, fastest NEON (baseline)", [&] { return q6Neon(table, {}); }},
   };
   std::vector<Pipeline<Lineitem, Q6State>> pipelines;
   for (Strategy s : kStrategies) pipelines.push_back(compileQ6(compiler, table.rows(), s, {}));
@@ -197,7 +198,7 @@ int usage() {
                        "       umbrette sweep <dir>           run Q6 with every TPC-H parameter set\n"
                        "       umbrette bench <dir> [runs]    measure compilation and execution\n"
                        "       umbrette cold                  time the first compilation of the process, in ns\n"
-                       "       umbrette dump [strategy 0-2]   print IR and machine code as assembler input");
+                       "       umbrette dump [strategy 0-3]   print IR and machine code as assembler input");
   return 2;
 }
 

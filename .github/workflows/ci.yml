@@ -30,7 +30,7 @@ jobs:
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
-        run: scripts/check_q6.sh 0.01
+        run: for query in q1 q6; do scripts/check.sh $query 0.01; done
 
   sanitizers:
     name: Tests with ASan and UBSan

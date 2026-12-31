@@ -33,14 +33,17 @@ jobs:
         run: for query in q1 q3 q6; do scripts/check.sh $query 0.01; done
 
   sanitizers:
-    name: Tests with ASan and UBSan
+    name: Tests with sanitizers (${{ matrix.sanitize }})
     runs-on: macos-15
     timeout-minutes: 15
+    strategy:
+      matrix:
+        sanitize: ['address,undefined', thread]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build
-        run: cmake -S . -B build -DUMBRETTE_SANITIZE=ON && cmake --build build -j "$(sysctl -n hw.ncpu)" --target umb_tests
+        run: cmake -S . -B build -DUMBRETTE_SANITIZE=${{ matrix.sanitize }} && cmake --build build -j "$(sysctl -n hw.ncpu)" --target umb_tests
       - name: Unit and differential tests
         run: ctest --test-dir build --output-on-failure

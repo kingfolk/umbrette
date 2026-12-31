@@ -10,6 +10,7 @@
 #include <iostream>
 #include <print>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "queries/q1.h"
@@ -33,7 +34,7 @@ uint64_t nowNs() {
 #endif
 }
 
-/// Asks macOS to keep this thread on the performance cores.
+/// Asks macOS to keep this thread, and pools that it makes, on the performance cores.
 void preferPerformanceCores() {
 #if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -83,9 +84,9 @@ struct LineitemQuery {
   static Compiled compile(Compiler& compiler, const Tables& t, Strategy s, const Params& q) {
     return compiler.compile<Lineitem, State>(t.rows(), s, [&](auto scan) { kPlan(scan, q); });
   }
-  static State execute(const Compiled& pipeline, const Tables& t) {
+  static State execute(const Compiled& pipeline, const Tables& t, WorkerPool& pool) {
     State state;
-    if (pipeline.run(t, state) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
+    if (pipeline.run(t, state, pool) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
     return state;
   }
   template <class F>
@@ -150,7 +151,7 @@ struct Q3 {
   static Tables oneRowEach() { return {oneRow<Customer>(), oneRow<Orders>(), oneRow<Lineitem>()}; }
   static uint64_t lineitems(const Tables& t) { return t.lineitem.rows(); }
   static Compiled compile(Compiler& compiler, const Tables& t, Strategy s, const Params& q) { return {compiler, t, s, q}; }
-  static Result execute(const Compiled& query, const Tables& t) { return query.run(t); }
+  static Result execute(const Compiled& query, const Tables& t, WorkerPool&) { return query.run(t); }
   template <class F>
   static void forEachPipeline(F&& f) {
     f.template operator()<Customer, Q3State>([](auto scan) { planQ3Customer(scan, {}); });
@@ -220,19 +221,23 @@ void importCsv(const std::filesystem::path& root) {
 }
 
 /// Prints the result for every parameter set of the specification, to compare with DuckDB. All
-/// strategies and the C++ reference have to agree.
+/// strategies, with one and with several workers, and the C++ reference have to agree.
 template <class Q>
 void sweep(const typename Q::Tables& tables) {
   const auto params = Q::specParams();
   std::vector<std::string> output(params.size());
   std::atomic<size_t> next = 0;
+  WorkerPool pool; // whoever finds it busy works alone
   const auto work = [&] {
     Compiler compiler;
     for (size_t i; (i = next++) < params.size();) {
       const auto want = Q::kReference(tables, params[i]);
-      for (Strategy s : kStrategies)
-        if (Q::execute(Q::compile(compiler, tables, s, params[i]), tables) != want)
-          throw std::runtime_error(std::format("{}: strategy {} and the C++ reference disagree", Q::describe(params[i]), name(s)));
+      for (Strategy s : kStrategies) {
+        const auto compiled = Q::compile(compiler, tables, s, params[i]);
+        for (WorkerPool* p : {&WorkerPool::serial(), &pool})
+          if (Q::execute(compiled, tables, *p) != want)
+            throw std::runtime_error(std::format("{}: strategy {} and the C++ reference disagree", Q::describe(params[i]), name(s)));
+      }
       for (const std::string& line : Q::print(want)) output[i] += std::format("{}|{}\n", Q::describe(params[i]), line);
     }
   };
@@ -269,7 +274,7 @@ void cold() {
   const auto tables = Q::oneRowEach();
   const uint64_t start = nowNs();
   Compiler compiler;
-  Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables);
+  Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables, WorkerPool::serial());
   std::println("{}", nowNs() - start);
 }
 
@@ -301,7 +306,7 @@ void bench(const typename Q::Tables& tables, int repeats) {
   std::vector<typename Q::Compiled> compiled;
   for (Strategy s : kStrategies) compiled.push_back(Q::compile(compiler, tables, s, {}));
   for (size_t i = 0; i < compiled.size(); ++i)
-    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return Q::execute(compiled[i], tables); });
+    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return Q::execute(compiled[i], tables, WorkerPool::serial()); });
   for (int i = 0; i < repeats; ++i) { // take turns, so that other load on the machine hits all of them
     for (Variant& v : variants) {
       const uint64_t start = nowNs();
@@ -313,6 +318,33 @@ void bench(const typename Q::Tables& tables, int repeats) {
   for (Variant& v : variants) {
     const double median = percentile(v.times, .5), best = static_cast<double>(v.times.front());
     std::println("  {:36} {:7.2f}  {:7.2f}  {:7.2f}", v.name, best / 1e6, median / 1e6, best / rows);
+  }
+}
+
+/// Times every strategy with 1, 2, 4, ... workers, up to one per core, and prints the median in ms.
+template <class Q>
+void scaling(const typename Q::Tables& tables, int repeats) {
+  Compiler compiler;
+  std::vector<typename Q::Compiled> compiled;
+  for (Strategy s : kStrategies) compiled.push_back(Q::compile(compiler, tables, s, {}));
+  const auto expected = Q::kReference(tables, {});
+  const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+  std::println("median of {} runs (ms)\nworkers        A        B       B'        C", repeats);
+  for (unsigned workers = 1;; workers = std::min(2 * workers, cores)) {
+    WorkerPool pool(workers);
+    std::array<std::vector<uint64_t>, kStrategies.size()> times;
+    for (int i = 0; i < repeats; ++i) {
+      for (size_t s = 0; s < compiled.size(); ++s) {
+        const uint64_t start = nowNs();
+        const auto got = Q::execute(compiled[s], tables, pool);
+        times[s].push_back(nowNs() - start);
+        if (got != expected) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
+      }
+    }
+    std::print("{:7}", workers);
+    for (auto& t : times) std::print("  {:7.2f}", percentile(t, .5) / 1e6);
+    std::println("");
+    if (workers == cores) break;
   }
 }
 
@@ -354,7 +386,7 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
       for (int i = 0; i < repeats; ++i) {
         for (size_t s = 0; s < pipelines.size(); ++s) {
           const uint64_t start = nowNs();
-          const Q6State got = Q6::execute(pipelines[s], table);
+          const Q6State got = Q6::execute(pipelines[s], table, WorkerPool::serial());
           best[s] = std::min(best[s], nowNs() - start);
           if (got != want) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
         }
@@ -371,6 +403,7 @@ int usage() {
                        "       umbrette run <query> <dir>             run q1, q3 or q6 with generated code\n"
                        "       umbrette sweep <query> <dir>           run it with every TPC-H parameter set\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
+                       "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time the first compilation of the process, in ns\n"
                        "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
                        "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows");
@@ -386,10 +419,12 @@ int command(std::string_view verb, const std::vector<std::string>& args) {
   const typename Q::Files files(args[2]);
   const typename Q::Tables tables = files.view();
   if (verb == "sweep") return sweep<Q>(tables), 0;
+  if (verb == "scaling") return scaling<Q>(tables, std::max(1, number(3, 31))), 0;
   if (verb == "bench") return bench<Q>(tables, std::max(1, number(3, 31))), 0;
   if (verb != "run") return usage();
   Compiler compiler;
-  for (const std::string& line : Q::print(Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables)))
+  WorkerPool pool;
+  for (const std::string& line : Q::print(Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables, pool)))
     std::println("{}", line);
   return 0;
 }

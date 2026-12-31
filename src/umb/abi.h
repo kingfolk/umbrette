@@ -14,7 +14,7 @@ struct Morsel {
   uint64_t base = 0;
 };
 
-/// Adds the morsel's rows to `state`. After Overflow the content of `state` is meaningless.
+/// Adds the morsel's rows to `state`, which no other thread uses. After Overflow the content of `state` is meaningless.
 using PipelineFn = Status (*)(const Morsel*, void* state) noexcept;
 
 } // namespace umb

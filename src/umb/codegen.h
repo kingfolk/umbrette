@@ -16,6 +16,7 @@
 #include "umb/table.h"
 #include "umb/types.h"
 #include "umb/vector_filter.h"
+#include "umb/worker_pool.h"
 
 namespace umb {
 
@@ -233,9 +234,10 @@ struct PipelineCode {
   std::array<ir::Table, kMaxTables> tables{};
 };
 
-/// Runs the pipeline over rows [0, rows), one morsel or selection vector at a time. Reserves the hash
-/// tables that it fills before and builds them after.
-Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state);
+/// Runs the pipeline over rows [0, rows). Each worker adds to a state of its own, and these are added to
+/// `state` at the end. Reserves the hash tables that the pipeline fills before and builds them after.
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state, size_t stateBytes,
+                   WorkerPool& pool);
 
 class Compiler;
 
@@ -249,9 +251,10 @@ public:
 
   /// Runs over the whole table and adds to `state`. Run a pipeline only once per state: the proof that
   /// its sums cannot overflow counts on it.
-  Status run(const TableView<Table>& table, State& state) const {
+  Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
+    static_assert(std::is_standard_layout_v<State> && sizeof(State) % sizeof(uint64_t) == 0);
     if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
-    return runPipeline(code_, table.pointers(), table.rows(), &state);
+    return runPipeline(code_, table.pointers(), table.rows(), &state, sizeof(State), pool);
   }
   const PipelineCode& code() const { return code_; }
 

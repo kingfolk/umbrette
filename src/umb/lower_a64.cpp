@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <format>
 #include <iterator>
 #include <optional>
@@ -97,14 +98,23 @@ public:
       a_.mov(a64::w0, static_cast<uint32_t>(Status::Overflow));
       a_.b(exit);
     }
-    if (!saved) return body;
-    const asmjit::Label entry = a_.new_label();
-    a_.bind(entry);
-    a_.sub(a64::sp, a64::sp, frameBytes(saved));
-    forEachSaved(saved, [&](const Gp& l, const Gp& r, int32_t at) { a_.stp(l, r, a64::ptr(a64::sp, at)); });
-    a_.b(body);
+    asmjit::Label entry = body;
+    if (saved) {
+      a_.bind(entry = a_.new_label());
+      a_.sub(a64::sp, a64::sp, frameBytes(saved));
+      forEachSaved(saved, [&](const Gp& l, const Gp& r, int32_t at) { a_.stp(l, r, a64::ptr(a64::sp, at)); });
+      a_.b(body);
+    }
+    if (mapsUsed_) {
+      codeBytes_ = a_.offset();
+      a_.bind(maps_);
+      a_.embed(fn_.mapBytes().data(), fn_.mapBytes().size());
+    }
     return entry;
   }
+
+  /// Size of the instructions if data follows them, else 0.
+  size_t codeBytes() const { return codeBytes_; }
 
   /// Predicates left to the runtime.
   std::span<const ColumnFilter> filters() const { return filters_; }
@@ -119,9 +129,9 @@ private:
   struct Slot {
     uint32_t usesLeft = 0;
     uint8_t reg = kNone;   // holds the value
-    uint8_t fixed = kNone; // Load: column address; Element: array address; Sum, Count: accumulator;
-                           // Insert: end of the entries; Lookup: directory
-    uint8_t shift = kNone; // Lookup
+    uint8_t fixed = kNone; // Load, Byte: column address; Element: array address; Sum, Count: accumulator;
+                           // Insert: end of the entries; Lookup: directory; At: first entry; Map: its bytes
+    uint8_t extra = kNone; // Lookup: shift; Byte: start of the text; RowId: number of the vector's first row
   };
 
   static Gp x(uint8_t id) { return a64::x(id); }
@@ -133,15 +143,17 @@ private:
   static Strategy canRun(Strategy s, const ir::Function& fn) {
     return s == Strategy::Branchless && !fn.tables().empty() ? Strategy::MergedBranch : s;
   }
-  static bool hasEffect(const Inst& i) { return isAccumulator(i) || i.op == Op::Insert; } // a store needs an insert
+  static bool hasEffect(const Inst& i) { return i.op >= Op::Insert; }
   static a64::Mem cursorField(const Inst& insert) {
     return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableAccess, cursor)));
   }
   static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kState; }
   /// Whether other workers may add to the same field. A new entry belongs to the worker that inserts it, but
   /// one that a lookup finds is shared.
-  bool isShared(const Inst& i) const { return isAccumulator(i) && i.b != ir::kState && fn_[{i.b}].op == Op::Lookup; }
-  bool selects() const { return !filters_.empty(); }
+  bool isShared(const Inst& i) const {
+    return isAccumulator(i) && i.b != ir::kState && (fn_[{i.b}].op == Op::Lookup || fn_[{i.b}].op == Op::At);
+  }
+  bool selects() const { return !filters_.empty() || fn_.text(); }
 
   uint8_t alloc(uint32_t preferred) {
     const uint32_t free = freeRegs_ & preferred ? freeRegs_ & preferred : freeRegs_ & kCalleeSaved;
@@ -181,7 +193,7 @@ private:
     a_.ldp(cursor_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
     a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
     for (uint32_t i = 0; i < insts.size(); ++i)
-      if (insts[i].op == Op::Add && slots_[i].usesLeft && immediateOperand(insts[i])) --slots_[insts[i].b].usesLeft;
+      if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
     for (uint32_t i = 0; i < insts.size(); ++i) {
       const Inst& inst = insts[i];
       Slot& s = slots_[i];
@@ -197,12 +209,39 @@ private:
           a_.mov(x(tags_ = allocFixed()), reinterpret_cast<uint64_t>(kBloomTags.data()));
         }
         s.fixed = allocFixed();
-        s.shift = allocFixed();
+        s.extra = allocFixed();
         static_assert(offsetof(HashTableAccess, shift) == offsetof(HashTableAccess, directory) + 8);
-        a_.ldp(x(s.fixed), x(s.shift), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(HashTableAccess, directory))));
+        a_.ldp(x(s.fixed), x(s.extra), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(HashTableAccess, directory))));
       }
       if (!s.usesLeft) continue;
       switch (inst.op) {
+      case Op::At:
+        s.fixed = allocFixed();
+        a_.ldr(x(s.fixed), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
+        break;
+      case Op::Map: {
+        mapsUsed_ = true;
+        s.fixed = allocFixed();
+        a_.adr(x(s.fixed), maps_);
+        const auto bias = static_cast<int64_t>(inst.b) - static_cast<int64_t>(fn_.range({inst.a}).lo);
+        if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
+          if (bias > 0) a_.add(x(s.fixed), x(s.fixed), by.x);
+          else a_.sub(x(s.fixed), x(s.fixed), by.x);
+        });
+        break;
+      }
+      case Op::RowId:
+        if (!selects()) break;
+        s.extra = allocFixed();
+        a_.mov(x(s.extra), x(base));
+        break;
+      case Op::Byte:
+        s.fixed = allocFixed();
+        s.extra = allocFixed();
+        a_.ldr(x(s.extra), a64::ptr(morsel_, static_cast<int32_t>(inst.a * sizeof(void*))));
+        if (selects()) a_.add(x(s.fixed), x(s.extra), x(base), a64::lsl(2));
+        else a_.mov(x(s.fixed), x(s.extra));
+        break;
       case Op::Load:
         s.fixed = allocFixed();
         a_.ldr(x(s.fixed), a64::ptr(morsel_, static_cast<int32_t>(inst.a * sizeof(void*))));
@@ -215,15 +254,18 @@ private:
         a_.add(x(s.fixed), x(s.fixed), state_);
         break;
       }
-      case Op::Const:
-        s.reg = allocFixed();
-        s.usesLeft = kForever;
-        a_.mov(x(s.reg), fn_.range({i}).lo);
-        break;
       default: break;
       }
     }
     if (base != kNone) freeTemp(base);
+    for (uint32_t i = 0; i < insts.size(); ++i) {
+      Slot& s = slots_[i];
+      if (insts[i].op != Op::Const || !s.usesLeft) continue;
+      if (std::popcount(freeRegs_ & (kFixedFirst | kCalleeSaved)) <= 4) break; // every row computes the others again
+      s.reg = allocFixed();
+      s.usesLeft = kForever;
+      a_.mov(x(s.reg), fn_.range({i}).lo);
+    }
   }
 
   /// Distance between the values of a column. An 8-byte load reads half of a string.
@@ -231,8 +273,15 @@ private:
 
   /// Additions take constants up to 24 bits without a register.
   bool immediateOperand(const Inst& add) const {
+    if (add.op != Op::Add) return false;
     const Range r = fn_.range({add.b});
     return r.isPoint() && a64::Utils::is_add_sub_imm(r.lo);
+  }
+  /// Multiplications by a power of two are shifts.
+  bool shiftOperand(const Inst& mul) const {
+    if (mul.op != Op::Mul) return false;
+    const Range r = fn_.range({mul.b});
+    return r.isPoint() && std::has_single_bit(r.lo);
   }
 
   /// Register of a value, computed at its first use.
@@ -254,17 +303,40 @@ private:
       default: throw CompileError("unsupported column width");
       }
       break;
+    case Op::Const:
+      s.reg = allocTemp();
+      a_.mov(x(s.reg), fn_.range(v).lo);
+      break;
+    case Op::Byte:
+      s.reg = allocTemp();
+      a_.ldr(w(s.reg), a64::ptr(x(s.fixed), row_, a64::lsl(2)));
+      if (i.offset) a_.add(x(s.reg), x(s.reg), unsigned{i.offset});
+      a_.ldrb(w(s.reg), a64::ptr(x(s.extra), x(s.reg)));
+      break;
+    case Op::RowId:
+      s.reg = allocTemp();
+      if (selects()) a_.add(x(s.reg), row_, x(s.extra));
+      else a_.mov(x(s.reg), row_);
+      break;
+    case Op::Map: {
+      const uint8_t at = get({i.a});
+      done({i.a});
+      s.reg = allocTemp();
+      a_.ldrb(w(s.reg), a64::ptr(x(s.fixed), x(at)));
+      break;
+    }
     case Op::Add:
-      if (immediateOperand(i)) {
+    case Op::Sub:
+    case Op::Mul: {
+      if (immediateOperand(i) || shiftOperand(i)) {
         const uint8_t l = get({i.a});
         done({i.a});
         s.reg = allocTemp(); // may reuse the operand's register
-        a_.add(x(s.reg), x(l), fn_.range({i.b}).lo);
+        const uint64_t r = fn_.range({i.b}).lo;
+        if (i.op == Op::Add) a_.add(x(s.reg), x(l), r);
+        else a_.lsl(x(s.reg), x(l), std::countr_zero(r));
         break;
       }
-      [[fallthrough]];
-    case Op::Sub:
-    case Op::Mul: {
       const ValueId l{i.a}, r{i.b};
       const uint8_t rl = get(l), rr = get(r);
       done(l);
@@ -310,11 +382,18 @@ private:
     if (i.op == Op::Lookup) {
       s.reg = emitLookup(i, s);
       if (!s.usesLeft) freeTemp(std::exchange(s.reg, kNone));
+    } else if (i.op == Op::At) {
+      emitAt(i, s);
+    } else if (i.op == Op::Field) {
+      if (s.usesLeft) emitField(i, s);
+    } else if (i.op == Op::Min || i.op == Op::Max) {
+      emitExtreme(i);
     } else if (i.op == Op::Insert) {
       s.reg = allocTemp();
       a_.mov(x(s.reg), x(s.fixed));
       a_.add(x(s.fixed), x(s.fixed), unsigned{i.offset});
-      clear(x(s.reg), sizeof(EntryHeader), i.offset);
+      clear(x(s.reg), offsetof(EntryHeader, key) + i.bytes, i.offset);
+      if (!s.usesLeft) freeTemp(std::exchange(s.reg, kNone));
     } else if (i.op == Op::Store) {
       const uint8_t v = get({i.a});
       const auto field = a64::ptr(x(get({i.b})), unsigned{i.offset});
@@ -322,6 +401,7 @@ private:
       case 1: a_.strb(w(v), field); break;
       case 2: a_.strh(w(v), field); break;
       case 4: a_.str(w(v), field); break;
+      case 8: a_.str(x(v), field); break;
       default: throw CompileError("unsupported field width");
       }
       done({i.a});
@@ -360,6 +440,58 @@ private:
     }
   }
 
+  void emitAt(const Inst& i, Slot& s) {
+    const uint8_t key = get({i.a});
+    const uint8_t t = allocTemp();
+    a_.ldr(x(t), a64::ptr(state_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
+    a_.cmp(x(key), x(t));
+    a_.b_hs(nextRow_);
+    if (s.usesLeft) {
+      s.reg = t;
+      const unsigned stride = i.offset;
+      if (std::has_single_bit(stride)) {
+        a_.add(x(t), x(s.fixed), x(key), a64::lsl(std::countr_zero(stride)));
+      } else {
+        a_.mov(x(t), stride);
+        a_.madd(x(t), x(key), x(t), x(s.fixed));
+      }
+    } else {
+      freeTemp(t);
+    }
+    done({i.a});
+  }
+
+  void emitField(const Inst& i, Slot& s) {
+    const auto field = a64::ptr(x(get({i.a})), unsigned{i.offset});
+    s.reg = allocTemp();
+    switch (i.bytes) {
+    case 1: a_.ldrb(w(s.reg), field); break;
+    case 2: a_.ldrh(w(s.reg), field); break;
+    case 4: a_.ldr(w(s.reg), field); break;
+    case 8: a_.ldr(x(s.reg), field); break;
+    default: throw CompileError("unsupported field width");
+    }
+    done({i.a});
+  }
+
+  /// One atomic instruction, because other workers may change the field as well.
+  void emitExtreme(const Inst& i) {
+    needAtomics();
+    const uint8_t v = get({i.a});
+    const uint8_t field = allocTemp();
+    a_.add(x(field), x(get({i.b})), unsigned{i.offset});
+    const Gp value = i.bytes == 8 ? x(v) : w(v);
+    if (i.op == Op::Min) a_.stumin(value, a64::ptr(x(field)));
+    else a_.stumax(value, a64::ptr(x(field)));
+    freeTemp(field);
+    done({i.a});
+    done({i.b});
+  }
+
+  void needAtomics() const {
+    if (!a_.code()->cpu_features().arm().has_lse()) throw CompileError("joins need a CPU with LSE atomics (Armv8.1)");
+  }
+
   /// The same steps as HashTableBase::find. Returns the register with the entry's address.
   uint8_t emitLookup(const Inst& i, const Slot& table) {
     const uint8_t key = get({i.a});
@@ -368,14 +500,15 @@ private:
     a_.mul(x(entry), x(key), x(hashFactor_));
     a_.ubfx(x(t), x(entry), HashTableBase::kTagShift, HashTableBase::kTagBits);
     a_.ldrh(w(t), a64::ptr(x(tags_), x(t), a64::lsl(1)));
-    a_.lsr(x(entry), x(entry), x(table.shift));
+    a_.lsr(x(entry), x(entry), x(table.extra));
     a_.ldr(x(entry), a64::ptr(x(table.fixed), x(entry), a64::lsl(3)));
     a_.bics(a64::xzr, x(t), x(entry)); // tag bits that the slot lacks
     a_.b_ne(nextRow_);
     a_.lsr(x(entry), x(entry), 16);
     a_.bind(chain);
-    a_.ldr(w(t), a64::ptr(x(entry), offsetof(EntryHeader, key)));
-    a_.cmp(w(t), w(key));
+    const auto sized = [&](uint8_t id) { return i.bytes == 8 ? x(id) : w(id); };
+    a_.ldr(sized(t), a64::ptr(x(entry), offsetof(EntryHeader, key)));
+    a_.cmp(sized(t), sized(key));
     a_.b_eq(found);
     a_.ldr(x(entry), a64::ptr(x(entry), offsetof(EntryHeader, next)));
     a_.cbnz(x(entry), chain);
@@ -405,16 +538,24 @@ private:
   struct Test {
     uint8_t reg;
     bool narrow;
-    CondCode passes; // LS, HS or EQ
+    CondCode passes; // LS, HS or EQ, and for two values also LO or NE
     uint64_t imm;
     std::optional<ValueId> value; // held by `reg`; if empty, `reg` is a temporary of the test
+    std::optional<ValueId> other = {}; // compared with instead of `imm`
   };
 
   /// Computes the operand of a predicate's comparison, to be passed on to `compare` or `compareIf`.
   Test test(ValueId predicate) {
     const Inst& p = fn_[predicate];
-    if (p.op != Op::InRange) throw CompileError("filter operand is not a predicate");
     const ValueId v{p.a};
+    if (p.op == Op::Compare) {
+      --slots_[predicate.index].usesLeft;
+      constexpr CondCode kPasses[]{CondCode::kLO, CondCode::kLS, CondCode::kEQ, CondCode::kNE}; // by Relation
+      const ValueId other{p.b};
+      get(other);
+      return {get(v), is32(fn_.range(v)) && is32(fn_.range(other)), kPasses[p.bytes], 0, v, other};
+    }
+    if (p.op != Op::InRange) throw CompileError("filter operand is not a predicate");
     const Range known = fn_.range(v), want = fn_.interval(p);
     const bool narrow = is32(known);
     --slots_[predicate.index].usesLeft;
@@ -433,24 +574,33 @@ private:
   }
 
   void release(const Test& t) {
+    if (t.other) done(*t.other);
     if (t.value) done(*t.value);
     else freeTemp(t.reg);
   }
 
   CondCode compare(const Test& t) {
-    withImmediate(t.imm, [&](const auto& i) {
-      if (t.narrow) a_.cmp(w(t.reg), i.w);
-      else a_.cmp(x(t.reg), i.x);
-    });
+    if (t.other) {
+      if (t.narrow) a_.cmp(w(t.reg), w(get(*t.other)));
+      else a_.cmp(x(t.reg), x(get(*t.other)));
+    } else {
+      withImmediate(t.imm, [&](const auto& i) {
+        if (t.narrow) a_.cmp(w(t.reg), i.w);
+        else a_.cmp(x(t.reg), i.x);
+      });
+    }
     release(t);
     return t.passes;
   }
 
   /// Compares if `condition` holds, else sets the flags so that the test fails.
   CondCode compareIf(CondCode condition, const Test& t) {
-    // Carry set means higher or same. All flags clear means lower and not equal.
-    const uint32_t failed = t.passes == CondCode::kLS ? 0b0010 : 0b0000;
-    if (t.imm < 32) {
+    // NZCV. Carry set means higher or same, zero set means equal. All flags clear means lower and not equal.
+    const uint32_t failed = t.passes == CondCode::kLS || t.passes == CondCode::kLO ? 0b0010 : t.passes == CondCode::kNE ? 0b0100 : 0;
+    if (t.other) {
+      if (t.narrow) a_.ccmp(w(t.reg), w(get(*t.other)), failed, condition);
+      else a_.ccmp(x(t.reg), x(get(*t.other)), failed, condition);
+    } else if (t.imm < 32) {
       if (t.narrow) a_.ccmp(w(t.reg), t.imm, failed, condition);
       else a_.ccmp(x(t.reg), t.imm, failed, condition);
     } else {
@@ -486,6 +636,7 @@ private:
   }
   uint64_t immediateOf(ValueId predicate) const {
     const Inst& p = fn_[predicate];
+    if (p.op != Op::InRange) return 0;
     const Range known = fn_.range({p.a}), want = fn_.interval(p);
     return want.isPoint() ? want.lo : want.lo == known.lo ? want.hi : want.hi == known.hi ? want.lo : want.hi - want.lo;
   }
@@ -495,7 +646,7 @@ private:
     if (i.op != Op::Sum || i.checked) return false;
     const Inst& v = fn_[{i.a}];
     const Slot& s = slots_[i.a];
-    return v.op == Op::Mul && s.reg == kNone && s.usesLeft == 1 && is32(fn_.range({v.a})) && is32(fn_.range({v.b}));
+    return v.op == Op::Mul && !shiftOperand(v) && s.reg == kNone && s.usesLeft == 1 && is32(fn_.range({v.a})) && is32(fn_.range({v.b}));
   }
 
   /// Computes the operands of an accumulator.
@@ -527,7 +678,7 @@ private:
 
   /// Adds with one atomic instruction. Pipelines with a lookup are never branchless, so there is no mask.
   void accumulateShared(const Inst& i) {
-    if (!a_.code()->cpu_features().arm().has_lse()) throw CompileError("joins need a CPU with LSE atomics (Armv8.1)");
+    needAtomics();
     const uint8_t v = i.op == Op::Sum ? get({i.a}) : allocTemp();
     if (i.op == Op::Count) a_.mov(x(v), 1);
     const uint8_t field = allocTemp();
@@ -602,6 +753,9 @@ private:
   uint8_t mask_ = kNone; // Branchless: all ones if the current row passed the filters, else zero
   uint8_t selection_ = kNone;
   uint8_t hashFactor_ = kNone, tags_ = kNone; // set if there is a lookup
+  const asmjit::Label maps_ = a_.new_label();
+  bool mapsUsed_ = false;
+  size_t codeBytes_ = 0;
   uint32_t freeRegs_ = kFixedFirst | kTempFirst | kCalleeSaved, usedRegs_ = 0;
 };
 
@@ -612,7 +766,7 @@ struct Compiler::Backend {
   asmjit::CodeHolder code;
   FirstError errors;
   a64::Assembler assembler;
-  size_t entry = 0; // of the last function, in bytes
+  size_t entry = 0, codeBytes = 0; // of the last function
 };
 
 Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
@@ -634,6 +788,10 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   PipelineCode result;
   result.filterCount = static_cast<uint32_t>(lowering.filters().size());
   std::ranges::copy(lowering.filters(), result.filters.begin());
+  result.text = fn.text();
+  if (result.text) result.columns |= 1u << result.text->column;
+  for (const Inst& i : fn.insts())
+    if (i.op == Op::Load || i.op == Op::Byte) result.columns |= 1u << i.a;
   if (fn.tables().size() > PipelineCode::kMaxTables) throw CompileError("pipeline uses too many hash tables");
   result.tableCount = static_cast<uint32_t>(fn.tables().size());
   std::ranges::copy(fn.tables(), result.tables.begin());
@@ -641,6 +799,7 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
     throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
   b.entry = b.code.label_offset(entry);
+  b.codeBytes = lowering.codeBytes() ? lowering.codeBytes() : b.code.text_section()->buffer().size();
   result.fn = reinterpret_cast<PipelineFn>(static_cast<std::byte*>(result.memory) + b.entry);
   return result;
 }
@@ -651,7 +810,7 @@ size_t Compiler::lastEntry() const { return backend_->entry / sizeof(uint32_t); 
 
 std::span<const uint32_t> Compiler::lastCode() const {
   const auto& text = backend_->code.text_section()->buffer();
-  return {reinterpret_cast<const uint32_t*>(text.data()), text.size() / sizeof(uint32_t)};
+  return {reinterpret_cast<const uint32_t*>(text.data()), backend_->codeBytes / sizeof(uint32_t)};
 }
 
 } // namespace umb

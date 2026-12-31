@@ -3,6 +3,8 @@
 #include <cmath>
 #include <map>
 
+#include "queries/program.h"
+
 namespace umb {
 
 void planQ1(Scan<Lineitem, Q1State> scan, const Q1Params& q) {
@@ -91,5 +93,41 @@ Q1State q1Baseline(const TableView<Lineitem>& t, const Q1Params& q) {
   }
   return state;
 }
+
+namespace {
+struct Q1 {
+  static constexpr std::string_view kName = "q1";
+  inline static const TpchColumns kColumns{Lineitem::shipdate, Lineitem::returnflag, Lineitem::linestatus, Lineitem::quantity,
+                                           Lineitem::extendedprice, Lineitem::discount, Lineitem::tax};
+  using Params = Q1Params;
+  using State = Q1State;
+
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) {
+    p.scan(t.lineitem, [&](auto s) { planQ1(s, q); });
+  }
+  static Lines result(const State& state, const Tpch&, const Params&) { return resultQ1(state); }
+  static Lines reference(const Tpch& t, const Params& q) { return resultQ1(q1Reference(t.lineitem, q)); }
+  static constexpr Baseline kBaselines[] = {
+      {"C++ -O2, same algorithm (baseline)", [](const Tpch& t) { return resultQ1(q1Baseline(t.lineitem, {})); }}};
+
+  /// DELTA from 60 to 120 days, plus a date before all orders.
+  static std::vector<Params> parameterSets() {
+    std::vector<Params> all{{}};
+    for (uint64_t delta = 60; delta <= 120; ++delta) all.push_back({{date(1998, 12, 1).raw - delta}});
+    all.push_back({{0}});
+    return all;
+  }
+  static std::string sql(const Params& q) {
+    return std::format(R"(
+SELECT l_returnflag, l_linestatus, sum(l_quantity)::BIGINT, sum(l_extendedprice), sum(l_extendedprice * (1 - l_discount)),
+  sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)), printf('%.6f', avg(l_quantity)), printf('%.6f', avg(l_extendedprice)),
+  printf('%.6f', avg(l_discount)), count(*)
+FROM lineitem WHERE l_shipdate <= DATE '{}'
+GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus)", toString(q.to));
+  }
+};
+} // namespace
+
+Query q1() { return makeQuery<Q1>(); }
 
 } // namespace umb

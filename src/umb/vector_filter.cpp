@@ -1,7 +1,11 @@
 #include "umb/vector_filter.h"
 
+#include <algorithm>
 #include <arm_neon.h>
 #include <bit>
+#include <cstring>
+
+#include "umb/schema.h"
 
 namespace umb {
 
@@ -61,6 +65,47 @@ void applyFilter(const void* const* columns, uint64_t begin, uint32_t rows, cons
   }
 }
 
+/// The first occurrence of `needle` that ends before `end`, or null. Reads up to kTextPadding bytes too far.
+const char* findText(const char* p, const char* end, std::string_view needle) {
+  const auto n = static_cast<ptrdiff_t>(needle.size());
+  const auto* bytes = reinterpret_cast<const uint8_t*>(p);
+  const uint8x16_t first = splat(static_cast<uint8_t>(needle.front())), last = splat(static_cast<uint8_t>(needle.back()));
+  for (; end - p >= n; p += 16, bytes += 16) {
+    const uint8x16_t candidates = vandq_u8(vceqq_u8(load(bytes), first), vceqq_u8(load(bytes + n - 1), last));
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(candidates), 4)), 0);
+    bits &= 0x8888888888888888; // one of the four that belong to a byte
+    for (; bits; bits &= bits - 1) {
+      const char* at = p + std::countr_zero(bits) / 4;
+      if (end - at < n) return nullptr;
+      if (std::memcmp(at, needle.data(), needle.size()) == 0) return at;
+    }
+  }
+  return nullptr;
+}
+
+/// mask[i] = all ones if string i matches the filter, else zero
+void filterText(const void* column, uint64_t begin, uint32_t rows, const TextFilter& f, uint8_t* mask) {
+  const char* const base = static_cast<const char*>(column);
+  const uint32_t* const begins = static_cast<const uint32_t*>(column) + begin;
+  const uint8_t yes = f.wanted ? 0xff : 0, no = static_cast<uint8_t>(~yes);
+  const auto text = [&](uint32_t from, uint32_t row) { return std::string_view(base + from, begins[row + 1] - from); };
+  const std::string_view needle = f.pattern.floating();
+  if (needle.empty()) {
+    for (uint32_t i = 0; i < rows; ++i) mask[i] = f.pattern.matches(text(begins[i], i)) ? yes : no;
+    return;
+  }
+  // Few strings contain the needle, so search all of them at once and look at the hits only.
+  std::fill_n(mask, rows, no);
+  const char* const end = base + begins[rows];
+  uint32_t row = 0;
+  for (const char* p = base + begins[0]; (p = findText(p, end, needle));) {
+    while (base + begins[row + 1] <= p) ++row;
+    // The hit may reach into the next string, and then this is no match either.
+    if (f.pattern.matches(text(static_cast<uint32_t>(p - base), row))) mask[row] = yes;
+    p = base + begins[row + 1]; // if the leftmost occurrence does not lead to a match, no other does
+  }
+}
+
 /// kPositions[bits] lists the set bits of a byte, lowest first.
 constexpr auto kPositions = [] {
   std::array<std::array<uint8_t, 8>, 256> table{};
@@ -104,10 +149,15 @@ uint32_t compact(const uint8_t* mask, uint32_t rows, uint16_t* out) {
 } // namespace
 
 uint32_t selectRows(const void* const* columns, uint64_t begin, uint32_t rows, std::span<const ColumnFilter> filters,
-                    SelectionBuffer& out) noexcept {
+                    const std::optional<TextFilter>& text, SelectionBuffer& out) noexcept {
   alignas(16) uint8_t mask[kVectorRows];
-  applyFilter<true>(columns, begin, rows, filters.front(), mask);
-  for (const ColumnFilter& f : filters.subspan(1)) applyFilter<false>(columns, begin, rows, f, mask);
+  if (text) {
+    filterText(columns[text->column], begin, rows, *text, mask);
+  } else {
+    applyFilter<true>(columns, begin, rows, filters.front(), mask);
+    filters = filters.subspan(1);
+  }
+  for (const ColumnFilter& f : filters) applyFilter<false>(columns, begin, rows, f, mask);
   for (uint32_t i = rows; i % 64; ++i) mask[i] = 0; // compact reads whole blocks
   return compact(mask, rows, out.data());
 }

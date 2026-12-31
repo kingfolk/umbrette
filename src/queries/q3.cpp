@@ -6,38 +6,25 @@
 
 namespace umb {
 
-void planQ3Customer(Scan<Customer, Q3State> scan, const Q3Params& q) {
-  scan.filter(scan[Customer::mktsegment] == q.segment);
-  scan.insert(&Q3State::customers, scan[Customer::custkey]);
-}
-
-void planQ3Orders(Scan<Orders, Q3State> scan, const Q3Params& q) {
-  const auto orderdate = scan[Orders::orderdate];
-  scan.filter(orderdate < q.date);
-  scan.lookup(&Q3State::customers, scan[Orders::custkey]);
-  const auto order = scan.insert(&Q3State::orders, scan[Orders::orderkey]);
-  order.set(&OrderEntry::orderdate, orderdate);
-  order.set(&OrderEntry::shippriority, scan[Orders::shippriority]);
-}
-
-void planQ3Lineitem(Scan<Lineitem, Q3State> scan, const Q3Params& q) {
-  scan.filter(scan[Lineitem::shipdate] > q.date);
-  const auto order = scan.lookup(&Q3State::orders, scan[Lineitem::orderkey]);
-  order[&OrderEntry::revenue] += scan[Lineitem::extendedprice] * (1.00_dec - scan[Lineitem::discount]);
-  ++order[&OrderEntry::rows];
-}
-
-Q3Query::Q3Query(Compiler& compiler, const Q3Tables& t, Strategy s, const Q3Params& q)
-    : customer_(compiler.compile<Customer, Q3State>(t.customer.rows(), s, [&](auto scan) { planQ3Customer(scan, q); })),
-      orders_(compiler.compile<Orders, Q3State>(t.orders.rows(), s, [&](auto scan) { planQ3Orders(scan, q); })),
-      lineitem_(compiler.compile<Lineitem, Q3State>(t.lineitem.rows(), s, [&](auto scan) { planQ3Lineitem(scan, q); })) {}
-
-Q3Result Q3Query::run(const Q3Tables& t, WorkerPool& pool) const {
-  Q3State state;
-  if (customer_.run(t.customer, state, pool) != Status::Ok || orders_.run(t.orders, state, pool) != Status::Ok ||
-      lineitem_.run(t.lineitem, state, pool) != Status::Ok)
-    throw std::overflow_error("Q3 revenue exceeds 64 bits");
-  return topQ3(state, pool);
+void planQ3(Program<Q3State>& p, const Tpch& t, const Q3Params& q) {
+  p.scan(t.customer, [&](auto s) {
+    s.filter(s[Customer::mktsegment] == q.segment);
+    s.insert(&Q3State::customers, s[Customer::custkey]);
+  });
+  p.scan(t.orders, [&](auto s) {
+    const auto orderdate = s[Orders::orderdate];
+    s.filter(orderdate < q.date);
+    s.lookup(&Q3State::customers, s[Orders::custkey]);
+    const auto order = s.insert(&Q3State::orders, s[Orders::orderkey]);
+    order.set(&OrderEntry::orderdate, orderdate);
+    order.set(&OrderEntry::shippriority, s[Orders::shippriority]);
+  });
+  p.scan(t.lineitem, [&](auto s) {
+    s.filter(s[Lineitem::shipdate] > q.date);
+    const auto order = s.lookup(&Q3State::orders, s[Lineitem::orderkey]);
+    order[&OrderEntry::revenue] += s[Lineitem::extendedprice] * (1.00_dec - s[Lineitem::discount]);
+    ++order[&OrderEntry::rows];
+  });
 }
 
 namespace {
@@ -82,7 +69,7 @@ Q3Result topQ3(const Q3State& state, WorkerPool& pool) {
   return top;
 }
 
-Q3Result q3Reference(const Q3Tables& t, const Q3Params& q) {
+Q3Result q3Reference(const Tpch& t, const Q3Params& q) {
   std::unordered_set<uint32_t> customers;
   for (uint64_t i = 0; i < t.customer.rows(); ++i)
     if (t.customer.data(Customer::mktsegment)[i].view() == q.segment.view()) customers.insert(t.customer.data(Customer::custkey)[i]);
@@ -118,7 +105,7 @@ Q3Result q3Reference(const Q3Tables& t, const Q3Params& q) {
   return all;
 }
 
-Q3Result q3Baseline(const Q3Tables& t, const Q3Params& q) {
+Q3Result q3Baseline(const Tpch& t, const Q3Params& q) {
   Q3State state;
   state.customers.reserve(t.customer.rows(), sizeof(CustomerEntry));
   const auto segment = q.segment.words();
@@ -149,5 +136,46 @@ Q3Result q3Baseline(const Q3Tables& t, const Q3Params& q) {
   }
   return topQ3(state);
 }
+
+namespace {
+struct Q3 {
+  static constexpr std::string_view kName = "q3";
+  inline static const TpchColumns kColumns{Customer::custkey, Customer::mktsegment, Orders::orderkey, Orders::custkey, Orders::orderdate,
+                                           Orders::shippriority, Lineitem::orderkey, Lineitem::shipdate, Lineitem::extendedprice,
+                                           Lineitem::discount};
+  using Params = Q3Params;
+  using State = Q3State;
+
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) { planQ3(p, t, q); }
+  static Lines lines(const Q3Result& rows) {
+    Lines lines;
+    for (const Q3Row& row : rows)
+      lines.push_back(std::format("{}|{}|{}|{}", row.orderkey.raw, toString(row.revenue), toString(row.orderdate), row.shippriority.raw));
+    return lines;
+  }
+  static Lines result(const State& state, const Tpch&, const Params&, WorkerPool& pool) { return lines(topQ3(state, pool)); }
+  static Lines reference(const Tpch& t, const Params& q) { return lines(q3Reference(t, q)); }
+  static constexpr Baseline kBaselines[] = {
+      {"C++ -O2, same algorithm (baseline)", [](const Tpch& t) { return lines(q3Baseline(t, {})); }}};
+
+  /// Every segment with every day of March 1995, plus a segment that does not exist.
+  static std::vector<Params> parameterSets() {
+    std::vector<Params> all{{}};
+    for (std::string_view segment : {"AUTOMOBILE", "BUILDING", "FURNITURE", "HOUSEHOLD", "MACHINERY"})
+      for (unsigned day = 1; day <= 31; ++day) all.push_back({segment, date(1995, 3, day)});
+    all.push_back({std::string_view("NONE"), date(1995, 3, 15)});
+    return all;
+  }
+  static std::string sql(const Params& q) {
+    return std::format(R"(
+SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
+FROM customer, orders, lineitem
+WHERE c_mktsegment = '{0}' AND c_custkey = o_custkey AND l_orderkey = o_orderkey AND o_orderdate < DATE '{1}' AND l_shipdate > DATE '{1}'
+GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderdate, l_orderkey LIMIT 10)", q.segment.view(), toString(q.date));
+  }
+};
+} // namespace
+
+Query q3() { return makeQuery<Q3>(); }
 
 } // namespace umb

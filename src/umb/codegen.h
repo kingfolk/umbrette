@@ -7,10 +7,13 @@
 #include <algorithm>
 #include <array>
 #include <concepts>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <type_traits>
 
 #include "umb/abi.h"
+#include "umb/dense_table.h"
 #include "umb/hash_table.h"
 #include "umb/ir.h"
 #include "umb/table.h"
@@ -42,12 +45,18 @@ public:
   friend Pred operator>=(Val a, L b) { return a.in(b.raw, ~0ull); }
   friend Pred operator<=(Val a, L b) { return a.in(0, b.raw); }
   friend Pred operator==(Val a, L b) { return a.in(b.raw, b.raw); }
+  friend Pred operator!=(Val a, L b) { return a.compare(ir::Relation::NotEqual, a.fn_->constant(b.raw)); }
   friend Pred operator<(Val a, L b) { return b.raw == 0 ? a.never() : a.in(0, b.raw - 1); }
   friend Pred operator>(Val a, L b) { return b.raw == ~0ull ? a.never() : a.in(b.raw + 1, ~0ull); }
   /// SQL BETWEEN: both ends included.
   friend Pred between(Val a, L lo, L hi) { return a.in(lo.raw, hi.raw); }
+  friend Pred operator<(Val a, Val b) { return a.compare(ir::Relation::Less, b.id_); }
+  friend Pred operator<=(Val a, Val b) { return a.compare(ir::Relation::LessEqual, b.id_); }
+  friend Pred operator==(Val a, Val b) { return a.compare(ir::Relation::Equal, b.id_); }
+  friend Pred operator!=(Val a, Val b) { return a.compare(ir::Relation::NotEqual, b.id_); }
 
 private:
+  Pred compare(ir::Relation relation, ir::ValueId b) const { return Pred(fn_->compare(relation, id_, b)); }
   Pred in(uint64_t lo, uint64_t hi) const { return Pred(fn_->inRange(id_, {lo, hi})); }
   Pred never() const { return in(1, 0); }
   ir::Function* fn_;
@@ -74,6 +83,11 @@ Val<Dec<A + B>> operator*(Val<Dec<A>> a, Val<Dec<B>> b) {
   return {a.function(), a.function()->mul(a.id(), b.id())};
 }
 
+template <unsigned A, unsigned B>
+Val<Dec<A + B>> operator*(Val<Dec<A>> a, Dec<B> b) {
+  return a * Val<Dec<B>>(a.function(), a.function()->constant(b.raw));
+}
+
 template <unsigned S>
 Val<Dec<S>> operator-(Dec<S> a, Val<Dec<S>> b) {
   return {b.function(), b.function()->sub(b.function()->constant(a.raw), b.id())};
@@ -81,6 +95,74 @@ Val<Dec<S>> operator-(Dec<S> a, Val<Dec<S>> b) {
 template <unsigned S>
 Val<Dec<S>> operator+(Dec<S> a, Val<Dec<S>> b) {
   return {b.function(), b.function()->add(b.function()->constant(a.raw), b.id())};
+}
+
+template <unsigned S>
+Val<Dec<S>> operator+(Val<Dec<S>> a, Dec<S> b) {
+  return b + a;
+}
+
+/// Whether there is a value.
+template <class L>
+Pred has(Val<Maybe<L>> v) {
+  return v > Maybe<L>{};
+}
+template <class L>
+Val<Maybe<L>> just(Val<L> v) {
+  return {v.function(), v.function()->add(v.function()->constant(1), v.id())};
+}
+template <class A, class B>
+Val<Pair<A, B>> pair(Val<A> a, Val<B> b) {
+  ir::Function* const fn = a.function();
+  if (std::max(fn->range(a.id()).hi, fn->range(b.id()).hi) > UINT32_MAX) throw ir::CompileError("value does not fit half a pair");
+  return {fn, fn->add(fn->mul(a.id(), fn->constant(uint64_t{1} << 32)), b.id())};
+}
+
+/// f(v), looked up in a table that holds the result for every value that `v` can take. There may be at most
+/// 4096 of these, and the results have to fit a byte.
+template <class R, class L, class F>
+Val<R> map(Val<L> v, F&& f) {
+  const ir::Range r = v.function()->range(v.id());
+  std::array<uint8_t, 4096> table;
+  if (r.hi - r.lo >= table.size()) throw ir::CompileError("too many values for a map");
+  for (uint64_t raw = r.lo; raw <= r.hi; ++raw) {
+    const uint64_t result = R(f(fromRaw<L>(raw))).raw;
+    if (result > UINT8_MAX) throw ir::CompileError("result does not fit the map");
+    table[raw - r.lo] = static_cast<uint8_t>(result);
+  }
+  return {v.function(), v.function()->map(v.id(), std::span(table).first(r.hi - r.lo + 1))};
+}
+/// Whether f(v) holds, for the same kind of values.
+template <class L, class F>
+Pred where(Val<L> v, F&& f) {
+  const ir::Range r = v.function()->range(v.id());
+  if (r.hi - r.lo >= 4096) throw ir::CompileError("too many values to try");
+  const auto holds = [&](uint64_t raw) { return static_cast<bool>(f(fromRaw<L>(raw))); };
+  // Often these are neighbors, such as all types that begin with PROMO. Then a comparison is enough.
+  uint64_t first = r.lo;
+  while (first <= r.hi && !holds(first)) ++first;
+  uint64_t last = first;
+  while (last < r.hi && holds(last + 1)) ++last;
+  for (uint64_t raw = last + 1; raw <= r.hi; ++raw)
+    if (holds(raw)) return map<Flag>(v, [&](L value) { return Flag{static_cast<bool>(f(value))}; }) == Flag{1};
+  return Pred(first > r.hi ? v.function()->constant(0) : v.function()->inRange(v.id(), {first, last}));
+}
+template <const auto& kNames>
+Pred like(Val<Enum<kNames>> v, std::string_view pattern) {
+  return where(v, [p = LikePattern(pattern)](Enum<kNames> e) { return p.matches(e.view()); });
+}
+template <const auto& kNames>
+Pred notLike(Val<Enum<kNames>> v, std::string_view pattern) {
+  return where(v, [p = LikePattern(pattern)](Enum<kNames> e) { return !p.matches(e.view()); });
+}
+/// The year of a date.
+inline Val<Year> year(Val<Date> v) {
+  static const auto kYears = [] {
+    std::array<uint8_t, 4096> years;
+    for (uint64_t day = 0; day < years.size(); ++day) years[day] = static_cast<uint8_t>(std::min(yearOf(Date{day}).raw, Year::kMax));
+    return years;
+  }();
+  return map<Year>(v, [](Date d) { return Year{kYears[d.raw]}; });
 }
 
 template <class L>
@@ -108,11 +190,11 @@ uint32_t offsetOf(F T::*field) {
   return static_cast<uint32_t>(reinterpret_cast<const char*>(&(probe.*field)) - reinterpret_cast<const char*>(&probe));
 }
 
-/// A field of a hash table entry that keeps a logical value in a narrower type.
+/// A field of a table entry that keeps a logical value in a narrower type.
 template <class L, class T>
 struct Stored {
   T raw;
-  L value() const { return {raw}; }
+  L value() const { return fromRaw<L>(raw); }
 };
 
 template <class T>
@@ -121,7 +203,48 @@ public:
   Place(ir::Function* fn, ir::ValueId address) : fn_(fn), address_(address) {}
   template <class L, class N>
   void set(Stored<L, N> T::*field, Val<L> v) const {
+    if (fn_->range(v.id()).hi > maxRaw<L>) throw ir::CompileError("value may not be valid for the field");
     fn_->store(address_, offsetOf(field), sizeof(N), v.id());
+  }
+  template <class L, class N>
+  void set(Stored<L, N> T::*field, L v) const {
+    set(field, Val<L>(fn_, fn_->constant(v.raw)));
+  }
+  template <class L>
+    requires(sizeof(L) == sizeof(uint64_t))
+  void set(L T::*field, L v) const {
+    fn_->store(address_, offsetOf(field), sizeof(L), fn_->constant(v.raw));
+  }
+  /// The field as it is now. A pipeline cannot read a field that it aggregates.
+  template <class L, class N>
+  Val<L> get(Stored<L, N> T::*field) const {
+    return {fn_, fn_->field(address_, offsetOf(field), sizeof(N), {0, std::min<uint64_t>(maxRaw<L>, std::numeric_limits<N>::max())})};
+  }
+  template <class L>
+    requires(sizeof(L) == sizeof(uint64_t))
+  Val<L> get(L T::*field) const {
+    return {fn_, fn_->field(address_, offsetOf(field), sizeof(L), {0, maxRaw<L>})};
+  }
+  template <class N>
+  void mark(Stored<Flag, N> T::*field) const {
+    set(field, Flag{1});
+  }
+  template <class N>
+  Pred marked(Stored<Flag, N> T::*field) const {
+    return get(field) == Flag{1};
+  }
+  template <class N>
+  Pred unmarked(Stored<Flag, N> T::*field) const {
+    return get(field) == Flag{0};
+  }
+  /// Aggregates into an entry that `lookup` or `at` found, together with all other workers.
+  template <class L, class N>
+  void min(Stored<L, N> T::*field, Val<L> v) const {
+    fn_->extreme(ir::Op::Min, address_, offsetOf(field), sizeof(N), v.id());
+  }
+  template <class L, class N>
+  void max(Stored<L, N> T::*field, Val<L> v) const {
+    fn_->extreme(ir::Op::Max, address_, offsetOf(field), sizeof(N), v.id());
   }
   template <class L>
   Ref<L> operator[](L T::*field) const {
@@ -140,6 +263,31 @@ template <class... C>
 constexpr size_t groupCount(const C&... keys) {
   return (size_t{1} * ... * (size_t{keys.max} - keys.min + 1));
 }
+/// The same for logical types.
+template <class... L>
+constexpr size_t kGroups = (size_t{1} * ... * (maxRaw<L> + 1));
+
+/// Where a combination of values lies among all of them, the first being the most significant. This is
+/// the position of its group in Scan::groupBy, if the smallest value of each type can occur.
+template <class... L>
+struct Combined {
+  static constexpr uint64_t kMax = kGroups<L...> - 1;
+  uint64_t raw = 0;
+  template <size_t I>
+  constexpr auto get() const {
+    constexpr std::array<uint64_t, sizeof...(L)> kSizes{(maxRaw<L> + 1)...};
+    uint64_t rest = raw;
+    for (size_t i = sizeof...(L) - 1; i > I; --i) rest /= kSizes[i];
+    return fromRaw<std::tuple_element_t<I, std::tuple<L...>>>(rest % kSizes[I]);
+  }
+};
+template <class First, class... Rest>
+Val<Combined<First, Rest...>> combined(Val<First> first, Val<Rest>... rest) {
+  ir::Function* const fn = first.function();
+  ir::ValueId index = first.id();
+  ((index = fn->add(fn->mul(index, fn->constant(maxRaw<Rest> + 1)), rest.id())), ...);
+  return {fn, index};
+}
 
 /// Builds the body of `for each row of Table: ...`, accumulating into a State.
 template <class Table, class State>
@@ -148,12 +296,24 @@ public:
   explicit Scan(ir::Function* fn) : fn_(fn) {}
 
   template <class L, class T>
+    requires(!std::same_as<T, Text>)
   Val<L> operator[](const Column<Table, L, T>& c) const {
     if constexpr (std::same_as<T, ShortString>)
       return {fn_, {fn_->load(c.index, 8, {0, ~0ull}, 0), fn_->load(c.index, 8, {0, ~0ull}, 8)}};
     else
       return {fn_, fn_->load(c.index, sizeof(T), {c.min, c.max})};
   }
+
+  Val<Row> row() const { return {fn_, fn_->rowId()}; }
+  /// One character of a string that is known to be long enough.
+  Val<Char> character(const Column<Table, Text, Text>& c, uint32_t position) const {
+    if (position >= c.minLength) throw ir::CompileError("strings of the column may be shorter");
+    return {fn_, fn_->textByte(c.index, position)};
+  }
+
+  /// Only rows whose text matches. The runtime applies this first, so a pipeline has to begin with it.
+  void like(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->like(c.index, LikePattern(pattern), true); }
+  void notLike(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->like(c.index, LikePattern(pattern), false); }
 
   /// Rows that fail any predicate skip the rest of the pipeline.
   template <std::same_as<Pred>... P>
@@ -167,15 +327,25 @@ public:
   /// Adds an entry for the current row. Its other fields start as zero.
   template <class Entry>
   Place<Entry> insert(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
-    const Place<Entry> entry(fn_, fn_->insert(offsetOf(table), sizeof(Entry)));
-    fn_->store(entry.address(), offsetof(EntryHeader, key), sizeof(EntryHeader::key), key.id());
+    const Place<Entry> entry(fn_, fn_->insert(offsetOf(table), sizeof(Entry), kKeyBytes<Entry>));
+    fn_->store(entry.address(), offsetof(EntryHeader, key), kKeyBytes<Entry>, key.id());
     return entry;
   }
 
   /// The entry with this key. Rows without one skip the rest of the pipeline.
   template <class Entry>
   Place<Entry> lookup(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
-    return {fn_, fn_->lookup(offsetOf(table), key.id())};
+    return {fn_, fn_->lookup(offsetOf(table), key.id(), kKeyBytes<Entry>)};
+  }
+
+  /// The entry of this key. Rows whose key lies beyond the last entry skip the rest of the pipeline.
+  template <class Entry>
+  Place<Entry> at(DenseTable<Entry> State::*table, Val<typename Entry::Key> key) const {
+    return {fn_, fn_->at(offsetOf(table), sizeof(Entry), key.id())};
+  }
+  template <class Entry>
+  Place<Entry> at(DenseTable<Entry> State::*table, typename Entry::Key key) const {
+    return {fn_, fn_->at(offsetOf(table), sizeof(Entry), fn_->constant(key.raw))};
   }
 
   template <class L>
@@ -200,6 +370,8 @@ public:
   }
 
 private:
+  template <class Entry>
+  static constexpr uint8_t kKeyBytes = sizeof(decltype(Entry::header.key));
   ir::Function* fn_;
 };
 
@@ -225,13 +397,15 @@ constexpr const char* name(Strategy s) {
 /// Generated code, the filters that the runtime applies before calling it, and the hash tables it uses.
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
-  static constexpr size_t kMaxTables = 4;
+  static constexpr size_t kMaxTables = 6;
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
   uint32_t tableCount = 0;
+  uint32_t columns = 0; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
   std::array<ir::Table, kMaxTables> tables{};
+  std::optional<TextFilter> text;
 };
 
 /// Runs the pipeline over rows [0, rows). Each worker adds to a state of its own, and these are added to
@@ -253,6 +427,9 @@ public:
   /// its sums cannot overflow counts on it.
   Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
     static_assert(std::is_standard_layout_v<State> && sizeof(State) % sizeof(uint64_t) == 0);
+    static_assert(columnCount<Table> <= 32);
+    for (uint32_t i = 0; table.rows() && i < columnCount<Table>; ++i)
+      if (code_.columns >> i & 1 && !table.pointers()[i]) throw std::logic_error("a column that the pipeline reads is not loaded");
     if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
     return runPipeline(code_, table.pointers(), table.rows(), &state, sizeof(State), pool);
   }
@@ -280,8 +457,13 @@ public:
     ir::Function fn(&arena_, maxRows);
     plan(Scan<Table, State>(&fn));
     fn.countUses();
-    return {this, publish(fn, strategy), maxRows};
+    const PipelineCode code = publish(fn, strategy);
+    if (onCompile) onCompile(Table::kName, fn);
+    return {this, code, maxRows};
   }
+
+  /// Called after each compilation with the name of the scanned table, for looking at the code.
+  std::function<void(const char* table, const ir::Function& fn)> onCompile;
 
   /// Machine code of the last compilation, for disassembly, and the index of its first instruction.
   std::span<const uint32_t> lastCode() const;

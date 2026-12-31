@@ -1,5 +1,6 @@
 #pragma once
-// Hash table for joins on a unique key, filled by one pipeline and then probed by others.
+// Hash table for joins on a unique key, filled by one pipeline and then probed by others. If the entries say
+// how to merge two of them, a key may also occur several times: that makes it a GROUP BY or a DISTINCT.
 //
 // Building has two phases. Generated code appends entries to a contiguous array, one per worker. The
 // arrays are reserved for the largest possible number of rows, so appending only moves a cursor and
@@ -15,6 +16,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -24,14 +26,22 @@
 
 namespace umb {
 
-/// Every entry begins with this. `next` is written by `build`. The struct has no padding at its end, so
-/// small fields of an entry can share a word with the key.
+/// Every entry begins with this or with a WideHeader. `next` is written by `build`. The struct has no padding
+/// at its end, so small fields of an entry can share a word with the key.
 struct [[gnu::packed, gnu::aligned(4)]] EntryHeader {
   uint64_t next;
   uint32_t key;
 };
+struct [[gnu::packed, gnu::aligned(4)]] WideHeader {
+  uint64_t next;
+  uint64_t key;
+};
+static_assert(sizeof(EntryHeader) == 12 && sizeof(WideHeader) == 16);
+static_assert(offsetof(EntryHeader, key) == offsetof(WideHeader, key));
 
-static_assert(sizeof(EntryHeader) == 12);
+/// Entries of this type can be merged: `static void merge(Entry& into, const Entry& from)`.
+template <class Entry>
+concept Mergeable = requires(Entry& into, const Entry& from) { Entry::merge(into, from); };
 
 /// Four of the sixteen filter bits, chosen by 11 bits of the hash.
 inline constexpr auto kBloomTags = [] {
@@ -72,26 +82,34 @@ public:
     if (runs.size() > 1)
       for (std::byte* p = run.end; p != end; p += stride) {
         auto* entry = reinterpret_cast<EntryHeader*>(p);
-        run.partitions[entry->key * kHashFactor >> (64 - kPartitionBits)].push_back(entry);
+        run.partitions[keyOf(*entry) * kHashFactor >> (64 - kPartitionBits)].push_back(entry);
       }
     run.end = end;
   }
-  /// Links the entries. Throws if two of them have the same key.
+  /// Links the entries. If two of them have the same key, they are merged, or this throws.
   void build(WorkerPool& pool = WorkerPool::serial());
 
+  /// How many entries were added, including those that were merged into others.
   uint64_t size() const {
     uint64_t bytes = 0;
     for (const Run& run : runs) bytes += run.bytes();
     return bytes / stride;
   }
   /// What generated code does for a lookup. Returns null if there is no such key.
-  const EntryHeader* find(uint32_t key) const {
+  const EntryHeader* find(uint64_t key) const {
     const uint64_t hash = key * kHashFactor;
     const uint64_t slot = access.directory[hash >> access.shift];
     if (tagOf(hash) & ~slot) return nullptr;
     auto* entry = reinterpret_cast<const EntryHeader*>(slot >> 16);
-    while (entry && entry->key != key) entry = reinterpret_cast<const EntryHeader*>(entry->next);
+    while (entry && keyOf(*entry) != key) entry = reinterpret_cast<const EntryHeader*>(entry->next);
     return entry;
+  }
+  uint64_t keyOf(const EntryHeader& entry) const {
+    const auto* p = reinterpret_cast<const std::byte*>(&entry) + offsetof(EntryHeader, key);
+    uint64_t key = 0;
+    if (wide) std::memcpy(&key, p, sizeof key);
+    else std::memcpy(&key, p, sizeof(uint32_t)); // little-endian
+    return key;
   }
   static uint16_t tagOf(uint64_t hash) { return kBloomTags[hash >> kTagShift & ((1u << kTagBits) - 1)]; }
 
@@ -108,6 +126,10 @@ public:
   std::byte* memory = nullptr;
   uint64_t reservedBytes = 0, slots = 0;
   uint32_t stride = 1;
+  bool wide = false;                                                // the keys have 64 bits
+  void (*merge)(EntryHeader& into, const EntryHeader& from) = nullptr; // null if keys have to be unique
+
+  static constexpr uint64_t kMerged = 1; // `next` of an entry that is no longer used; not an address
 
 private:
   bool link(EntryHeader& entry) noexcept;
@@ -116,9 +138,26 @@ private:
 
 template <class Entry>
 class HashTable : public HashTableBase {
-  static_assert(offsetof(Entry, header) == 0 && std::is_same_v<decltype(Entry::header), EntryHeader>);
+  static constexpr bool kWide = std::is_same_v<decltype(Entry::header), WideHeader>;
+  static_assert(offsetof(Entry, header) == 0 && (kWide || std::is_same_v<decltype(Entry::header), EntryHeader>));
 
 public:
+  constexpr HashTable() {
+    wide = kWide;
+    if constexpr (Mergeable<Entry>)
+      merge = [](EntryHeader& into, const EntryHeader& from) {
+        Entry::merge(reinterpret_cast<Entry&>(into), reinterpret_cast<const Entry&>(from));
+      };
+  }
+
+  /// Calls f(entry) for every entry of a table that is built.
+  template <class F>
+  void forEach(F&& f) const {
+    forEachSpan(0, size(), [&](std::span<const Entry> entries) {
+      for (const Entry& e : entries)
+        if (e.header.next != kMerged) f(e);
+    });
+  }
   /// Calls f(entries) for spans that together hold the entries at positions [from, to).
   template <class F>
   void forEachSpan(uint64_t from, uint64_t to, F&& f) const {
@@ -129,9 +168,9 @@ public:
       to -= std::min(to, count);
     }
   }
-  Entry* find(uint32_t key) { return const_cast<Entry*>(reinterpret_cast<const Entry*>(HashTableBase::find(key))); }
+  Entry* find(uint64_t key) { return const_cast<Entry*>(reinterpret_cast<const Entry*>(HashTableBase::find(key))); }
   /// Appends an entry from C++.
-  Entry& append(uint32_t key, unsigned worker = 0) {
+  Entry& append(decltype(Entry::header.key) key, unsigned worker = 0) {
     std::byte* const p = runs[worker].end;
     Entry& e = *new (p) Entry{};
     e.header.key = key;

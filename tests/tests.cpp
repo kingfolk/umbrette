@@ -1,6 +1,7 @@
 // Unit and differential tests. No framework: CHECK counts failures, main reports them.
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <numeric>
 #include <optional>
 #include <print>
@@ -663,6 +664,43 @@ void testQ3(Strategy strategy) {
   }
 }
 
+template <class Field, size_t N>
+struct EntryWith {
+  using Key = Dec<0>;
+  EntryHeader header;
+  std::array<Field, N> fields;
+};
+
+/// Memory of an earlier table must not show through in the fields that a plan does not set.
+template <class Entry>
+void testReusedMemory(Strategy strategy) {
+  struct State {
+    HashTable<Entry> table;
+  };
+  std::mt19937_64 rng(89);
+  std::vector<uint32_t> keys = distinctKeys(3000, true, rng);
+  const WideData build(keys, keys);
+  Compiler compiler;
+  const auto fill = compiler.compile<Wide, State>(keys.size(), strategy, [](auto s) {
+    s.filter(s[Wide::b] > 10_dec);
+    s.insert(&State::table, s[Wide::a]);
+  });
+  const void* memory = nullptr;
+  bool reused = false;
+  for (int i = 0; i < 3; ++i) {
+    State state;
+    check(fill.run(build.view(), state) == Status::Ok && state.table.size() == 2990, "insert");
+    reused |= std::exchange(memory, state.table.memory) == state.table.memory;
+    bool zero = true;
+    state.table.forEachSpan(0, state.table.size(), [&](std::span<const Entry> entries) {
+      for (const Entry& e : entries) zero &= std::ranges::all_of(e.fields, [](auto f) { return f == 0; });
+    });
+    check(zero, std::format("other fields of an entry of {} bytes are zero", sizeof(Entry)));
+    for (uint32_t key = 0; key <= 10; ++key) check(!state.table.find(key), "no entry of the last table");
+    std::memset(state.table.memory, 0xff, state.table.size() * sizeof(Entry));
+  }
+  check(reused, "the memory is used again, else this tests nothing");
+}
 /// Many workers add to a few entries at once.
 void testSharedSums(Strategy strategy) {
   struct Entry {
@@ -932,6 +970,12 @@ int main() {
     testStringColumn(s);
     testParallelScans(s);
     testSharedSums(s);
+    testReusedMemory<EntryWith<uint32_t, 1>>(s);
+    testReusedMemory<EntryWith<uint32_t, 2>>(s);
+    testReusedMemory<EntryWith<uint16_t, 10>>(s);
+    testReusedMemory<EntryWith<uint64_t, 1>>(s);
+    testReusedMemory<EntryWith<uint64_t, 4>>(s);
+    testReusedMemory<EntryWith<uint64_t, 101>>(s);
     if (failures) {
       std::println(stderr, "with strategy {}", name(s));
       break;

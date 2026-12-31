@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -63,7 +64,7 @@ public:
     if (memory) free();
   }
 
-  /// Makes room for `rows` zeroed entries per worker. A table can be filled only once.
+  /// Makes room for `rows` entries per worker, with any content. A table can be filled only once.
   void reserve(uint64_t rows, uint32_t entryBytes, unsigned workers = 1);
   /// Adds the entries that a worker has written behind its last one, up to `end`.
   void publish(unsigned worker, std::byte* end) {
@@ -132,7 +133,7 @@ public:
   /// Appends an entry from C++.
   Entry& append(uint32_t key, unsigned worker = 0) {
     std::byte* const p = runs[worker].end;
-    Entry& e = *reinterpret_cast<Entry*>(p);
+    Entry& e = *new (p) Entry{};
     e.header.key = key;
     publish(worker, p + sizeof(Entry));
     return e;

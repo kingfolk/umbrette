@@ -8,14 +8,14 @@ Status: TPC-H Q1, Q3 and Q6, with four ways to lower a filter from the same plan
 
 | Strategy | Lowering | Q6 | Q1 | Q3 |
 |---|---|---|---|---|
-| A, short-circuit | one early exit per predicate | 9.9 ms | 16.3 ms | 21.5 ms |
-| B, merged branch | `cmp` + `ccmp` chain, one branch | 5.3 ms | 16.2 ms | 20.8 ms |
+| A, short-circuit | one early exit per predicate | 9.9 ms | 16.3 ms | 19.5 ms |
+| B, merged branch | `cmp` + `ccmp` chain, one branch | 5.3 ms | 16.2 ms | 19.6 ms |
 | B', branchless | the same chain into a mask, rejected rows add zero | 4.3 ms | 16.3 ms | as B |
-| C, vector filter | precompiled NEON filters select rows, generated code processes them | 1.2 ms | 17.8 ms | 11.1 ms |
-| C++ `-O2`, fastest scalar loop, for Q1 and Q3 the same algorithm | | 5.7 ms | 19.3 ms | 20.3 ms |
+| C, vector filter | precompiled NEON filters select rows, generated code processes them | 1.2 ms | 17.8 ms | 9.8 ms |
+| C++ `-O2`, fastest scalar loop, for Q1 and Q3 the same algorithm | | 5.7 ms | 19.3 ms | 19.3 ms |
 | C++ `-O2`, fastest NEON loop | | 1.6 ms | | |
 
-SF1, one thread, best of 41 to 101 runs on an Apple M1. With a warm context, compiling takes about
+SF1, one thread, best of 31 to 101 runs on an Apple M1. With a warm context, compiling takes about
 1 us for Q1 and Q6 and 3 us for the three pipelines of Q3.
 
 ## Build and run
@@ -82,24 +82,24 @@ efficiency cores of an M1:
 
 | Workers | Q1 SF1 | Q1 SF10 | Q3 SF1 | Q3 SF10 | Q6 SF1 | Q6 SF10 |
 |---|---|---|---|---|---|---|
-| 1 | 16.3 | 159.7 | 10.7 | 192.0 | 1.35 | 13.2 |
-| 2 | 8.5 | 81.2 | 6.0 | 111.3 | 0.83 | 8.3 |
-| 4 | 4.9 | 42.6 | 3.5 | 66.1 | 0.72 | 7.8 |
-| 8 | 3.7 | 31.6 | 3.3 | 52.7 | 0.69 | 7.3 |
+| 1 | 15.9 | 159.4 | 10.2 | 186.9 | 1.30 | 13.0 |
+| 2 | 8.1 | 81.0 | 5.6 | 107.1 | 0.91 | 8.3 |
+| 4 | 4.2 | 42.6 | 3.1 | 63.1 | 0.74 | 7.7 |
+| 8 | 3.1 | 31.3 | 2.7 | 51.6 | 0.70 | 7.3 |
 
 Q6 stops scaling because of memory: it reads 8 bytes per row, which is 66 GB/s with 8 workers.
 
 Ways to share out the rows, 8 workers, median in ms, all with the same generated code:
 
-| Scheduler | Q1 SF1 | Q1 SF10 | Q6 SF1 | Q6 SF10 |
-|---|---|---|---|---|
-| **shrinking blocks from a shared counter** | 3.10 | 31.3 | 0.68 | 7.4 |
-| work stealing between ranges | 3.15 | 31.2 | 0.67 | 7.5 |
-| fixed blocks, workers wait on a condition variable | 3.17 | 31.6 | 0.80 | 7.9 |
-| Grand Central Dispatch | 3.16 | 31.6 | 0.79 | 7.9 |
-| a fiber per block, as in LingoDB | 3.22 | 32.0 | 0.81 | 7.9 |
-| new threads for every pipeline | 3.24 | 31.8 | 0.88 | 8.0 |
-| one equal part per worker | 4.34 | 35.7 | 0.78 | 7.6 |
+| Scheduler | Q1 SF1 | Q1 SF10 | Q3 SF1 | Q3 SF10 | Q6 SF1 | Q6 SF10 |
+|---|---|---|---|---|---|---|
+| **shrinking blocks from a shared counter** | 3.10 | 31.3 | 2.99 | 50.2 | 0.68 | 7.4 |
+| work stealing between ranges | 3.15 | 31.2 | 2.93 | 50.1 | 0.67 | 7.5 |
+| fixed blocks, workers wait on a condition variable | 3.17 | 31.6 | 3.17 | 52.2 | 0.80 | 7.9 |
+| Grand Central Dispatch | 3.16 | 31.6 | 3.19 | 52.2 | 0.79 | 7.9 |
+| a fiber per block, as in LingoDB | 3.22 | 32.0 | 3.13 | 52.2 | 0.81 | 7.9 |
+| new threads for every pipeline | 3.24 | 31.8 | 3.39 | 53.1 | 0.88 | 8.0 |
+| one equal part per worker | 4.34 | 35.7 | 3.98 | 59.7 | 0.78 | 7.6 |
 
 - Equal parts lose because the efficiency cores finish last.
 - Fibers pay off when tasks wait for each other. Generated code never waits, so they only add switches.
@@ -120,6 +120,9 @@ into 64 partitions, and one worker links all entries of a partition. Linking wit
 takes twice as long on one thread, and with all eight cores it was slower than with four, because the
 performance and the efficiency cores have separate L2 caches and take the directory's cache lines from
 each other.
+
+The memory of the last eight arrays and directories is kept for the next query. New pages are slow to touch
+first, and eight workers are no faster at it than one. Q3 at SF10 uses 100 MB in total.
 
 ## Layout
 

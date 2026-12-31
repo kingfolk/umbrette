@@ -314,6 +314,7 @@ private:
       s.reg = allocTemp();
       a_.mov(x(s.reg), x(s.fixed));
       a_.add(x(s.fixed), x(s.fixed), unsigned{i.offset});
+      clear(x(s.reg), sizeof(EntryHeader), i.offset);
     } else if (i.op == Op::Store) {
       const uint8_t v = get({i.a});
       const auto field = a64::ptr(x(get({i.b})), unsigned{i.offset});
@@ -347,6 +348,16 @@ private:
       done({i.b});
     }
     // Everything else is a value and is computed on demand.
+  }
+
+  /// Zeroes the bytes [from, to) behind an address, both multiples of four.
+  void clear(const Gp& address, uint32_t from, uint32_t to) {
+    while (from < to) {
+      const auto at = a64::ptr(address, from);
+      if (from % 8 || to - from < 8) a_.str(a64::wzr, at), from += 4;
+      else if (to - from < 16 || from > 504) a_.str(a64::xzr, at), from += 8; // the reach of stp
+      else a_.stp(a64::xzr, a64::xzr, at), from += 16;
+    }
   }
 
   /// The same steps as HashTableBase::find. Returns the register with the entry's address.

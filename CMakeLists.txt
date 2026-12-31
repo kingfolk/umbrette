@@ -28,6 +28,7 @@ add_library(umb STATIC
   src/umb/run.cpp
   src/umb/table.cpp
   src/umb/vector_filter.cpp
+  src/queries/q1.cpp
   src/queries/q6.cpp)
 target_include_directories(umb PUBLIC src)
 target_link_libraries(umb PRIVATE asmjit::asmjit)

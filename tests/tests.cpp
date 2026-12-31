@@ -1,10 +1,12 @@
 // Unit and differential tests. No framework: CHECK counts failures, main reports them.
 #include <algorithm>
+#include <numeric>
 #include <print>
 #include <random>
 #include <source_location>
 #include <vector>
 
+#include "queries/q1.h"
 #include "queries/q6.h"
 
 using namespace umb;
@@ -72,7 +74,7 @@ struct WideData {
 
 struct LineitemData {
   std::vector<uint16_t> shipdate;
-  std::vector<uint8_t> discount, quantity;
+  std::vector<uint8_t> discount, quantity, tax, returnflag, linestatus;
   std::vector<uint32_t> price;
   LineitemData(size_t rows, uint64_t seed) {
     std::mt19937_64 rng(seed);
@@ -82,10 +84,14 @@ struct LineitemData {
       discount.push_back(pick(Lineitem::discount));
       quantity.push_back(pick(Lineitem::quantity));
       price.push_back(pick(Lineitem::extendedprice));
+      tax.push_back(pick(Lineitem::tax));
+      returnflag.push_back(pick(Lineitem::returnflag));
+      linestatus.push_back(pick(Lineitem::linestatus));
     }
   }
   TableView<Lineitem> view() const {
-    return TableView<Lineitem>::check({shipdate.data(), discount.data(), quantity.data(), price.data()}, shipdate.size());
+    return TableView<Lineitem>::check({shipdate.data(), discount.data(), quantity.data(), price.data(), tax.data(),
+                                       returnflag.data(), linestatus.data()}, shipdate.size());
   }
 };
 
@@ -116,6 +122,10 @@ void testIr() {
     check(fn.range(fn.mul(fn.constant(6), fn.constant(7))) == Range{42, 42}, "constant folding");
     check(fn.range(fn.mul(x, fn.constant(0))) == Range{0, 0}, "multiplication by zero");
     check(fn.range(fn.mul(x, fn.constant(3))) == Range{3, 150}, "range of a product");
+    check(fn.range(fn.add(fn.constant(3), x)) == Range{4, 53}, "range of a sum");
+    check(fn.range(fn.sub(fn.constant(50), x)) == Range{0, 49}, "range of a difference");
+    checkThrows<ir::CompileError>([&] { fn.sub(fn.constant(49), x); }, "difference that may be negative");
+    checkThrows<ir::CompileError>([&] { fn.add(fn.constant(~0ull - 49), x); }, "sum beyond 64 bits");
     checkThrows<ir::CompileError>([&] { fn.mul(fn.constant(~0ull), x); }, "product beyond 64 bits");
   }
   {
@@ -126,7 +136,7 @@ void testIr() {
     check(filter->b == 3, "both date predicates merge into one");
     const auto first = fn[fn.operands(*filter)[0]];
     check(fn.interval(first) == Range{731, 1095}, "merged interval keeps its place");
-    check(std::ranges::none_of(fn.insts(), &ir::Inst::checked), "Q6 needs no overflow check");
+    check(std::ranges::none_of(fn.insts(), [](const ir::Inst& i) { return i.checked; }), "Q6 needs no overflow check");
     size_t dead = 0;
     for (const auto& i : fn.insts()) dead += i.op == Op::InRange && i.uses == 0;
     check(dead == 2, "the two halves of the date range are dead");
@@ -341,6 +351,131 @@ void testOverflow(Strategy strategy) {
   check(compiler.compile<Wide, WideState>(1, strategy, plan).run(WideData({m}, {m}).view(), state) == Status::Ok, "unchecked sum");
 }
 
+void testQ1(Strategy strategy) {
+  Compiler compiler;
+  std::mt19937_64 rng(31);
+  for (size_t rows : {0, 1, 1023, 1024, 1025, 70000}) {
+    const LineitemData data(rows, rows + 1);
+    for (uint64_t to : {uint64_t{0}, rng() % 2557, uint64_t{2436}, uint64_t{2557}}) {
+      const Q1Params q{{to}};
+      const auto pipeline = compiler.compile<Lineitem, Q1State>(rows, strategy, [&](auto s) { planQ1(s, q); });
+      Q1State state;
+      const Q1State want = q1Reference(data.view(), q);
+      check(pipeline.run(data.view(), state) == Status::Ok && state == want, std::format("Q1 with {} rows up to day {}", rows, to));
+      check(q1Baseline(data.view(), q) == want, "C++ version of Q1");
+    }
+  }
+}
+
+/// Groups by three keys, a group size that is no power of two, sums that need checks, and more live
+/// values than there are caller-saved registers.
+void testGroups(Strategy strategy) {
+  struct Group {
+    Count rows;
+    Dec<4> a;
+    Dec<8> b;
+  };
+  struct State {
+    Count all;
+    std::array<Group, groupCount(Lineitem::linestatus, Lineitem::discount, Lineitem::tax)> groups;
+    Dec<2> total;
+  };
+  const LineitemData data(5000, 41);
+  Compiler compiler;
+  // The large row bound forces overflow checks on b.
+  const auto pipeline = compiler.compile<Lineitem, State>(1'000'000'000, strategy, [](auto s) {
+    ++s.state(&State::all);
+    s.filter(s[Lineitem::shipdate] >= Date{300}, s[Lineitem::quantity] < 45_dec);
+    const auto price = s[Lineitem::extendedprice];
+    const auto keep = 1.00_dec - s[Lineitem::discount];
+    const auto taxed = 1.00_dec + s[Lineitem::tax];
+    const auto group = s.groupBy(&State::groups, s[Lineitem::linestatus], s[Lineitem::discount], s[Lineitem::tax]);
+    group[&Group::b] += price * keep * taxed * (5000.00_dec + s[Lineitem::tax]);
+    ++group[&Group::rows];
+    group[&Group::a] += price * taxed;
+    s.state(&State::total) += price;
+  });
+  State want{}, got;
+  for (size_t i = 0; i < data.price.size(); ++i) {
+    ++want.all.raw;
+    if (data.shipdate[i] < 300 || data.quantity[i] >= 45) continue;
+    Group& g = want.groups[((data.linestatus[i] - size_t{'F'}) * 11 + data.discount[i]) * 9 + data.tax[i]];
+    const uint64_t price = data.price[i], keep = 100u - data.discount[i], taxed = 100u + data.tax[i];
+    g.b.raw += price * keep * taxed * (500'000u + data.tax[i]);
+    ++g.rows.raw;
+    g.a.raw += price * taxed;
+    want.total.raw += price;
+  }
+  const auto same = [](const Group& x, const Group& y) { return x.rows == y.rows && x.a == y.a && x.b == y.b; };
+  check(pipeline.run(data.view(), got) == Status::Ok && got.all == want.all && got.total == want.total &&
+            std::ranges::equal(got.groups, want.groups, same), "three keys");
+
+  struct Small {
+    std::array<Group, 9> groups;
+  };
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Lineitem, Small>(1, strategy, [](auto s) { ++s.groupBy(&Small::groups, s[Lineitem::linestatus])[&Group::rows]; });
+  }, "ten groups in nine places");
+}
+
+/// Fills x19-x28 with 1 to 10, calls fn(morsel, state) and stores what the registers hold then.
+extern "C" void callWithKnownRegisters(PipelineFn fn, const Morsel* morsel, void* state, uint64_t* registers) asm("umb_test_call");
+asm(R"(
+.text
+.balign 4
+.globl umb_test_call
+umb_test_call:
+  stp x29, x30, [sp, #-112]!
+  stp x19, x20, [sp, #16]
+  stp x21, x22, [sp, #32]
+  stp x23, x24, [sp, #48]
+  stp x25, x26, [sp, #64]
+  stp x27, x28, [sp, #80]
+  str x3, [sp, #96]
+  mov x9, x0
+  mov x0, x1
+  mov x1, x2
+  mov x19, #1
+  mov x20, #2
+  mov x21, #3
+  mov x22, #4
+  mov x23, #5
+  mov x24, #6
+  mov x25, #7
+  mov x26, #8
+  mov x27, #9
+  mov x28, #10
+  blr x9
+  ldr x9, [sp, #96]
+  stp x19, x20, [x9]
+  stp x21, x22, [x9, #16]
+  stp x23, x24, [x9, #32]
+  stp x25, x26, [x9, #48]
+  stp x27, x28, [x9, #64]
+  ldp x19, x20, [sp, #16]
+  ldp x21, x22, [sp, #32]
+  ldp x23, x24, [sp, #48]
+  ldp x25, x26, [sp, #64]
+  ldp x27, x28, [sp, #80]
+  ldp x29, x30, [sp], #112
+  ret
+)");
+
+void testSavedRegisters(Strategy strategy) {
+  const LineitemData data(1000, 43);
+  Compiler compiler;
+  const auto pipeline = compiler.compile<Lineitem, Q1State>(1000, strategy, [](auto s) { planQ1(s, {}); });
+  Q1State state{};
+  std::array<uint16_t, 1000> all;
+  std::iota(all.begin(), all.end(), uint16_t{0});
+  const auto view = data.view();
+  const Morsel m{view.pointers(), 0, 1000, all.data(), 0};
+  std::array<uint64_t, 10> registers{};
+  callWithKnownRegisters(pipeline.code().fn, &m, &state, registers.data());
+  check(registers == std::array<uint64_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, "x19 to x28 are restored");
+  check(pipeline.code().fn != pipeline.code().memory, "Q1 needs callee-saved registers, else this tests nothing");
+}
+
 void testSchema(Strategy strategy) {
   WideData data({1}, {1});
   data.c[0] = 8;
@@ -369,6 +504,9 @@ int main() {
     testProductChain(s);
     testOverflow(s);
     testSchema(s);
+    testQ1(s);
+    testGroups(s);
+    testSavedRegisters(s);
     if (failures) {
       std::println(stderr, "with strategy {}", name(s));
       break;

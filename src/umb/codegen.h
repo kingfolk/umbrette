@@ -2,7 +2,8 @@
 // Typed code generation API. Mistakes that would generate wrong code are C++ type errors here:
 //   Date, Dec<S>        known while generating code; ordinary C++ values
 //   Val<Date>, Pred     known only when the generated code runs; not convertible to bool
-//   Ref<L>              a field of the runtime state; can only be accumulated into
+//   Ref<L>              a field in runtime memory; can only be accumulated into
+//   Place<T>            a T in runtime memory, chosen by the current row, such as its group
 #include <array>
 #include <concepts>
 #include <memory>
@@ -53,21 +54,60 @@ Val<Dec<A + B>> operator*(Val<Dec<A>> a, Val<Dec<B>> b) {
   return {a.function(), a.function()->mul(a.id(), b.id())};
 }
 
+template <unsigned S>
+Val<Dec<S>> operator-(Dec<S> a, Val<Dec<S>> b) {
+  return {b.function(), b.function()->sub(b.function()->constant(a.raw), b.id())};
+}
+template <unsigned S>
+Val<Dec<S>> operator+(Dec<S> a, Val<Dec<S>> b) {
+  return {b.function(), b.function()->add(b.function()->constant(a.raw), b.id())};
+}
+
 template <class L>
 class Ref {
 public:
-  Ref(ir::Function* fn, uint32_t offset) : fn_(fn), offset_(offset) {}
-  void operator+=(Val<L> v) { fn_->sum(offset_, v.id()); }
+  Ref(ir::Function* fn, ir::ValueId target, uint32_t offset) : fn_(fn), target_(target), offset_(offset) {}
+  void operator+=(Val<L> v) { fn_->sum(target_, offset_, v.id()); }
   void operator++()
     requires std::same_as<L, Count>
   {
-    fn_->count(offset_);
+    fn_->count(target_, offset_);
   }
 
 private:
   ir::Function* fn_;
+  ir::ValueId target_;
   uint32_t offset_;
 };
+
+/// Offset of a data member in bytes.
+template <class T, class F>
+uint32_t offsetOf(F T::*field) {
+  static_assert(std::is_standard_layout_v<T>);
+  static constexpr T probe{};
+  return static_cast<uint32_t>(reinterpret_cast<const char*>(&(probe.*field)) - reinterpret_cast<const char*>(&probe));
+}
+
+template <class T>
+class Place {
+public:
+  Place(ir::Function* fn, ir::ValueId address) : fn_(fn), address_(address) {}
+  template <class L>
+  Ref<L> operator[](L T::*field) const {
+    static_assert(sizeof(L) == sizeof(uint64_t));
+    return {fn_, address_, offsetOf(field)};
+  }
+
+private:
+  ir::Function* fn_;
+  ir::ValueId address_;
+};
+
+/// How many combinations the schema bounds of some key columns allow.
+template <class... C>
+constexpr size_t groupCount(const C&... keys) {
+  return (size_t{1} * ... * (size_t{keys.max} - keys.min + 1));
+}
 
 /// Builds the body of `for each row of Table: ...`, accumulating into a State.
 template <class Table, class State>
@@ -88,10 +128,23 @@ public:
 
   template <class L>
   Ref<L> state(L State::*field) const {
-    static_assert(std::is_standard_layout_v<State> && sizeof(L) == sizeof(uint64_t));
-    static constexpr State probe{};
-    const auto offset = reinterpret_cast<const char*>(&(probe.*field)) - reinterpret_cast<const char*>(&probe);
-    return {fn_, static_cast<uint32_t>(offset)};
+    static_assert(sizeof(L) == sizeof(uint64_t));
+    return {fn_, {ir::kState}, offsetOf(field)};
+  }
+
+  /// The current row's group. Groups are addressed directly by their keys and lie in key order, the
+  /// first key being the most significant. The bounds of the keys prove that the array is large enough.
+  template <class Group, size_t N, class First, class... Rest>
+  Place<Group> groupBy(std::array<Group, N> State::*groups, Val<First> first, Val<Rest>... rest) const {
+    ir::ValueId index = first.id();
+    const auto append = [&](ir::ValueId key) {
+      const ir::Range r = fn_->range(key);
+      const uint64_t width = r.hi - r.lo + 1;
+      // index * width + key; the offset of the smallest key is left to `element`
+      index = fn_->add(fn_->mul(index, fn_->constant(width)), key);
+    };
+    (append(rest.id()), ...);
+    return {fn_, fn_->element(index, offsetOf(groups), sizeof(Group), N)};
   }
 
 private:
@@ -121,6 +174,7 @@ constexpr const char* name(Strategy s) {
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
   PipelineFn fn = nullptr;
+  void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
   std::array<ColumnFilter, kMaxFilters> filters{};
 };
@@ -171,9 +225,10 @@ public:
     return {this, publish(fn, strategy), maxRows};
   }
 
-  /// Machine code of the last compilation, for disassembly.
+  /// Machine code of the last compilation, for disassembly, and the index of its first instruction.
   std::span<const uint32_t> lastCode() const;
-  void release(PipelineFn fn) noexcept;
+  size_t lastEntry() const;
+  void release(const PipelineCode& code) noexcept;
 
 private:
   PipelineCode publish(const ir::Function& fn, Strategy strategy);
@@ -185,7 +240,7 @@ private:
 
 template <class Table, class State>
 Pipeline<Table, State>::~Pipeline() {
-  if (code_.fn) owner_->release(code_.fn);
+  if (code_.fn) owner_->release(code_);
 }
 
 } // namespace umb

@@ -31,11 +31,14 @@ enum class Op : uint8_t {
   Const,   // value is range.lo
   Load,    // a = column index
   InRange, // a = value, b = index into intervals()
+  Add,     // a, b = values; a constant is always b
+  Sub,     // a, b = values
   Mul,     // a, b = values
+  Element, // address of element a of an array in the state: state + (int32_t)b + a * offset
   // Roots: instructions with an effect.
   Filter, // a = first operand in operands(), b = operand count
-  Sum,    // a = value, b = state offset in bytes
-  Count,  // b = state offset in bytes
+  Sum,    // a = value, b = address or kState, offset = field
+  Count,  // b = address or kState, offset = field
 };
 
 struct ValueId {
@@ -43,10 +46,14 @@ struct ValueId {
   bool operator==(const ValueId&) const = default;
 };
 
+/// Accumulator target: a field of the state itself, kept in a register during the loop.
+inline constexpr uint32_t kState = UINT32_MAX;
+
 struct Inst {
   Op op;
-  uint8_t bytes = 0;    // Load: element size
-  bool checked = false; // Sum: the total may exceed 64 bits
+  uint8_t bytes = 0;        // Load: element size
+  uint16_t checked : 1 = 0; // Sum: the total may exceed 64 bits
+  uint16_t offset : 15 = 0;
   uint32_t a = 0, b = 0;
   uint32_t uses = 0; // filled in by countUses()
 };
@@ -61,10 +68,16 @@ public:
   ValueId constant(uint64_t v);
   ValueId load(uint32_t column, uint8_t bytes, Range range);
   ValueId inRange(ValueId v, Range interval);
+  ValueId add(ValueId a, ValueId b);
+  ValueId sub(ValueId a, ValueId b);
   ValueId mul(ValueId a, ValueId b);
+  /// Address of the element that `index` selects. The array holds `count` elements of `stride` bytes
+  /// at `stateOffset`; its first element belongs to the smallest value that `index` can take.
+  ValueId element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count);
   void filter(std::span<const ValueId> predicates);
-  void sum(uint32_t stateOffset, ValueId v);
-  void count(uint32_t stateOffset);
+  /// `target` is an address or {kState}.
+  void sum(ValueId target, uint32_t offset, ValueId v);
+  void count(ValueId target, uint32_t offset);
 
   /// Counts the uses reachable from a root; dead values end up with zero.
   void countUses();

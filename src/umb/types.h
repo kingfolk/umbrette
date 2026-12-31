@@ -21,6 +21,12 @@ struct Dec {
   auto operator<=>(const Dec&) const = default;
 };
 
+/// A one-character code such as l_returnflag.
+struct Char {
+  uint64_t raw = 0;
+  auto operator<=>(const Char&) const = default;
+};
+
 /// Number of rows.
 struct Count {
   uint64_t raw = 0;

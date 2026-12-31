@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "queries/q1.h"
 #include "queries/q6.h"
 
 #if defined(__APPLE__)
@@ -41,19 +42,76 @@ double percentile(std::vector<uint64_t>& v, double p) {
   return static_cast<double>(v[static_cast<size_t>(p * static_cast<double>(v.size() - 1))]);
 }
 
-auto compileQ6(Compiler& compiler, uint64_t maxRows, Strategy strategy, const Q6Params& params) {
-  return compiler.compile<Lineitem, Q6State>(maxRows, strategy, [&](auto scan) { planQ6(scan, params); });
-}
-
-std::string show(const Q6State& s) {
-  const auto r = s.result();
-  return r ? toString(*r) : "NULL";
-}
-
-Q6State runQ6(const Pipeline<Lineitem, Q6State>& pipeline, const TableView<Lineitem>& table) {
-  Q6State state;
-  if (pipeline.run(table, state) != Status::Ok) throw std::overflow_error("Q6 revenue exceeds 64 bits");
+/// Runs a pipeline from an empty state.
+template <class State>
+State execute(const Pipeline<Lineitem, State>& pipeline, const TableView<Lineitem>& table) {
+  State state;
+  if (pipeline.run(table, state) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
   return state;
+}
+
+// What the commands need to know about a query.
+
+struct Q6 {
+  static constexpr std::string_view kName = "q6";
+  using Params = Q6Params;
+  using State = Q6State;
+  static void plan(Scan<Lineitem, State> scan, const Params& q) { planQ6(scan, q); }
+  static State reference(const TableView<Lineitem>& t, const Params& q) { return q6Reference(t, q); }
+  struct Baseline {
+    const char* name;
+    State (*run)(const TableView<Lineitem>&, const Params&);
+  };
+  static constexpr Baseline kBaselines[] = {{"C++ -O2, short-circuit", q6ShortCircuit},
+                                            {"C++ -O2, fastest scalar (baseline)", q6Baseline},
+                                            {"C++ -O2, fastest NEON (baseline)", q6Neon}};
+  static uint64_t rows(const State& s) { return s.rows.raw; }
+  static std::vector<std::string> result(const State& s) { return {s.result() ? toString(*s.result()) : "NULL"}; }
+
+  /// Every substitution parameter set of the TPC-H specification, plus one that matches nothing.
+  static std::vector<Params> specParams() {
+    std::vector<Params> all;
+    for (int year = 1993; year <= 1997; ++year)
+      for (uint64_t discount = 2; discount <= 9; ++discount)
+        for (uint64_t quantity = 24; quantity <= 25; ++quantity)
+          all.push_back({date(year, 1, 1), date(year + 1, 1, 1), {discount - 1}, {discount + 1}, {quantity}});
+    all.push_back({date(2005, 1, 1), date(2006, 1, 1)});
+    return all;
+  }
+  static std::string describe(const Params& q) { return std::format("{}|{}|{}", q.from.raw, q.discountLo.raw, q.quantity.raw); }
+};
+
+struct Q1 {
+  static constexpr std::string_view kName = "q1";
+  using Params = Q1Params;
+  using State = Q1State;
+  static void plan(Scan<Lineitem, State> scan, const Params& q) { planQ1(scan, q); }
+  static State reference(const TableView<Lineitem>& t, const Params& q) { return q1Reference(t, q); }
+  struct Baseline {
+    const char* name;
+    State (*run)(const TableView<Lineitem>&, const Params&);
+  };
+  static constexpr Baseline kBaselines[] = {{"C++ -O2, same algorithm (baseline)", q1Baseline}};
+  static uint64_t rows(const State& s) {
+    uint64_t n = 0;
+    for (const Q1Group& g : s.groups) n += g.rows.raw;
+    return n;
+  }
+  static std::vector<std::string> result(const State& s) { return resultQ1(s); }
+
+  /// DELTA from 60 to 120 days, plus a date before all orders.
+  static std::vector<Params> specParams() {
+    std::vector<Params> all;
+    for (uint64_t delta = 60; delta <= 120; ++delta) all.push_back({{date(1998, 12, 1).raw - delta}});
+    all.push_back({{0}});
+    return all;
+  }
+  static std::string describe(const Params& q) { return std::to_string(q.to.raw); }
+};
+
+template <class Q>
+auto compile(Compiler& compiler, uint64_t maxRows, Strategy strategy, const typename Q::Params& params) {
+  return compiler.compile<Lineitem, typename Q::State>(maxRows, strategy, [&](auto scan) { Q::plan(scan, params); });
 }
 
 /// Reads lines of comma-separated integers, one per schema column, from stdin into `<dir>/<column>.bin`.
@@ -88,101 +146,79 @@ void importCsv(const std::filesystem::path& dir) {
   std::println("imported {} rows into {}", rows, dir.string());
 }
 
-/// Every substitution parameter set of the TPC-H specification, plus one that matches nothing.
-std::vector<Q6Params> specParams() {
-  std::vector<Q6Params> all;
-  for (int year = 1993; year <= 1997; ++year)
-    for (uint64_t discount = 2; discount <= 9; ++discount)
-      for (uint64_t quantity = 24; quantity <= 25; ++quantity)
-        all.push_back({date(year, 1, 1), date(year + 1, 1, 1), {discount - 1}, {discount + 1}, {quantity}});
-  all.push_back({date(2005, 1, 1), date(2006, 1, 1)});
-  return all;
-}
-
-/// Prints `from-day,discountLo,quantity,revenue,rows` for every parameter set, to compare with DuckDB.
+/// Prints the result for every parameter set of the specification, to compare with DuckDB.
+template <class Q>
 void sweep(const TableView<Lineitem>& table) {
   Compiler compiler;
-  for (const Q6Params& q : specParams()) {
-    const Q6State want = q6Reference(table, q);
+  for (const auto& q : Q::specParams()) {
+    const auto want = Q::reference(table, q);
     for (Strategy s : kStrategies)
-      if (runQ6(compileQ6(compiler, table.rows(), s, q), table) != want)
+      if (execute(compile<Q>(compiler, table.rows(), s, q), table) != want)
         throw std::runtime_error(std::format("strategy {} and the C++ reference disagree", name(s)));
-    std::println("{},{},{},{},{}", q.from.raw, q.discountLo.raw, q.quantity.raw, show(want), want.rows.raw);
+    for (const std::string& line : Q::result(want)) std::println("{}|{}", Q::describe(q), line);
   }
 }
 
 /// Prints the IR and the machine code as an assembler source file.
+template <class Q>
 void dump(uint64_t maxRows, Strategy strategy) {
   ir::Function fn(std::pmr::get_default_resource(), maxRows);
-  planQ6(Scan<Lineitem, Q6State>(&fn), {});
+  Q::plan(Scan<Lineitem, typename Q::State>(&fn), {});
   std::string text = fn.dump();
   for (size_t at = 0; (at = text.find('\n', at)) != text.npos && ++at < text.size();) text.insert(at, "// ");
-  std::print("// Strategy {}\n// {}", name(strategy), text);
+  std::print("// {}, strategy {}\n// {}", Q::kName, name(strategy), text);
   Compiler compiler;
-  const auto pipeline = compileQ6(compiler, maxRows, strategy, {});
-  for (uint32_t word : compiler.lastCode()) std::println(".long {:#010x}", word);
+  const auto pipeline = compile<Q>(compiler, maxRows, strategy, {});
+  const auto code = compiler.lastCode();
+  for (size_t i = 0; i < code.size(); ++i) std::println("{}.long {:#010x}", i == compiler.lastEntry() ? "entry:\n" : "", code[i]);
 }
 
 /// First compilation of this process, from plan to the end of the first call. Prints nanoseconds.
+template <class Q>
 void cold() {
   const void* none[columnCount<Lineitem>]{};
-  const Morsel morsel{none, 0, 0};
-  Q6State state;
+  const Morsel empty{none, 0, 0};
+  typename Q::State state;
   const uint64_t start = nowNs();
   Compiler compiler;
-  const auto pipeline = compileQ6(compiler, 6'001'215, Strategy::ShortCircuit, {});
-  pipeline.code().fn(&morsel, &state);
+  const auto pipeline = compile<Q>(compiler, 6'001'215, Strategy::VectorFilter, {});
+  pipeline.code().fn(&empty, &state);
   std::println("{}", nowNs() - start);
 }
 
+template <class Q>
 void bench(const TableView<Lineitem>& table, int repeats) {
+  using State = typename Q::State;
   Compiler compiler;
-  const void* none[columnCount<Lineitem>]{};
-  const Morsel empty{none, 0, 0};
-  Q6State state;
-  std::println("compile, warm context, 10000 runs (us)   plan to IR      IR to called code   total");
-  std::println("                                          P50    P99      P50    P99       P50    P99");
+  std::println("compile with a warm context, 10000 runs (us)   P50     P99");
   for (Strategy s : kStrategies) {
-    std::vector<uint64_t> build, publish, total;
+    std::vector<uint64_t> times;
     for (int i = 0; i < 10'000; ++i) {
-      uint64_t planned = 0;
       const uint64_t start = nowNs();
-      const auto pipeline = compiler.compile<Lineitem, Q6State>(table.rows(), s, [&](auto scan) {
-        planQ6(scan, {});
-        planned = nowNs();
-      });
-      pipeline.code().fn(&empty, &state);
-      const uint64_t end = nowNs();
-      build.push_back(planned - start);
-      publish.push_back(end - planned);
-      total.push_back(end - start);
+      const auto pipeline = compile<Q>(compiler, table.rows(), s, {});
+      times.push_back(nowNs() - start);
     }
-    std::print("  {:36}", name(s));
-    for (auto* v : {&build, &publish, &total}) std::print("  {:5.2f}  {:5.2f}   ", percentile(*v, .5) / 1e3, percentile(*v, .99) / 1e3);
-    std::println("");
+    std::println("  {:42} {:5.2f}   {:5.2f}", name(s), percentile(times, .5) / 1e3, percentile(times, .99) / 1e3);
   }
 
-  const Q6State expected = q6Reference(table, {});
+  const State expected = Q::reference(table, {});
   std::println("\nexecute, {} rows, {:.2f}% match, {} runs (ms)   min   median   ns/row", table.rows(),
-               100.0 * static_cast<double>(expected.rows.raw) / static_cast<double>(table.rows()), repeats);
+               100.0 * static_cast<double>(Q::rows(expected)) / static_cast<double>(table.rows()), repeats);
   struct Variant {
     std::string name;
-    std::function<Q6State()> run;
+    std::function<State()> run;
     std::vector<uint64_t> times = {};
   };
-  std::vector<Variant> variants{
-      {"C++ -O2, short-circuit", [&] { return q6ShortCircuit(table, {}); }},
-      {"C++ -O2, fastest scalar (baseline)", [&] { return q6Baseline(table, {}); }},
-      {"C++ -O2, fastest NEON (baseline)", [&] { return q6Neon(table, {}); }},
-  };
-  std::vector<Pipeline<Lineitem, Q6State>> pipelines;
-  for (Strategy s : kStrategies) pipelines.push_back(compileQ6(compiler, table.rows(), s, {}));
+  std::vector<Variant> variants;
+  for (const auto& b : Q::kBaselines) variants.emplace_back(b.name, [&] { return b.run(table, {}); });
+  std::vector<Pipeline<Lineitem, State>> pipelines;
+  for (Strategy s : kStrategies) pipelines.push_back(compile<Q>(compiler, table.rows(), s, {}));
   for (size_t i = 0; i < pipelines.size(); ++i)
-    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return runQ6(pipelines[i], table); });
+    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return execute(pipelines[i], table); });
   for (int i = 0; i < repeats; ++i) { // take turns, so that other load on the machine hits all of them
     for (Variant& v : variants) {
       const uint64_t start = nowNs();
-      const Q6State got = v.run();
+      const State got = v.run();
       v.times.push_back(nowNs() - start);
       if (got != expected) throw std::runtime_error(std::format("{}: wrong result", v.name));
     }
@@ -226,12 +262,12 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
       q.to = shipdateQuantile(table, date);
       const Q6State want = q6Reference(table, q);
       std::vector<Pipeline<Lineitem, Q6State>> pipelines;
-      for (Strategy s : kStrategies) pipelines.push_back(compileQ6(compiler, table.rows(), s, q));
+      for (Strategy s : kStrategies) pipelines.push_back(compile<Q6>(compiler, table.rows(), s, q));
       std::vector<uint64_t> best(pipelines.size(), ~0ull);
       for (int i = 0; i < repeats; ++i) {
         for (size_t s = 0; s < pipelines.size(); ++s) {
           const uint64_t start = nowNs();
-          const Q6State got = runQ6(pipelines[s], table);
+          const Q6State got = execute(pipelines[s], table);
           best[s] = std::min(best[s], nowNs() - start);
           if (got != want) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
         }
@@ -244,35 +280,46 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
 }
 
 int usage() {
-  std::println(stderr, "usage: umbrette import <dir>          read integer CSV from stdin (see scripts/gen_tpch.sh)\n"
-                       "       umbrette q6 <dir>              run Q6 with generated code\n"
-                       "       umbrette sweep <dir>           run Q6 with every TPC-H parameter set\n"
-                       "       umbrette bench <dir> [runs]    measure compilation and execution\n"
-                       "       umbrette selectivity <dir> [runs]  time all strategies from 1% to 98% matching rows\n"
-                       "       umbrette cold                  time the first compilation of the process, in ns\n"
-                       "       umbrette dump [strategy 0-3]   print IR and machine code as assembler input");
+  std::println(stderr, "usage: umbrette import <dir>                  read integer CSV from stdin (see scripts/gen_tpch.sh)\n"
+                       "       umbrette run <query> <dir>             run a query, q1 or q6, with generated code\n"
+                       "       umbrette sweep <query> <dir>           run it with every TPC-H parameter set\n"
+                       "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
+                       "       umbrette cold <query>                  time the first compilation of the process, in ns\n"
+                       "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
+                       "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows");
   return 2;
+}
+
+template <class Q>
+int command(std::string_view verb, const std::vector<std::string>& args) {
+  const auto number = [&](size_t i, int otherwise) { return args.size() > i ? std::stoi(args[i]) : otherwise; };
+  if (verb == "cold") return cold<Q>(), 0;
+  if (verb == "dump") return dump<Q>(6'001'215, kStrategies.at(static_cast<size_t>(number(2, 0)))), 0;
+  if (args.size() < 3) return usage();
+  const MappedTable<Lineitem> table(args[2]);
+  if (verb == "sweep") return sweep<Q>(table.view()), 0;
+  if (verb == "bench") return bench<Q>(table.view(), std::max(1, number(3, 31))), 0;
+  if (verb != "run") return usage();
+  Compiler compiler;
+  const auto state = execute(compile<Q>(compiler, table.view().rows(), Strategy::VectorFilter, {}), table.view());
+  for (const std::string& line : Q::result(state)) std::println("{}", line);
+  return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-  const std::vector<std::string_view> args(argv + 1, argv + argc);
-  if (args.empty()) return usage();
-  preferPerformanceCores();
-  if (args[0] == "cold") return cold(), 0;
-  if (args[0] == "dump") return dump(6'001'215, kStrategies.at(args.size() > 1 ? std::strtoul(argv[2], nullptr, 10) : 0)), 0;
+  const std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 2) return usage();
+  preferPerformanceCores();
   if (args[0] == "import") return importCsv<Lineitem>(args[1]), 0;
-  const MappedTable<Lineitem> table(args[1]);
-  if (args[0] == "sweep") return sweep(table.view()), 0;
-  const int runs = args.size() > 2 ? std::max(1, std::atoi(argv[3])) : 31;
-  if (args[0] == "bench") return bench(table.view(), runs), 0;
-  if (args[0] == "selectivity") return selectivity(table.view(), runs), 0;
-  if (args[0] != "q6") return usage();
-  Compiler compiler;
-  std::println("{}", show(runQ6(compileQ6(compiler, table.view().rows(), Strategy::Branchless, {}), table.view())));
-  return 0;
+  if (args[0] == "selectivity") {
+    const MappedTable<Lineitem> table(args[1]);
+    return selectivity(table.view(), args.size() > 2 ? std::max(1, std::stoi(args[2])) : 31), 0;
+  }
+  if (args[1] == Q6::kName) return command<Q6>(args[0], args);
+  if (args[1] == Q1::kName) return command<Q1>(args[0], args);
+  return usage();
 } catch (const std::exception& e) {
   std::println(stderr, "umbrette: {}", e.what());
   return 1;

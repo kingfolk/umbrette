@@ -1,10 +1,13 @@
 #include <algorithm>
+#include <stdexcept>
 
 #include "umb/codegen.h"
 
 namespace umb {
 
-Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state) noexcept {
+namespace {
+
+Status scan(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state) noexcept {
   if (code.filterCount == 0) {
     static constexpr uint64_t kMorselRows = 1 << 16;
     for (uint64_t begin = 0; begin < rows; begin += kMorselRows) {
@@ -23,6 +26,24 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     if (const Status s = code.fn(&morsel, state); s != Status::Ok) return s;
   }
   return Status::Ok;
+}
+
+} // namespace
+
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state) {
+  const auto tables = std::span(code.tables).first(code.tableCount);
+  const auto at = [&](const ir::Table& t) -> HashTableBase& {
+    return *reinterpret_cast<HashTableBase*>(static_cast<std::byte*>(state) + t.stateOffset);
+  };
+  for (const auto& t : tables) {
+    if (t.entryBytes) at(t).reserve(rows, t.entryBytes);
+    else if (!at(t).directory) throw std::logic_error("lookup in a hash table that is not built yet");
+  }
+  const Status status = scan(code, columns, rows, state);
+  if (status == Status::Ok)
+    for (const auto& t : tables)
+      if (t.entryBytes) at(t).build();
+  return status;
 }
 
 } // namespace umb

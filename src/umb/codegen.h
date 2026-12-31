@@ -4,12 +4,14 @@
 //   Val<Date>, Pred     known only when the generated code runs; not convertible to bool
 //   Ref<L>              a field in runtime memory; can only be accumulated into
 //   Place<T>            a T in runtime memory, chosen by the current row, such as its group
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <memory>
 #include <type_traits>
 
 #include "umb/abi.h"
+#include "umb/hash_table.h"
 #include "umb/ir.h"
 #include "umb/table.h"
 #include "umb/types.h"
@@ -20,11 +22,13 @@ namespace umb {
 /// Outcome of a runtime comparison. Its only use is Scan::filter.
 class Pred {
 public:
-  explicit Pred(ir::ValueId id) : id_(id) {}
-  ir::ValueId id() const { return id_; }
+  explicit Pred(ir::ValueId id) : ids_{id}, count_(1) {}
+  Pred(ir::ValueId a, ir::ValueId b) : ids_{a, b}, count_(2) {} // both have to hold
+  std::span<const ir::ValueId> ids() const { return std::span(ids_).first(count_); }
 
 private:
-  ir::ValueId id_;
+  std::array<ir::ValueId, 2> ids_;
+  size_t count_;
 };
 
 template <class L>
@@ -47,6 +51,21 @@ private:
   Pred never() const { return in(1, 0); }
   ir::Function* fn_;
   ir::ValueId id_;
+};
+
+/// A string is held as its two words.
+template <>
+class Val<ShortString> {
+public:
+  Val(ir::Function* fn, std::array<ir::ValueId, 2> words) : fn_(fn), words_(words) {}
+  friend Pred operator==(Val a, ShortString b) {
+    const auto [first, second] = b.words();
+    return {a.fn_->inRange(a.words_[0], {first, first}), a.fn_->inRange(a.words_[1], {second, second})};
+  }
+
+private:
+  ir::Function* fn_;
+  std::array<ir::ValueId, 2> words_;
 };
 
 template <unsigned A, unsigned B>
@@ -88,15 +107,27 @@ uint32_t offsetOf(F T::*field) {
   return static_cast<uint32_t>(reinterpret_cast<const char*>(&(probe.*field)) - reinterpret_cast<const char*>(&probe));
 }
 
+/// A field of a hash table entry that keeps a logical value in a narrower type.
+template <class L, class T>
+struct Stored {
+  T raw;
+  L value() const { return {raw}; }
+};
+
 template <class T>
 class Place {
 public:
   Place(ir::Function* fn, ir::ValueId address) : fn_(fn), address_(address) {}
+  template <class L, class N>
+  void set(Stored<L, N> T::*field, Val<L> v) const {
+    fn_->store(address_, offsetOf(field), sizeof(N), v.id());
+  }
   template <class L>
   Ref<L> operator[](L T::*field) const {
     static_assert(sizeof(L) == sizeof(uint64_t));
     return {fn_, address_, offsetOf(field)};
   }
+  ir::ValueId address() const { return address_; }
 
 private:
   ir::Function* fn_;
@@ -117,13 +148,33 @@ public:
 
   template <class L, class T>
   Val<L> operator[](const Column<Table, L, T>& c) const {
-    return {fn_, fn_->load(c.index, sizeof(T), {c.min, c.max})};
+    if constexpr (std::same_as<T, ShortString>)
+      return {fn_, {fn_->load(c.index, 8, {0, ~0ull}, 0), fn_->load(c.index, 8, {0, ~0ull}, 8)}};
+    else
+      return {fn_, fn_->load(c.index, sizeof(T), {c.min, c.max})};
   }
 
   /// Rows that fail any predicate skip the rest of the pipeline.
   template <std::same_as<Pred>... P>
   void filter(P... predicates) const {
-    fn_->filter(std::array{predicates.id()...});
+    std::array<ir::ValueId, 2 * sizeof...(P)> all;
+    auto out = all.begin();
+    ((out = std::ranges::copy(predicates.ids(), out).out), ...);
+    fn_->filter({all.begin(), out});
+  }
+
+  /// Adds an entry for the current row. Its other fields start as zero.
+  template <class Entry>
+  Place<Entry> insert(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
+    const Place<Entry> entry(fn_, fn_->insert(offsetOf(table), sizeof(Entry)));
+    fn_->store(entry.address(), offsetof(EntryHeader, key), sizeof(EntryHeader::key), key.id());
+    return entry;
+  }
+
+  /// The entry with this key. Rows without one skip the rest of the pipeline.
+  template <class Entry>
+  Place<Entry> lookup(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
+    return {fn_, fn_->lookup(offsetOf(table), key.id())};
   }
 
   template <class L>
@@ -155,7 +206,7 @@ private:
 enum class Strategy : uint8_t {
   ShortCircuit, // A: one early exit per predicate
   MergedBranch, // B: evaluate all predicates, then take one branch
-  Branchless,   // B': evaluate all predicates, then accumulate zero for rows that fail
+  Branchless,   // B': evaluate all predicates, then accumulate zero for rows that fail; B if there are joins
   VectorFilter, // C: precompiled SIMD filters select the rows, generated code processes them
 };
 inline constexpr std::array kStrategies{Strategy::ShortCircuit, Strategy::MergedBranch, Strategy::Branchless,
@@ -170,17 +221,21 @@ constexpr const char* name(Strategy s) {
   return "?";
 }
 
-/// Generated code and the filters that the runtime applies before calling it.
+/// Generated code, the filters that the runtime applies before calling it, and the hash tables it uses.
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
+  static constexpr size_t kMaxTables = 4;
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
+  uint32_t tableCount = 0;
   std::array<ColumnFilter, kMaxFilters> filters{};
+  std::array<ir::Table, kMaxTables> tables{};
 };
 
-/// Runs the pipeline over rows [0, rows), one morsel or selection vector at a time.
-Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state) noexcept;
+/// Runs the pipeline over rows [0, rows), one morsel or selection vector at a time. Reserves the hash
+/// tables that it fills before and builds them after.
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state);
 
 class Compiler;
 
@@ -192,10 +247,10 @@ public:
   Pipeline& operator=(Pipeline&&) = delete;
   inline ~Pipeline();
 
-  /// Runs over the whole table.
+  /// Runs over the whole table and adds to `state`. Run a pipeline only once per state: the proof that
+  /// its sums cannot overflow counts on it.
   Status run(const TableView<Table>& table, State& state) const {
     if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
-    state = {};
     return runPipeline(code_, table.pointers(), table.rows(), &state);
   }
   const PipelineCode& code() const { return code_; }

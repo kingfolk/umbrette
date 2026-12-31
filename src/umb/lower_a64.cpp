@@ -1,11 +1,13 @@
 // Lowers the pipeline IR to one fused AArch64 loop. The strategies differ in how a Filter is lowered.
 //
-// Register plan. Generated code is a leaf function and touches caller-saved registers only.
+// Register plan. Generated code is a leaf function.
 //   x0       morsel, then scratch once its fields are loaded
 //   x1       state
 //   x2, x3   current row, end row; positions in the selection vector if there is one
-//   x4-x11   column base addresses, accumulators and the selection vector, fixed for the whole loop
+//   x4-x11   fixed for the whole loop: column addresses, accumulators, array addresses, constants
 //   x12-x17  temporaries, each freed at the last use of its value
+//   x19-x28  more of either. Which of them are used is known only after the loop is emitted, so the
+//            entry that saves them comes last and jumps to the front. Most queries need none.
 // x18 belongs to the platform on macOS.
 #include <asmjit/a64.h>
 #include <asmjit/core.h>
@@ -57,59 +59,50 @@ public:
     for (uint32_t i = 0; i < slots_.size(); ++i) slots_[i].usesLeft = fn.insts()[i].uses;
   }
 
-  void run() {
+  /// Emits the function and returns its entry point.
+  asmjit::Label run() {
     const auto insts = fn_.insts();
-    const auto isAccumulator = [](const Inst& i) { return i.op == Op::Sum || i.op == Op::Count; };
-    const asmjit::Label loop = a_.new_label(), done = a_.new_label();
+    const asmjit::Label body = a_.new_label(), loop = a_.new_label(), done = a_.new_label(), exit = a_.new_label();
+    a_.bind(body);
     if (std::ranges::any_of(insts, isAccumulator)) {
       if (strategy_ == Strategy::VectorFilter) pushDownFilter();
-      const bool selects = !filters_.empty();
-      Gp selection, base;
-      if (selects) {
-        selection = x(nextFixed());
-        base = x(allocTemp());
-        a_.ldp(selection, base, a64::ptr(morsel_, offsetof(Morsel, selection)));
-      }
-      a_.ldp(cursor_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
-      a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
-      for (uint32_t i = 0; i < insts.size(); ++i) {
-        if (insts[i].op == Op::Load && slots_[i].usesLeft) {
-          slots_[i].fixed = nextFixed();
-          const Gp column = x(slots_[i].fixed);
-          a_.ldr(column, a64::ptr(morsel_, static_cast<int32_t>(insts[i].a * sizeof(void*))));
-          if (selects) a_.add(column, column, base, a64::lsl(std::countr_zero(insts[i].bytes)));
-        } else if (isAccumulator(insts[i])) {
-          slots_[i].fixed = nextFixed();
-          a_.mov(x(slots_[i].fixed), 0);
-        }
-      }
-      if (selects) freeTemp(static_cast<uint8_t>(base.id()));
+      emitSetup();
       a_.cmp(cursor_, end_);
       a_.b_hs(done);
 
       a_.bind(loop);
-      if (selects) {
+      if (selects()) {
         row_ = x(allocTemp());
-        a_.ldrh(row_.w(), a64::ptr(selection, cursor_, a64::lsl(1)));
+        a_.ldrh(row_.w(), a64::ptr(x(selection_), cursor_, a64::lsl(1)));
       }
-      for (uint32_t i = 0; i < insts.size(); ++i) emitRoot(i);
-      if (mask_ != kNone) freeTemp(std::exchange(mask_, kNone));
+      for (uint32_t i = 0; i < insts.size(); ++i) emitRoot(insts[i], slots_[i].fixed);
       a_.bind(nextRow_);
       a_.add(cursor_, cursor_, 1);
       a_.cmp(cursor_, end_);
       a_.b_lo(loop);
 
       for (uint32_t i = 0; i < insts.size(); ++i)
-        if (isAccumulator(insts[i])) flush(insts[i], x(slots_[i].fixed));
+        if (inRegister(insts[i])) flush(insts[i], x(slots_[i].fixed));
     }
     a_.bind(done);
     a_.mov(a64::w0, static_cast<uint32_t>(Status::Ok));
+    a_.bind(exit);
+    const uint32_t saved = usedRegs_ & kCalleeSaved;
+    forEachSaved(saved, [&](const Gp& l, const Gp& r, int32_t at) { a_.ldp(l, r, a64::ptr(a64::sp, at)); });
+    if (saved) a_.add(a64::sp, a64::sp, frameBytes(saved));
     a_.ret(a64::x30);
     if (overflowUsed_) {
       a_.bind(overflow_);
       a_.mov(a64::w0, static_cast<uint32_t>(Status::Overflow));
-      a_.ret(a64::x30);
+      a_.b(exit);
     }
+    if (!saved) return body;
+    const asmjit::Label entry = a_.new_label();
+    a_.bind(entry);
+    a_.sub(a64::sp, a64::sp, frameBytes(saved));
+    forEachSaved(saved, [&](const Gp& l, const Gp& r, int32_t at) { a_.stp(l, r, a64::ptr(a64::sp, at)); });
+    a_.b(body);
+    return entry;
   }
 
   /// Predicates left to the runtime.
@@ -117,27 +110,100 @@ public:
 
 private:
   static constexpr uint8_t kNone = 0xff;
+  static constexpr uint32_t kFixedFirst = 0xffu << 4;    // x4-x11
+  static constexpr uint32_t kTempFirst = 0x3fu << 12;     // x12-x17
+  static constexpr uint32_t kCalleeSaved = 0x3ffu << 19;  // x19-x28
+  static constexpr uint32_t kForever = UINT32_MAX; // more uses than any pipeline has
+
   struct Slot {
     uint32_t usesLeft = 0;
-    uint8_t reg = kNone;   // temporary that holds the value
-    uint8_t fixed = kNone; // Load: column base; Sum, Count: accumulator
+    uint8_t reg = kNone;   // holds the value
+    uint8_t fixed = kNone; // Load: column address; Element: array address; Sum, Count: accumulator
   };
 
   static Gp x(uint8_t id) { return a64::x(id); }
   static Gp w(uint8_t id) { return a64::w(id); }
   static bool is32(Range r) { return r.hi <= UINT32_MAX; }
+  static bool isAccumulator(const Inst& i) { return i.op == Op::Sum || i.op == Op::Count; }
+  static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kState; }
+  bool selects() const { return !filters_.empty(); }
 
-  uint8_t nextFixed() {
-    if (nextFixed_ > 11) throw CompileError("pipeline needs more than 8 columns and accumulators");
-    return nextFixed_++;
-  }
-  uint8_t allocTemp() {
-    if (!freeTemps_) throw CompileError("expression needs more than 6 temporaries");
-    const auto id = static_cast<uint8_t>(std::countr_zero(freeTemps_));
-    freeTemps_ &= freeTemps_ - 1;
+  uint8_t alloc(uint32_t preferred) {
+    const uint32_t free = freeRegs_ & preferred ? freeRegs_ & preferred : freeRegs_ & kCalleeSaved;
+    if (!free) throw CompileError("pipeline needs more registers than there are");
+    const auto id = static_cast<uint8_t>(std::countr_zero(free));
+    freeRegs_ &= ~(1u << id);
+    usedRegs_ |= 1u << id;
     return id;
   }
-  void freeTemp(uint8_t id) { freeTemps_ |= 1u << id; }
+  uint8_t allocFixed() { return alloc(kFixedFirst); }
+  uint8_t allocTemp() { return alloc(kTempFirst); }
+  void freeTemp(uint8_t id) { freeRegs_ |= 1u << id; }
+
+  static uint32_t frameBytes(uint32_t saved) { return static_cast<uint32_t>(std::popcount(saved) + 1) / 2 * 16; }
+  /// Calls f(left, right, offset) for the saved registers in pairs; xzr fills an odd one up.
+  template <class F>
+  static void forEachSaved(uint32_t saved, F&& f) {
+    const auto lowest = [](uint32_t set) -> Gp { return set ? x(static_cast<uint8_t>(std::countr_zero(set))) : a64::xzr; };
+    int32_t at = 0;
+    while (saved) {
+      const uint32_t rest = saved & (saved - 1);
+      f(lowest(saved), lowest(rest), at);
+      saved = rest & (rest - 1);
+      at += 16;
+    }
+  }
+
+  /// Loads everything that stays the same during the loop.
+  void emitSetup() {
+    const auto insts = fn_.insts();
+    uint8_t base = kNone;
+    if (selects()) {
+      selection_ = allocFixed();
+      base = allocTemp();
+      a_.ldp(x(selection_), x(base), a64::ptr(morsel_, offsetof(Morsel, selection)));
+    }
+    a_.ldp(cursor_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
+    a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
+    for (uint32_t i = 0; i < insts.size(); ++i)
+      if (insts[i].op == Op::Add && slots_[i].usesLeft && immediateOperand(insts[i])) --slots_[insts[i].b].usesLeft;
+    for (uint32_t i = 0; i < insts.size(); ++i) {
+      const Inst& inst = insts[i];
+      Slot& s = slots_[i];
+      if (inRegister(inst)) {
+        s.fixed = allocFixed();
+        a_.mov(x(s.fixed), 0);
+      }
+      if (!s.usesLeft) continue;
+      switch (inst.op) {
+      case Op::Load:
+        s.fixed = allocFixed();
+        a_.ldr(x(s.fixed), a64::ptr(morsel_, static_cast<int32_t>(inst.a * sizeof(void*))));
+        if (selects()) a_.add(x(s.fixed), x(s.fixed), x(base), a64::lsl(std::countr_zero(inst.bytes)));
+        break;
+      case Op::Element: {
+        s.fixed = allocFixed();
+        const auto offset = static_cast<int64_t>(static_cast<int32_t>(inst.b));
+        a_.mov(x(s.fixed), offset);
+        a_.add(x(s.fixed), x(s.fixed), state_);
+        break;
+      }
+      case Op::Const:
+        s.reg = allocFixed();
+        s.usesLeft = kForever;
+        a_.mov(x(s.reg), fn_.range({i}).lo);
+        break;
+      default: break;
+      }
+    }
+    if (base != kNone) freeTemp(base);
+  }
+
+  /// Additions take constants up to 24 bits without a register.
+  bool immediateOperand(const Inst& add) const {
+    const Range r = fn_.range({add.b});
+    return r.isPoint() && a64::Utils::is_add_sub_imm(r.lo);
+  }
 
   /// Register of a value, computed at its first use.
   uint8_t get(ValueId v) {
@@ -145,10 +211,6 @@ private:
     if (s.reg != kNone) return s.reg;
     const Inst& i = fn_[v];
     switch (i.op) {
-    case Op::Const:
-      s.reg = allocTemp();
-      a_.mov(x(s.reg), fn_.range(v).lo);
-      break;
     case Op::Load:
       s.reg = allocTemp();
       switch (i.bytes) {
@@ -158,15 +220,40 @@ private:
       default: throw CompileError("unsupported column width");
       }
       break;
+    case Op::Add:
+      if (immediateOperand(i)) {
+        const uint8_t l = get({i.a});
+        done({i.a});
+        s.reg = allocTemp(); // may reuse the operand's register
+        a_.add(x(s.reg), x(l), fn_.range({i.b}).lo);
+        break;
+      }
+      [[fallthrough]];
+    case Op::Sub:
     case Op::Mul: {
       const ValueId l{i.a}, r{i.b};
       const uint8_t rl = get(l), rr = get(r);
-      const bool narrow = is32(fn_.range(l)) && is32(fn_.range(r));
       done(l);
       done(r);
       s.reg = allocTemp(); // may reuse an operand's register
-      if (narrow) a_.umull(x(s.reg), w(rl), w(rr));
+      if (i.op == Op::Add) a_.add(x(s.reg), x(rl), x(rr));
+      else if (i.op == Op::Sub) a_.sub(x(s.reg), x(rl), x(rr));
+      else if (is32(fn_.range(l)) && is32(fn_.range(r))) a_.umull(x(s.reg), w(rl), w(rr));
       else a_.mul(x(s.reg), x(rl), x(rr));
+      break;
+    }
+    case Op::Element: {
+      const uint8_t index = get({i.a});
+      done({i.a});
+      s.reg = allocTemp();
+      if (std::has_single_bit(unsigned{i.offset})) {
+        a_.add(x(s.reg), x(s.fixed), x(index), a64::lsl(std::countr_zero(unsigned{i.offset})));
+      } else {
+        const uint8_t stride = allocTemp();
+        a_.mov(x(stride), unsigned{i.offset});
+        a_.madd(x(s.reg), x(index), x(stride), x(s.fixed));
+        freeTemp(stride);
+      }
       break;
     }
     default: throw CompileError("value is not computable");
@@ -183,25 +270,27 @@ private:
     }
   }
 
-  void emitRoot(uint32_t index) {
-    const Inst& i = fn_.insts()[index];
-    switch (i.op) {
-    case Op::Filter:
+  void emitRoot(const Inst& i, uint8_t accumulator) {
+    if (i.op == Op::Filter) {
       if (strategy_ == Strategy::ShortCircuit) {
         for (ValueId p : fn_.operands(i)) a_.b(asmjit::arm::negate_cond(compare(test(p))), nextRow_);
       } else {
         mergeFilter(fn_.operands(i));
       }
-      break;
-    case Op::Count: {
-      const Gp acc = x(slots_[index].fixed);
-      if (mask_ == kNone) a_.add(acc, acc, 1);
-      else a_.sub(acc, acc, x(mask_)); // the mask of a matching row is -1
-      break;
+    } else if (inRegister(i)) {
+      accumulate(i, x(accumulator));
+    } else if (isAccumulator(i)) {
+      const uint8_t address = get({i.b});
+      const auto field = a64::ptr(x(address), unsigned{i.offset});
+      prepare(i); // so that the field is read as late as possible
+      const uint8_t t = allocTemp();
+      a_.ldr(x(t), field);
+      accumulate(i, x(t));
+      a_.str(x(t), field);
+      freeTemp(t);
+      done({i.b});
     }
-    case Op::Sum: accumulate(i, x(slots_[index].fixed)); break;
-    default: break; // values are computed on demand
-    }
+    // Everything else is a value and is computed on demand.
   }
 
   /// Moves predicates on plain columns out of the first filter, unless an accumulator comes before it.
@@ -306,20 +395,39 @@ private:
     return want.lo == known.lo ? want.hi : want.hi == known.hi ? want.lo : want.hi - want.lo;
   }
 
-  void accumulate(const Inst& i, const Gp& acc) {
-    const ValueId v{i.a};
-    const Inst& value = fn_[v];
+  /// Whether a sum adds a product that nothing else needs, so that one instruction can do both.
+  bool fusesProduct(const Inst& i) const {
+    if (i.op != Op::Sum || i.checked) return false;
+    const Inst& v = fn_[{i.a}];
     const Slot& s = slots_[i.a];
-    if (!i.checked && value.op == Op::Mul && s.reg == kNone && s.usesLeft == 1 && is32(fn_.range({value.a})) &&
-        is32(fn_.range({value.b}))) {
-      const uint8_t l = get({value.a}), r = get({value.b});
-      withMask(l, [&](uint8_t masked) { a_.umaddl(acc, w(masked), w(r), acc); });
-      done({value.a});
-      done({value.b});
-      return;
+    return v.op == Op::Mul && s.reg == kNone && s.usesLeft == 1 && is32(fn_.range({v.a})) && is32(fn_.range({v.b}));
+  }
+
+  /// Computes the operands of an accumulator.
+  void prepare(const Inst& i) {
+    if (i.op != Op::Sum) return;
+    if (fusesProduct(i)) {
+      get({fn_[{i.a}].a});
+      get({fn_[{i.a}].b});
+    } else {
+      get({i.a});
     }
-    withMask(get(v), [&](uint8_t masked) { add(acc, acc, x(masked), i.checked); });
-    done(v);
+  }
+
+  void accumulate(const Inst& i, const Gp& acc) {
+    if (i.op == Op::Count) {
+      if (mask_ == kNone) a_.add(acc, acc, 1);
+      else a_.sub(acc, acc, x(mask_)); // the mask of a matching row is -1
+    } else if (fusesProduct(i)) {
+      const Inst& product = fn_[{i.a}];
+      const uint8_t l = get({product.a}), r = get({product.b});
+      withMask(l, [&](uint8_t masked) { a_.umaddl(acc, w(masked), w(r), acc); });
+      done({product.a});
+      done({product.b});
+    } else {
+      withMask(get({i.a}), [&](uint8_t masked) { add(acc, acc, x(masked), i.checked); });
+      done({i.a});
+    }
   }
 
   /// Passes on a register with the value of `r`, or zero if a branchless filter rejected the row.
@@ -333,7 +441,7 @@ private:
   }
 
   void flush(const Inst& i, const Gp& acc) {
-    const auto field = a64::ptr(state_, static_cast<int32_t>(i.b));
+    const auto field = a64::ptr(state_, unsigned{i.offset});
     a_.ldr(morsel_, field);
     add(morsel_, morsel_, acc, i.checked);
     a_.str(morsel_, field);
@@ -376,8 +484,8 @@ private:
   asmjit::Label overflow_;
   bool overflowUsed_ = false;
   uint8_t mask_ = kNone; // Branchless: all ones if the current row passed the filters, else zero
-  uint8_t nextFixed_ = 4;
-  uint32_t freeTemps_ = 0b111111u << 12; // x12-x17
+  uint8_t selection_ = kNone;
+  uint32_t freeRegs_ = kFixedFirst | kTempFirst | kCalleeSaved, usedRegs_ = 0;
 };
 
 } // namespace
@@ -387,6 +495,7 @@ struct Compiler::Backend {
   asmjit::CodeHolder code;
   FirstError errors;
   a64::Assembler assembler;
+  size_t entry = 0; // of the last function, in bytes
 };
 
 Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
@@ -403,18 +512,22 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
   Lowering lowering(fn, strategy, b.assembler, &arena_);
-  lowering.run();
+  const asmjit::Label entry = lowering.run();
   b.errors.rethrow();
   PipelineCode result;
   result.filterCount = static_cast<uint32_t>(lowering.filters().size());
   std::ranges::copy(lowering.filters(), result.filters.begin());
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
-  if (const auto err = b.runtime.add(&result.fn, &b.code); err != asmjit::Error::kOk)
+  if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
     throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
+  b.entry = b.code.label_offset(entry);
+  result.fn = reinterpret_cast<PipelineFn>(static_cast<std::byte*>(result.memory) + b.entry);
   return result;
 }
 
-void Compiler::release(PipelineFn fn) noexcept { backend_->runtime.release(fn); }
+void Compiler::release(const PipelineCode& code) noexcept { backend_->runtime.release(code.memory); }
+
+size_t Compiler::lastEntry() const { return backend_->entry / sizeof(uint32_t); }
 
 std::span<const uint32_t> Compiler::lastCode() const {
   const auto& text = backend_->code.text_section()->buffer();

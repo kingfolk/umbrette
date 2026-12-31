@@ -31,7 +31,12 @@ struct Lineitem {
   static constexpr Column<Lineitem, Dec<2>, uint8_t> discount{1, "discount", 0, 10};
   static constexpr Column<Lineitem, Dec<0>, uint8_t> quantity{2, "quantity", 1, 50};
   static constexpr Column<Lineitem, Dec<2>, uint32_t> extendedprice{3, "extendedprice", 0, 10'495'000};
-  static constexpr auto columns() { return std::tuple{shipdate, discount, quantity, extendedprice}; }
+  static constexpr Column<Lineitem, Dec<2>, uint8_t> tax{4, "tax", 0, 8};
+  static constexpr Column<Lineitem, Char, uint8_t> returnflag{5, "returnflag", 'A', 'R'};
+  static constexpr Column<Lineitem, Char, uint8_t> linestatus{6, "linestatus", 'F', 'O'};
+  static constexpr auto columns() {
+    return std::tuple{shipdate, discount, quantity, extendedprice, tax, returnflag, linestatus};
+  }
 };
 
 template <class Table>

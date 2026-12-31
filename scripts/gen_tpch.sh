@@ -15,5 +15,6 @@ if [ ! -f "$db" ]; then
 fi
 # Every value becomes the integer that the column store keeps; `import` rejects anything out of bounds.
 duckdb -no-agent -readonly "$db" -c "COPY (
-  SELECT l_shipdate - DATE '1992-01-01', (l_discount * 100)::INTEGER, l_quantity::INTEGER, (l_extendedprice * 100)::INTEGER
+  SELECT l_shipdate - DATE '1992-01-01', (l_discount * 100)::INTEGER, l_quantity::INTEGER, (l_extendedprice * 100)::INTEGER,
+         (l_tax * 100)::INTEGER, ascii(l_returnflag), ascii(l_linestatus)
   FROM lineitem) TO '/dev/stdout' (FORMAT csv, HEADER false, USE_TMP_FILE false);" | "$bin" import "$dir"

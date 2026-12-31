@@ -37,6 +37,36 @@ To read the generated code:
 build/umbrette dump 1 > q6.s && clang -c -x assembler q6.s -o q6.o && otool -tv q6.o
 ```
 
+## Which strategy when
+
+`build/umbrette selectivity data/sf1` varies how many rows match. Nanoseconds per row on an Apple M1:
+
+One predicate, on the ship date:
+
+| Rows that match | A | B | B' | C |
+|---|---|---|---|---|
+| 1% | 0.88 | 0.87 | 0.56 | 0.20 |
+| 10% | 1.00 | 1.00 | 0.57 | 0.25 |
+| 50% | 1.50 | 1.49 | 0.56 | 0.32 |
+| 90% | 0.82 | 0.82 | 0.56 | 0.46 |
+| 98% | 0.55 | 0.55 | 0.55 | 0.48 |
+
+Three predicates of equal selectivity, the worst case for branch prediction:
+
+| Rows that match | A | B | B' | C |
+|---|---|---|---|---|
+| 1% | 1.73 | 0.96 | 0.62 | 0.27 |
+| 10% | 3.42 | 1.46 | 0.62 | 0.28 |
+| 30% | 4.10 | 3.02 | 0.65 | 0.31 |
+| 40% | 3.51 | 3.72 | 0.63 | 0.34 |
+| 80% | 1.78 | 2.06 | 0.64 | 0.48 |
+
+- C wins everywhere. Its cost grows with the number of rows it selects, but slowly.
+- B' costs the same at any selectivity. A and B catch up with it only when nearly every row matches.
+- A beats B once more than about a third of the rows pass three predicates; below that B is better.
+
+This holds for Q6, where little happens after the filter.
+
 ## Layout
 
 | Path | Role |

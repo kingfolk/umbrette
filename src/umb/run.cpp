@@ -11,7 +11,7 @@ namespace umb {
 namespace {
 
 Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, void* state) noexcept {
-  if (code.filterCount == 0) {
+  if (code.filterCount == 0 && !code.text) {
     const Morsel morsel{columns, begin, end};
     return code.fn(&morsel, state);
   }
@@ -19,7 +19,7 @@ Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin
   const std::span filters(code.filters.data(), code.filterCount);
   for (; begin < end; begin += kVectorRows) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
-    const uint32_t selected = selectRows(columns, begin, n, filters, selection);
+    const uint32_t selected = selectRows(columns, begin, n, filters, code.text, selection);
     if (selected == 0) continue;
     const Morsel morsel{columns, 0, selected, selection.data(), begin};
     if (const Status s = code.fn(&morsel, state); s != Status::Ok) return s;
@@ -69,7 +69,16 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
   const auto access = [&](unsigned worker, const ir::Table& t) -> HashTableAccess& {
     return *reinterpret_cast<HashTableAccess*>(locals[worker] + t.stateOffset);
   };
+  const auto denseAccess = [&](std::byte* s, const ir::Table& t) -> DenseAccess& {
+    return *reinterpret_cast<DenseAccess*>(s + t.stateOffset);
+  };
   for (const ir::Table& t : tables) {
+    if (t.dense) {
+      const DenseAccess& shared = denseAccess(static_cast<std::byte*>(state), t);
+      if (!shared.entries) throw std::logic_error("a dense table has to be reserved before it is used");
+      for (unsigned worker = 0; worker < pool.size(); ++worker) denseAccess(locals[worker], t) = shared;
+      continue;
+    }
     if (t.entryBytes) table(t).reserve(rows, t.entryBytes, pool.size());
     else if (!table(t).access.directory) throw std::logic_error("lookup in a hash table that is not built yet");
     for (unsigned worker = 0; worker < pool.size(); ++worker) {
@@ -84,18 +93,21 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     if (overflow.load(std::memory_order_relaxed)) return;
     if (scan(code, columns, begin, end, locals[worker]) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
     for (const ir::Table& t : tables)
-      if (t.entryBytes) table(t).publish(worker, access(worker, t).cursor);
+      if (t.entryBytes && !t.dense) table(t).publish(worker, access(worker, t).cursor);
   });
   if (overflow.load(std::memory_order_relaxed)) return Status::Overflow;
 
   bool fits = true;
   for (unsigned worker = 0; worker < pool.size(); ++worker) {
-    for (const ir::Table& t : tables) access(worker, t) = {};
+    for (const ir::Table& t : tables) {
+      if (t.dense) denseAccess(locals[worker], t) = {};
+      else access(worker, t) = {};
+    }
     fits &= addState(static_cast<std::byte*>(state), locals[worker], stateBytes);
   }
   if (!fits) return Status::Overflow;
   for (const ir::Table& t : tables)
-    if (t.entryBytes) table(t).build(pool);
+    if (t.entryBytes && !t.dense) table(t).build(pool);
   return Status::Ok;
 }
 

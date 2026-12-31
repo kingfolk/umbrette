@@ -23,13 +23,17 @@ FetchContent_Declare(asmjit
 FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
+  src/umb/dense_table.cpp
   src/umb/hash_table.cpp
   src/umb/ir.cpp
+  src/umb/like.cpp
   src/umb/lower_a64.cpp
+  src/umb/memory.cpp
   src/umb/run.cpp
   src/umb/table.cpp
   src/umb/vector_filter.cpp
   src/umb/worker_pool.cpp
+  src/queries/program.cpp
   src/queries/q1.cpp
   src/queries/q3.cpp
   src/queries/q6.cpp)

@@ -64,6 +64,7 @@ static_assert(date(1992, 1, 1).raw == 0 && date(1994, 1, 1).raw == 731 && date(1
 // ---- A table for things Q6 does not do ------------------------------------------------------------
 
 struct Wide {
+  static constexpr const char* kName = "wide";
   static constexpr Column<Wide, Dec<0>, uint32_t> a{0, "a", 0, UINT32_MAX};
   static constexpr Column<Wide, Dec<0>, uint32_t> b{1, "b", 0, UINT32_MAX};
   static constexpr Column<Wide, Dec<0>, uint16_t> c{2, "c", 7, 7};
@@ -195,7 +196,7 @@ void testMorsels(Strategy strategy) {
     SelectionBuffer selection;
     if (const auto& code = pipeline.code(); code.filterCount) {
       const std::span filters(code.filters.data(), code.filterCount);
-      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, selection),
+      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, std::nullopt, selection),
            selection.data(), begin};
     }
     check(pipeline.code().fn(&m, &state) == Status::Ok, "morsel status");
@@ -229,7 +230,7 @@ void testSelectRows() {
       if (std::ranges::all_of(filters, [&](const auto& f) { return value(f.column, begin + i) - f.lo <= f.span; }))
         want.push_back(static_cast<uint16_t>(i));
     SelectionBuffer got;
-    const uint32_t n = selectRows(columns, begin, rows, filters, got);
+    const uint32_t n = selectRows(columns, begin, rows, filters, std::nullopt, got);
     check(std::ranges::equal(std::span(got).first(n), want), std::format("selection round {}", round));
   }
 }
@@ -624,12 +625,18 @@ struct Q3Data {
     }
     for (uint32_t& k : lineitem.orderkey) k = keyFrom(orderkey);
   }
-  Q3Tables view() const {
-    return {TableView<Customer>::check({custkey.data(), segment.data()}, custkey.size()),
-            TableView<Orders>::check({orderkey.data(), orderCustkey.data(), orderdate.data(), shippriority.data()}, orderkey.size()),
-            lineitem.view()};
+  Tpch view() const {
+    return {.customer = TableView<Customer>::check({custkey.data(), segment.data()}, custkey.size()),
+            .orders = TableView<Orders>::check({orderkey.data(), orderCustkey.data(), orderdate.data(), shippriority.data()}, orderkey.size()),
+            .lineitem = lineitem.view()};
   }
 };
+
+Program<Q3State> q3Program(Compiler& compiler, const Tpch& tables, Strategy strategy, const Q3Params& q) {
+  Program<Q3State> program(compiler, strategy);
+  planQ3(program, tables, q);
+  return program;
+}
 
 void testQ3(Strategy strategy) {
   Compiler compiler;
@@ -639,13 +646,13 @@ void testQ3(Strategy strategy) {
                                                      {40, 300, 900}, {1000, 9000, 70000}}) {
     for (bool dense : {false, true}) {
       const Q3Data data(customers, orders, lineitems, dense, ++seed);
-      const Q3Tables tables = data.view();
+      const Tpch tables = data.view();
       for (std::string_view segment : {"BUILDING", "BUIL", "MACHINERY", "MACHINERZ", "NONE"}) {
         for (uint64_t day : {0, 1200, 2557}) {
           const Q3Params q{segment, {day}};
           const Q3Result want = q3Reference(tables, q);
           rows += want.size();
-          check(Q3Query(compiler, tables, strategy, q).run(tables) == want && q3Baseline(tables, q) == want,
+          check(topQ3(*q3Program(compiler, tables, strategy, q).run(WorkerPool::serial())) == want && q3Baseline(tables, q) == want,
                 std::format("Q3 with {} lineitems, segment {}, day {}", lineitems, segment, day));
         }
       }
@@ -655,12 +662,12 @@ void testQ3(Strategy strategy) {
 
   WorkerPool pool(6);
   const Q3Data data(20'000, 60'000, 200'000, false, 73);
-  const Q3Tables tables = data.view();
+  const Tpch tables = data.view();
   for (uint64_t day : {500, 1200, 2000}) {
     const Q3Params q{std::string_view("BUILDING"), {day}};
-    const Q3Query query(compiler, tables, strategy, q);
+    const Program<Q3State> query = q3Program(compiler, tables, strategy, q);
     const Q3Result want = q3Reference(tables, q);
-    for (int i = 0; i < 10; ++i) check(query.run(tables, pool) == want && want.size() == 10, "Q3 by several workers");
+    for (int i = 0; i < 10; ++i) check(topQ3(*query.run(pool), pool) == want && want.size() == 10, "Q3 by several workers");
   }
 }
 
@@ -769,6 +776,7 @@ void testStringColumn(Strategy strategy) {
 }
 
 struct Narrow {
+  static constexpr const char* kName = "narrow";
   static constexpr Column<Narrow, Dec<0>, uint16_t> k{0, "k", 0, 4095};
   static constexpr Column<Narrow, Dec<0>, uint32_t> v{1, "v", 0, 1'000'000};
   static constexpr Column<Narrow, Dec<0>, uint8_t> w{2, "w", 0, 15};
@@ -942,6 +950,505 @@ void testSchema(Strategy strategy) {
   check(pipeline.run(data.view(), state) == Status::Ok && state.sum.raw == 7, "constant column");
 }
 
+// ---- Operators that only the larger queries need ---------------------------------------------------
+
+inline constexpr std::array<std::string_view, 6> kFruitNames{"APPLE", "APPLE GREEN", "APPLE RED", "BANANA", "PEAR GREEN", "PLUM"};
+using Fruit = Enum<kFruitNames>;
+
+struct Notes {
+  static constexpr const char* kName = "notes";
+  static constexpr Column<Notes, Key<Notes>, uint32_t> key{0, "key", 0, UINT32_MAX};
+  static constexpr Column<Notes, Text, Text> text{1, "text", 0};
+  static constexpr Column<Notes, Text, Text> code{2, "code", 3};
+  static constexpr Column<Notes, Fruit, uint8_t> fruit{3, "fruit", 0, Fruit::kMax};
+  static constexpr Column<Notes, Dec<0>, uint16_t> k{4, "k", 5, 1004};
+  static constexpr Column<Notes, Dec<0>, uint32_t> v{5, "v", 0, 1'000'000};
+  static constexpr Column<Notes, Date, uint16_t> day{6, "day", 0, 2921};
+  static constexpr auto columns() { return std::tuple{key, text, code, fruit, k, v, day}; }
+};
+
+/// A text column in its layout. The buffer ends right behind the padding, so that ASan sees longer reads.
+std::vector<uint32_t> textColumn(const std::vector<std::string>& strings) {
+  std::vector<uint32_t> begins{static_cast<uint32_t>((strings.size() + 1) * sizeof(uint32_t))};
+  std::string all;
+  for (const std::string& s : strings) all += s, begins.push_back(static_cast<uint32_t>(begins.front() + all.size()));
+  const size_t words = begins.size();
+  begins.resize(words + (all.size() + kTextPadding + 3) / 4);
+  std::memcpy(begins.data() + words, all.data(), all.size());
+  return begins;
+}
+
+struct NotesData {
+  std::vector<uint32_t> key, v, textBytes, codeBytes;
+  std::vector<std::string> text, code;
+  std::vector<uint8_t> fruit;
+  std::vector<uint16_t> k, day;
+
+  /// Text over a small alphabet, so that it often matches, also across the border of two strings.
+  NotesData(size_t rows, uint32_t keys, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    const auto random = [&](size_t length) {
+      std::string s;
+      while (s.size() < length) s += "aabcx"[rng() % 5];
+      return s;
+    };
+    for (size_t i = 0; i < rows; ++i) {
+      key.push_back(static_cast<uint32_t>(rng() % keys));
+      text.push_back(random(rng() % 4 ? rng() % 40 : 0));
+      code.push_back(random(3 + rng() % 3));
+      fruit.push_back(static_cast<uint8_t>(rng() % kFruitNames.size()));
+      k.push_back(static_cast<uint16_t>(5 + rng() % 1000));
+      v.push_back(static_cast<uint32_t>(rng() % 1'000'001));
+      day.push_back(static_cast<uint16_t>(rng() % 2922));
+    }
+    textBytes = textColumn(text);
+    codeBytes = textColumn(code);
+  }
+  TableView<Notes> view() const {
+    return TableView<Notes>::check({key.data(), textBytes.data(), codeBytes.data(), fruit.data(), k.data(), v.data(), day.data()}, key.size());
+  }
+};
+
+/// Rows that a pipeline let through: how many and which.
+struct RowsState {
+  Count rows;
+  Count positions;
+  bool operator==(const RowsState&) const = default;
+};
+template <class F>
+RowsState rowsWhere(size_t rows, F&& f) {
+  RowsState s;
+  for (size_t i = 0; i < rows; ++i)
+    if (f(i)) ++s.rows.raw, s.positions.raw += i;
+  return s;
+}
+/// Adds what `rowsWhere` returns to a pipeline.
+template <class State>
+void collectRows(const Scan<Notes, State>& s) {
+  ++s.state(&State::rows);
+  const auto row = s.row();
+  s.state(&State::positions) += Val<Count>(row.function(), row.id());
+}
+
+/// LIKE as its definition says, without any cleverness.
+bool matchesNaively(std::string_view s, std::string_view pattern) {
+  if (pattern.empty()) return s.empty();
+  if (pattern.front() == '%') return matchesNaively(s, pattern.substr(1)) || (!s.empty() && matchesNaively(s.substr(1), pattern));
+  return !s.empty() && s.front() == pattern.front() && matchesNaively(s.substr(1), pattern.substr(1));
+}
+
+void testSqlTypes() {
+  check(Fruit("BANANA").raw == 3 && Fruit::at(3).view() == "BANANA" && Fruit("APPLE") < Fruit("PLUM"), "names have positions");
+  checkThrows<std::out_of_range>([] { Fruit("KIWI"); }, "unknown name");
+  static_assert(Maybe<Fruit>::kMax == Fruit::kMax + 1 && !Maybe<Fruit>{} && *Maybe<Fruit>::of(Fruit::at(0)) == Fruit::at(0));
+  check(yearOf(date(1992, 12, 31)).number() == 1992 && yearOf(date(1993, 1, 1)).number() == 1993, "year of a date");
+  check(addMonths(1995, 11, 3) == date(1996, 2, 1) && addMonths(1995, 1, 1) == date(1995, 2, 1) && addMonths(1995, 12, 1) == date(1996, 1, 1), "months");
+  check(signedDecimal<2>(-5) == "-0.05" && signedDecimal<2>(1234) == "12.34" && signedDecimal<2>(INT64_MIN) == "-92233720368547758.08", "signed");
+  check(toString(Balance{100'000 - 99'999}) == "-999.99" && toString(Balance{100'001}) == "0.01", "balance");
+  using Three = Combined<Flag, Fruit, Year>;
+  static_assert(Three::kMax == 2 * 6 * 8 - 1);
+  const Three c{1 * 48 + 4 * 8 + 7};
+  check(c.get<0>().raw == 1 && c.get<1>().raw == 4 && c.get<2>().raw == 7, "parts of a combination");
+  const Pair<Key<Notes>, Fruit> pair{(uint64_t{7} << 32) | 5};
+  check(pair.first().raw == 7 && pair.second().raw == 5, "parts of a pair");
+}
+
+void testLikePattern() {
+  std::mt19937_64 rng(101);
+  size_t matches = 0;
+  for (int i = 0; i < 200'000; ++i) {
+    std::string pattern, s;
+    for (size_t n = rng() % 8; pattern.size() < n;) pattern += "ab%"[rng() % 3];
+    if (std::ranges::count(pattern, '%') > 4) continue;
+    for (size_t n = rng() % 10; s.size() < n;) s += "ab"[rng() % 2];
+    const bool want = matchesNaively(s, pattern);
+    matches += want;
+    check(LikePattern(pattern).matches(s) == want, std::format("'{}' LIKE '{}'", s, pattern));
+  }
+  check(matches > 10'000, "some strings match");
+  check(LikePattern("%ab%c%").floating() == "ab" && LikePattern("ab%c%").floating().empty() && LikePattern("%ab").floating().empty(), "floating text");
+  checkThrows<std::invalid_argument>([] { LikePattern("a_c"); }, "single-character wildcard");
+  checkThrows<std::invalid_argument>([] { LikePattern("%a%b%c%d%"); }, "too many wildcards");
+  checkThrows<std::invalid_argument>([] { LikePattern(std::string(64, 'a')); }, "long pattern");
+}
+
+void testText(Strategy strategy, WorkerPool& pool) {
+  Compiler compiler;
+  for (size_t rows : {0, 1, 1023, 1025, 30'000}) {
+    const NotesData data(rows, 100, 103 + rows);
+    const auto view = data.view();
+    const auto run = [&](auto plan, auto accepts, const std::string& what) {
+      const auto pipeline = compiler.compile<Notes, RowsState>(rows, strategy, [&](auto s) {
+        plan(s);
+        collectRows(s);
+      });
+      const RowsState want = rowsWhere(rows, accepts);
+      for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+        RowsState got;
+        check(pipeline.run(view, got, *p) == Status::Ok && got == want, std::format("{} over {} rows", what, rows));
+      }
+      return want.rows.raw;
+    };
+    for (std::string_view pattern : {"%abca%", "%a%", "%cab%aa%", "%xaabc%b%", "%abc", "abc%", "a%c", "%", "", "%%", "%aabcxaabcxaabcxaabcx%"}) {
+      const LikePattern like(pattern);
+      run([&](auto s) { s.like(Notes::text, pattern); }, [&](size_t i) { return like.matches(data.text[i]); }, std::format("LIKE '{}'", pattern));
+      const auto others = run([&](auto s) { s.notLike(Notes::text, pattern); }, [&](size_t i) { return !like.matches(data.text[i]); },
+                              std::format("NOT LIKE '{}'", pattern));
+      if (rows == 30'000 && pattern == "%abca%") check(others > 1000 && others < 29'000, "the pattern decides something");
+      run([&](auto s) {
+            s.like(Notes::text, pattern);
+            s.filter(s[Notes::k] >= 300_dec, s[Notes::fruit] != "PLUM");
+          },
+          [&](size_t i) { return like.matches(data.text[i]) && data.k[i] >= 300 && data.fruit[i] != 5; }, "LIKE and more");
+    }
+    run([](auto s) { s.filter(s.character(Notes::code, 0) == Char{'a'}, s.character(Notes::code, 2) != Char{'b'}); },
+        [&](size_t i) { return data.code[i][0] == 'a' && data.code[i][2] != 'b'; }, "characters");
+    run([](auto s) {
+          s.filter(s[Notes::k] < 500_dec);
+          s.filter(s.character(Notes::code, 1) == s.character(Notes::code, 2));
+        },
+        [&](size_t i) { return data.k[i] < 500 && data.code[i][1] == data.code[i][2]; }, "characters behind a filter");
+  }
+  for (size_t before : {0, 1, 15, 16, 17, 31, 32}) { // the only match is the end of all text
+    NotesData data(3, 1, 104);
+    data.text = {"", std::string(before, 'x') + "abca", ""};
+    data.textBytes = textColumn(data.text);
+    const auto pipeline = compiler.compile<Notes, RowsState>(3, strategy, [](auto s) {
+      s.like(Notes::text, "%abca%");
+      collectRows(s);
+    });
+    RowsState got;
+    check(pipeline.run(data.view(), got) == Status::Ok && got == RowsState{{1}, {1}}, "match at the very end");
+  }
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, RowsState>(1, strategy, [](auto s) { s.filter(s.character(Notes::code, 3) == Char{'a'}); });
+  }, "character that may not exist");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, RowsState>(1, strategy, [](auto s) {
+      ++s.state(&RowsState::rows);
+      s.like(Notes::text, "%a%");
+    });
+  }, "LIKE behind an effect");
+}
+
+Val<Dec<0>> asNumber(Val<Date> v) { return {v.function(), v.id()}; }
+
+/// Comparisons of two values, and functions of a value that become tables.
+void testComparisonsAndMaps(Strategy strategy) {
+  const NotesData data(20'000, 1000, 107);
+  const auto view = data.view();
+  Compiler compiler;
+  const auto run = [&](auto plan, auto accepts, const std::string& what) {
+    const auto pipeline = compiler.compile<Notes, RowsState>(view.rows(), strategy, [&](auto s) {
+      plan(s);
+      collectRows(s);
+    });
+    RowsState got;
+    check(pipeline.run(view, got) == Status::Ok && got == rowsWhere(view.rows(), accepts), what);
+  };
+  const auto k = [&](size_t i) { return uint64_t{data.k[i]}; };
+  // Each alone, and as the second of two predicates, which takes another instruction.
+  const auto compare = [&](auto runtime, auto plain, const char* what) {
+    const auto day = [&](size_t i) { return uint64_t{data.day[i]}; };
+    run([&](auto s) { s.filter(runtime(s[Notes::k], asNumber(s[Notes::day]))); },
+        [&](size_t i) { return plain(k(i), day(i)); }, what);
+    run([&](auto s) { s.filter(s[Notes::v] <= 700000_dec, runtime(s[Notes::k], asNumber(s[Notes::day]))); },
+        [&](size_t i) { return data.v[i] <= 700'000 && plain(k(i), day(i)); }, what);
+    run([&](auto s) { // 64 bits wide, with equal pairs
+          const auto square = s[Notes::k] * s[Notes::k] * 1000000_dec, other = s[Notes::k] * 500000000_dec;
+          s.filter(s[Notes::v] <= 700000_dec, runtime(square, other));
+        },
+        [&](size_t i) { return data.v[i] <= 700'000 && plain(k(i), uint64_t{500}); }, what);
+  };
+  compare([](auto a, auto b) { return a < b; }, std::less{}, "less");
+  compare([](auto a, auto b) { return a <= b; }, std::less_equal{}, "at most");
+  compare([](auto a, auto b) { return a == b; }, std::equal_to{}, "equal");
+  compare([](auto a, auto b) { return a != b; }, std::not_equal_to{}, "not equal");
+  run([](auto s) { s.filter(s[Notes::k] != 77_dec, s[Notes::v] > 5_dec); }, [&](size_t i) { return k(i) != 77 && data.v[i] > 5; }, "not a constant");
+  run([](auto s) { s.filter(s[Notes::k] == s[Notes::k]); }, [](size_t) { return true; }, "equal to itself");
+
+  // Sets that are an interval, scattered, empty and everything.
+  const auto set = [&](auto f, const char* what) {
+    run([&](auto s) { s.filter(where(s[Notes::k], [&](Dec<0> d) { return f(d.raw); })); }, [&](size_t i) { return f(k(i)); }, what);
+  };
+  set([](uint64_t d) { return d >= 200 && d < 300; }, "interval");
+  set([](uint64_t d) { return d == 5 || d == 1004; }, "both ends");
+  set([](uint64_t d) { return d % 3 == 0; }, "every third");
+  set([](uint64_t) { return false; }, "nothing");
+  set([](uint64_t) { return true; }, "everything");
+  set([](uint64_t d) { return d == 1004; }, "the last");
+  for (std::string_view pattern : {"APPLE%", "%GREEN", "%", "KIWI", "%E%E%", "PLUM"}) {
+    const LikePattern p(pattern);
+    run([&](auto s) { s.filter(like(s[Notes::fruit], pattern)); }, [&](size_t i) { return p.matches(kFruitNames[data.fruit[i]]); }, "LIKE a name");
+    run([&](auto s) { s.filter(notLike(s[Notes::fruit], pattern)); }, [&](size_t i) { return !p.matches(kFruitNames[data.fruit[i]]); }, "NOT LIKE a name");
+  }
+  run([](auto s) { s.filter(year(s[Notes::day]) == Year{3}); }, [&](size_t i) { return yearOf({data.day[i]}).raw == 3; }, "year");
+  run([](auto s) { // a map of a map, and maps with other smallest values
+        const auto tens = map<Dec<0>>(s[Notes::k], [](Dec<0> d) { return Dec<0>{d.raw / 10}; });
+        s.filter(map<Dec<0>>(tens, [](Dec<0> d) { return Dec<0>{d.raw % 7}; }) == 3_dec);
+      },
+      [&](size_t i) { return k(i) / 10 % 7 == 3; }, "map of a map");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, RowsState>(1, strategy, [](auto s) { map<Dec<0>>(s[Notes::v], [](Dec<0>) { return 1_dec; }); });
+  }, "map of too many values");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, RowsState>(1, strategy, [](auto s) { map<Dec<0>>(s[Notes::k], [](Dec<0> d) { return d; }); });
+  }, "map to large values");
+
+  // Groups by a combination of values.
+  using Groups = Combined<Fruit, Flag, Year>;
+  struct Group {
+    Count rows;
+  };
+  struct GroupState {
+    std::array<Group, Groups::kMax + 1> groups;
+  };
+  const auto pipeline = compiler.compile<Notes, GroupState>(view.rows(), strategy, [](auto s) {
+    s.filter(s[Notes::k] > 100_dec);
+    const auto odd = map<Flag>(s[Notes::k], [](Dec<0> d) { return Flag{d.raw % 2}; });
+    ++s.groupBy(&GroupState::groups, combined(s[Notes::fruit], odd, year(s[Notes::day])))[&Group::rows];
+  });
+  GroupState got{}, want{};
+  for (size_t i = 0; i < view.rows(); ++i)
+    if (k(i) > 100) ++want.groups[(data.fruit[i] * 2u + k(i) % 2) * 8 + yearOf({data.day[i]}).raw].rows.raw;
+  check(pipeline.run(view, got) == Status::Ok && std::memcmp(&got, &want, sizeof got) == 0, "groups by a combination");
+}
+
+/// Fields of every width, keys beyond the end, sums, minima and maxima, by one worker and by many.
+void testDenseTable(Strategy strategy, WorkerPool& pool) {
+  struct Entry { // no power of two, so that the address takes a multiplication
+    using Key = umb::Key<Notes>;
+    Dec<0> sum;
+    Count rows;
+    Count constant;
+    Stored<Dec<0>, uint32_t> least, most;
+    Stored<Maybe<Row>, uint32_t> row;
+    Stored<Dec<0>, uint16_t> k;
+    Stored<Flag, uint8_t> seen;
+    Stored<Maybe<Fruit>, uint8_t> fruit;
+  };
+  static_assert(sizeof(Entry) == 40);
+  struct State {
+    DenseTable<Entry> table;
+    Count rows;
+    Dec<0> sum;
+  };
+  constexpr uint32_t kKeys = 700;
+  // One row for each even key, then many for all.
+  NotesData build(kKeys / 2, 1, 109);
+  for (uint32_t i = 0; i < build.key.size(); ++i) build.key[i] = 2 * i;
+  const NotesData probe(50'000, kKeys + 100, 113);
+  Compiler compiler;
+  const auto fill = compiler.compile<Notes, State>(build.key.size(), strategy, [](auto s) {
+    const auto e = s.at(&State::table, s[Notes::key]);
+    e.set(&Entry::least, Dec<0>{UINT32_MAX});
+    e.set(&Entry::row, just(s.row()));
+    e.set(&Entry::k, s[Notes::k]);
+    e.set(&Entry::fruit, just(s[Notes::fruit]));
+    e.set(&Entry::constant, Count{uint64_t{1} << 40});
+    e.mark(&Entry::seen);
+  });
+  const auto aggregate = compiler.compile<Notes, State>(probe.key.size(), strategy, [](auto s) {
+    s.filter(s[Notes::k] <= 900_dec);
+    const auto e = s.at(&State::table, s[Notes::key]);
+    s.filter(e.marked(&Entry::seen));
+    s.filter(s[Notes::k] != e.get(&Entry::k));
+    e.min(&Entry::least, s[Notes::v]);
+    e.max(&Entry::most, s[Notes::v]);
+    e[&Entry::sum] += s[Notes::v];
+    ++e[&Entry::rows];
+    ++s.state(&State::rows);
+  });
+  const auto read = compiler.compile<Notes, State>(probe.key.size(), strategy, [](auto s) {
+    const auto e = s.at(&State::table, s[Notes::key]), fixed = s.at(&State::table, Key<Notes>{4});
+    const auto fruit = e.get(&Entry::fruit);
+    s.filter(e.get(&Entry::constant) > Count{0}, has(fruit), fruit != fixed.get(&Entry::fruit), e.get(&Entry::rows) >= Count{60});
+    ++s.state(&State::rows);
+    s.state(&State::sum) += e.get(&Entry::k);
+  });
+  const auto skipped = compiler.compile<Notes, State>(probe.key.size(), strategy, [](auto s) {
+    s.filter(s.at(&State::table, s[Notes::key]).unmarked(&Entry::seen));
+    ++s.state(&State::rows);
+  });
+
+  std::vector<Entry> want(kKeys - 1);
+  for (uint32_t i = 0; i < build.key.size(); ++i)
+    want[build.key[i]] = {{}, {}, {uint64_t{1} << 40}, {UINT32_MAX}, {}, {i + 1}, {build.k[i]}, {1}, {static_cast<uint8_t>(build.fruit[i] + 1)}};
+  uint64_t rows = 0, unmarked = 0;
+  for (size_t i = 0; i < probe.key.size(); ++i) {
+    if (probe.key[i] >= want.size()) continue;
+    Entry& e = want[probe.key[i]];
+    unmarked += !e.seen.raw;
+    if (probe.k[i] > 900 || !e.seen.raw || e.k.raw == probe.k[i]) continue;
+    e.least.raw = std::min(e.least.raw, probe.v[i]);
+    e.most.raw = std::max(e.most.raw, probe.v[i]);
+    e.sum.raw += probe.v[i];
+    ++e.rows.raw, ++rows;
+  }
+  uint64_t readRows = 0, readSum = 0;
+  for (size_t i = 0; i < probe.key.size(); ++i) {
+    if (probe.key[i] >= want.size()) continue;
+    const Entry& e = want[probe.key[i]];
+    if (e.fruit.raw && e.fruit.raw != want[4].fruit.raw && e.rows.raw >= 60) ++readRows, readSum += e.k.raw;
+  }
+  check(readRows > 100 && readRows < rows, "the fields decide something");
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    State state;
+    checkThrows<std::logic_error>([&] { static_cast<void>(fill.run(build.view(), state, *p)); }, "dense table that is not reserved");
+    state.table.reserve(build.view().largest(Notes::key), *p);
+    check(state.table.entries().size() == want.size(), "an entry for every key");
+    check(fill.run(build.view(), state, *p) == Status::Ok && aggregate.run(probe.view(), state, *p) == Status::Ok, "dense pipelines");
+    check(state.rows.raw == rows, "rows with an entry");
+    check(std::memcmp(state.table.entries().data(), want.data(), want.size() * sizeof(Entry)) == 0, "entries of the dense table");
+    state.rows = {};
+    check(read.run(probe.view(), state, *p) == Status::Ok && state.rows.raw == readRows && state.sum.raw == readSum, "fields of the dense table");
+    state.rows = {};
+    check(skipped.run(probe.view(), state, *p) == Status::Ok && state.rows.raw == unmarked, "entries without a mark");
+  }
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, State>(1, strategy, [](auto s) {
+      const auto e = s.at(&State::table, s[Notes::key]);
+      ++e[&Entry::rows];
+      s.filter(e.get(&Entry::rows) > Count{0});
+    });
+  }, "reading a field that the pipeline aggregates");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, State>(1, strategy, [](auto s) {
+      s.filter(s.at(&State::table, Key<Notes>{4}).get(&Entry::rows) > Count{0});
+      ++s.at(&State::table, s[Notes::key])[&Entry::rows]; // may be the same entry
+    });
+  }, "aggregating a field that the pipeline has read");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, State>(1, strategy, [](auto s) {
+      const auto fruit = s[Notes::fruit]; // fits the field, but is no flag
+      s.at(&State::table, s[Notes::key]).set(&Entry::seen, Val<Flag>(fruit.function(), fruit.id()));
+    });
+  }, "value that is too large for its type");
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Notes, State>(1, strategy, [](auto s) { pair(s[Notes::fruit], s[Notes::v] * 100000_dec); });
+  }, "value that is too large for half a pair");
+}
+
+/// Keys of 64 bits, and entries that are merged.
+void testMergedEntries(Strategy strategy, WorkerPool& pool) {
+  struct Entry {
+    using Key = Pair<umb::Key<Notes>, Fruit>;
+    WideHeader header;
+    Dec<0> sum;
+    Count rows;
+    static void merge(Entry& into, const Entry& from) {
+      into.sum.raw += from.sum.raw;
+      into.rows.raw += from.rows.raw;
+    }
+  };
+  struct State {
+    HashTable<Entry> table;
+    Count rows;
+    Dec<0> sum;
+  };
+  Compiler compiler;
+  for (uint32_t keys : {1u, 40u, 100'000u}) { // the keys of a pair differ in the upper half only, too
+    const NotesData data(60'000, keys, 127 + keys);
+    const auto view = data.view();
+    const auto fill = compiler.compile<Notes, State>(view.rows(), strategy, [](auto s) {
+      s.filter(s[Notes::k] > 50_dec);
+      const auto e = s.insert(&State::table, pair(s[Notes::key], s[Notes::fruit]));
+      e.set(&Entry::rows, Count{1});
+      e[&Entry::sum] += s[Notes::v];
+    });
+    const auto probe = compiler.compile<Notes, State>(view.rows(), strategy, [](auto s) {
+      const auto e = s.lookup(&State::table, pair(s[Notes::key], map<Fruit>(s[Notes::fruit], [](Fruit f) { return Fruit::at((f.raw + 1) % 6); })));
+      s.filter(e.get(&Entry::rows) > Count{0});
+      ++s.state(&State::rows);
+    });
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> want;
+    for (size_t i = 0; i < view.rows(); ++i) {
+      if (data.k[i] <= 50) continue;
+      auto& [sum, rows] = want[uint64_t{data.key[i]} << 32 | data.fruit[i]];
+      sum += data.v[i];
+      ++rows;
+    }
+    uint64_t found = 0;
+    for (size_t i = 0; i < view.rows(); ++i) found += want.contains(uint64_t{data.key[i]} << 32 | (data.fruit[i] + 1) % 6);
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      State state;
+      check(fill.run(view, state, *p) == Status::Ok, "insert");
+      size_t entries = 0;
+      bool same = true;
+      state.table.forEach([&](const Entry& e) {
+        const auto w = want.find(e.header.key);
+        same &= w != want.end() && w->second == std::pair(e.sum.raw, e.rows.raw);
+        ++entries;
+      });
+      check(same && entries == want.size(), std::format("groups of {} keys", keys));
+      check(probe.run(view, state, *p) == Status::Ok && state.rows.raw == found, "lookup of wide keys");
+    }
+  }
+}
+
+/// More constants than registers. Those that got none are computed for each row.
+void testManyConstants(Strategy strategy) {
+  constexpr size_t kConstants = 24;
+  struct Group {
+    Dec<0> sum;
+    Count rows;
+  };
+  struct State {
+    std::array<Group, Fruit::kMax + 1> groups;
+  };
+  const NotesData data(5000, 1000, 131);
+  Compiler compiler;
+  const auto factor = [](size_t i) { return 100'003 + i * 1'000'003; }; // no immediate operands
+  const auto pipeline = compiler.compile<Notes, State>(data.key.size(), strategy, [&](auto s) {
+    s.filter(s[Notes::k] >= 77_dec);
+    const auto group = s.groupBy(&State::groups, s[Notes::fruit]);
+    for (size_t i = 0; i < kConstants; ++i) group[&Group::sum] += (i % 2 ? s[Notes::k] : s[Notes::v]) * Dec<0>{factor(i)};
+    ++group[&Group::rows];
+  });
+  State got{}, want{};
+  for (size_t r = 0; r < data.key.size(); ++r) {
+    if (data.k[r] < 77) continue;
+    Group& group = want.groups[data.fruit[r]];
+    for (size_t i = 0; i < kConstants; ++i) group.sum.raw += (i % 2 ? data.k[r] : data.v[r]) * factor(i);
+    ++group.rows.raw;
+  }
+  check(pipeline.run(data.view(), got) == Status::Ok && std::memcmp(&got, &want, sizeof got) == 0, "many constants");
+}
+
+void testMissingColumns() {
+  const NotesData data(10, 10, 137);
+  const auto view = TableView<Notes>::check({data.key.data(), nullptr, nullptr, nullptr, data.k.data(), nullptr, nullptr}, 10);
+  check(view.largest(Notes::key) == std::ranges::max(data.key), "largest key");
+  checkThrows<std::logic_error>([&] { static_cast<void>(view.largest(Notes::v)); }, "largest value of a missing column");
+  checkThrows<std::logic_error>([&] { static_cast<void>(view.get(Notes::text, Row{0})); }, "value of a missing column");
+  Compiler compiler;
+  const auto compile = [&](auto plan) {
+    return compiler.compile<Notes, RowsState>(10, Strategy::VectorFilter, [&](auto s) {
+      plan(s);
+      ++s.state(&RowsState::rows);
+    });
+  };
+  RowsState state;
+  check(compile([](auto s) { s.filter(s[Notes::k] > 5_dec); }).run(view, state) == Status::Ok, "a pipeline that needs no missing column");
+  checkThrows<std::logic_error>([&] { static_cast<void>(compile([](auto s) { s.filter(s[Notes::v] > 5_dec); }).run(view, state)); }, "filter on a missing column");
+  checkThrows<std::logic_error>([&] { static_cast<void>(compile([](auto s) { s.like(Notes::text, "%a%"); }).run(view, state)); }, "LIKE on a missing column");
+  checkThrows<std::logic_error>([&] {
+    static_cast<void>(compile([](auto s) { s.filter(s.character(Notes::code, 0) == Char{'a'}); }).run(view, state));
+  }, "character of a missing column");
+  check(data.view().get(Notes::text, Row{3}) == data.text[3] && data.view().get(Notes::fruit, Row{3}).raw == data.fruit[3], "values of a row");
+
+  const auto damaged = [&](size_t word, uint32_t value) {
+    auto bytes = data.codeBytes;
+    bytes[word] = value;
+    checkThrows<std::runtime_error>([&] {
+      TableView<Notes>::check({data.key.data(), nullptr, bytes.data(), nullptr, nullptr, nullptr, nullptr}, 10);
+    }, "malformed text");
+  };
+  damaged(0, 0);                          // the first string does not begin behind the positions
+  damaged(4, data.codeBytes[5] - 2);      // a string that is shorter than the schema promises
+  damaged(4, data.codeBytes[5] + 1);      // a negative length
+}
+
 } // namespace
 
 int main() {
@@ -952,6 +1459,10 @@ int main() {
   testShortString();
   testWorkerPool();
   testParallelBuild();
+  testSqlTypes();
+  testLikePattern();
+  testMissingColumns();
+  WorkerPool pool(6);
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -970,6 +1481,11 @@ int main() {
     testStringColumn(s);
     testParallelScans(s);
     testSharedSums(s);
+    testText(s, pool);
+    testComparisonsAndMaps(s);
+    testDenseTable(s, pool);
+    testMergedEntries(s, pool);
+    testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);
     testReusedMemory<EntryWith<uint32_t, 2>>(s);
     testReusedMemory<EntryWith<uint16_t, 10>>(s);

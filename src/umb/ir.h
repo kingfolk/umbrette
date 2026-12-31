@@ -9,10 +9,13 @@
 // whose worst case fits 64 bits needs no overflow check.
 #include <cstdint>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "umb/vector_filter.h"
 
 namespace umb::ir {
 
@@ -30,29 +33,42 @@ struct Range {
 enum class Op : uint8_t {
   Const,   // value is range.lo
   Load,    // a = column index; 8 bytes: the word of a 16-byte string at `offset`
+  Byte,    // the character at position `offset` of the text in column a
+  RowId,   // number of the current row
   InRange, // a = value, b = index into intervals()
+  Compare, // a, b = values, bytes = Relation
   Add,     // a, b = values; a constant is always b
   Sub,     // a, b = values
-  Mul,     // a, b = values
+  Mul,     // a, b = values; a constant is always b
+  Map,     // entry a of a table of bytes that is part of the code; b = its position in mapBytes()
   Element, // address of element a of an array in the state: state + (int32_t)b + a * offset
   // Roots: instructions with an effect.
   Filter, // a = first operand in operands(), b = operand count
-  Lookup, // address of the entry with key a in the hash table at state + b; skips the row if there is none
-  Insert, // address of a new entry of `offset` bytes in the hash table at state + b
+  Lookup, // address of the entry with key a in the hash table at state + b; skips the row if there is none.
+          // `bytes` is the size of the table's keys
+  At,     // address of entry a of the dense table at state + b, `offset` = entry size; skips the row if the
+          // table ends before it
+  Field,  // a = address, offset = field, bytes = its size. A value, but one that depends on when it is read
+  Insert, // address of a new entry of `offset` bytes in the hash table at state + b; `bytes` as for Lookup
   Store,  // a = value, b = address, offset = field, bytes = its size
   Sum,    // a = value, b = address or kState, offset = field
   Count,  // b = address or kState, offset = field
+  Min,    // a = value, b = address of a shared entry, offset = field, bytes = its size
+  Max,    // like Min
 };
+
+enum class Relation : uint8_t { Less, LessEqual, Equal, NotEqual };
 
 struct ValueId {
   uint32_t index;
   bool operator==(const ValueId&) const = default;
 };
 
-/// A hash table that the pipeline uses.
+/// A hash table or a dense table that the pipeline uses.
 struct Table {
   uint32_t stateOffset;
   uint32_t entryBytes; // of new entries, 0 if the pipeline only looks up
+  bool dense;
 };
 
 /// Accumulator target: a field of the state itself, kept in a register during the loop.
@@ -60,7 +76,7 @@ inline constexpr uint32_t kState = UINT32_MAX;
 
 struct Inst {
   Op op;
-  uint8_t bytes = 0;        // Load, Store: element size
+  uint8_t bytes = 0;        // Load, Field, Store, Min, Max: element size
   uint16_t checked : 1 = 0; // Sum: the total may exceed 64 bits
   uint16_t offset : 15 = 0;
   uint32_t a = 0, b = 0;
@@ -72,24 +88,35 @@ class Function {
 public:
   /// `maxRows` bounds how many rows one state will ever see, over all morsels.
   Function(std::pmr::memory_resource* arena, uint64_t maxRows)
-      : maxRows_(maxRows), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena) {}
+      : maxRows_(maxRows), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena), mapBytes_(arena) {}
 
   ValueId constant(uint64_t v);
   ValueId load(uint32_t column, uint8_t bytes, Range range, uint32_t offset = 0);
+  ValueId textByte(uint32_t column, uint32_t position);
+  ValueId rowId();
   ValueId inRange(ValueId v, Range interval);
+  ValueId compare(Relation relation, ValueId a, ValueId b);
   ValueId add(ValueId a, ValueId b);
   ValueId sub(ValueId a, ValueId b);
   ValueId mul(ValueId a, ValueId b);
+  /// table[v - lo], where lo is the smallest value that `v` can take. The table has to cover them all.
+  ValueId map(ValueId v, std::span<const uint8_t> table);
   /// Address of the element that `index` selects. The array holds `count` elements of `stride` bytes
   /// at `stateOffset`; its first element belongs to the smallest value that `index` can take.
   ValueId element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count);
   void filter(std::span<const ValueId> predicates);
-  ValueId lookup(uint32_t tableOffset, ValueId key);
-  ValueId insert(uint32_t tableOffset, uint32_t entryBytes);
+  /// Has to come before everything that has an effect, because the runtime applies it first.
+  void like(uint32_t column, const LikePattern& pattern, bool wanted);
+  ValueId lookup(uint32_t tableOffset, ValueId key, uint8_t keyBytes);
+  ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key);
+  ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes);
+  ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   /// `target` is an address or {kState}.
   void sum(ValueId target, uint32_t offset, ValueId v);
   void count(ValueId target, uint32_t offset);
+  /// Op::Min or Op::Max. `address` comes from `lookup` or `at`.
+  void extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
 
   /// Counts the uses reachable from a root; dead values end up with zero.
   void countUses();
@@ -102,11 +129,16 @@ public:
   std::span<const ValueId> operands(const Inst& filter) const { return std::span(operands_).subspan(filter.a, filter.b); }
   /// Includes tables whose lookups and inserts are unreachable: an empty table still has to be built.
   std::span<const Table> tables() const { return tables_; }
+  std::span<const uint8_t> mapBytes() const { return mapBytes_; }
+  const std::optional<TextFilter>& text() const { return text_; }
   std::string dump() const;
 
 private:
   ValueId append(Inst inst, Range range);
   void addTable(Table table);
+  void accumulate(Inst inst);
+  /// Whether both addresses lead to the same table.
+  bool sameTable(uint32_t address, uint32_t other) const;
 
   uint64_t maxRows_;
   bool unreachable_ = false; // a filter that is always false came before
@@ -115,6 +147,8 @@ private:
   std::pmr::vector<Range> intervals_;
   std::pmr::vector<ValueId> operands_;
   std::pmr::vector<Table> tables_;
+  std::pmr::vector<uint8_t> mapBytes_;
+  std::optional<TextFilter> text_;
 };
 
 } // namespace umb::ir

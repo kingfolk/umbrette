@@ -2,6 +2,8 @@
 
 #include <arm_neon.h>
 
+#include "queries/program.h"
+
 namespace umb {
 
 void planQ6(Scan<Lineitem, Q6State> scan, const Q6Params& q) {
@@ -111,5 +113,44 @@ Q6State q6ShortCircuit(const TableView<Lineitem>& t, const Q6Params& q) {
   }
   return {{revenue}, {rows}};
 }
+
+namespace {
+struct Q6 {
+  static constexpr std::string_view kName = "q6";
+  inline static const TpchColumns kColumns{Lineitem::shipdate, Lineitem::discount, Lineitem::quantity, Lineitem::extendedprice};
+  using Params = Q6Params;
+  using State = Q6State;
+
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) {
+    p.scan(t.lineitem, [&](auto s) { planQ6(s, q); });
+  }
+  static Lines lines(const State& s) { return {s.result() ? toString(*s.result()) : "NULL"}; }
+  static Lines result(const State& state, const Tpch&, const Params&) { return lines(state); }
+  static Lines reference(const Tpch& t, const Params& q) { return lines(q6Reference(t.lineitem, q)); }
+  static constexpr Baseline kBaselines[] = {
+      {"C++ -O2, short-circuit", [](const Tpch& t) { return lines(q6ShortCircuit(t.lineitem, {})); }},
+      {"C++ -O2, fastest scalar (baseline)", [](const Tpch& t) { return lines(q6Baseline(t.lineitem, {})); }},
+      {"C++ -O2, fastest NEON (baseline)", [](const Tpch& t) { return lines(q6Neon(t.lineitem, {})); }}};
+
+  /// Every combination that the specification allows, plus one that matches nothing.
+  static std::vector<Params> parameterSets() {
+    std::vector<Params> all{{}};
+    for (int year = 1993; year <= 1997; ++year)
+      for (uint64_t discount = 2; discount <= 9; ++discount)
+        for (uint64_t quantity = 24; quantity <= 25; ++quantity)
+          all.push_back({date(year, 1, 1), date(year + 1, 1, 1), {discount - 1}, {discount + 1}, {quantity}});
+    all.push_back({date(2005, 1, 1), date(2006, 1, 1)});
+    return all;
+  }
+  static std::string sql(const Params& q) {
+    return std::format(R"(
+SELECT coalesce(sum(l_extendedprice * l_discount)::VARCHAR, 'NULL') FROM lineitem
+WHERE l_shipdate >= DATE '{}' AND l_shipdate < DATE '{}' AND l_discount BETWEEN {} AND {} AND l_quantity < {})",
+                       toString(q.from), toString(q.to), toString(q.discountLo), toString(q.discountHi), q.quantity.raw);
+  }
+};
+} // namespace
+
+Query q6() { return makeQuery<Q6>(); }
 
 } // namespace umb

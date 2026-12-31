@@ -8,13 +8,13 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <print>
 #include <string_view>
 #include <thread>
 #include <vector>
 
-#include "queries/q1.h"
-#include "queries/q3.h"
+#include "queries/program.h"
 #include "queries/q6.h"
 
 #if defined(__APPLE__)
@@ -49,12 +49,20 @@ double percentile(std::vector<uint64_t>& v, double p) {
 /// A table with a single row of the smallest values.
 template <class Table>
 TableView<Table> oneRow() {
-  static auto row = std::apply([](const auto&... c) { return std::tuple<typename std::remove_cvref_t<decltype(c)>::Storage...>{}; },
-                               Table::columns());
+  struct ShortText { // laid out like a column file
+    uint32_t begin = sizeof(uint32_t) * 2, end = 0;
+    std::array<char, 32> characters{};
+  };
+  static auto row = std::apply(
+      []<class... C>(const C&...) {
+        return std::tuple<std::conditional_t<std::same_as<typename C::Logical, Text>, ShortText, typename C::Storage>...>{};
+      },
+      Table::columns());
   typename TableView<Table>::Pointers pointers{};
   [&]<size_t... I>(std::index_sequence<I...>) {
-    const auto fill = []<class L, class T>(const Column<Table, L, T>& c, T& value) {
-      if constexpr (!std::same_as<T, ShortString>) value = c.min;
+    const auto fill = [](const auto& column, auto& value) -> const void* {
+      if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, ShortText>) value.end = value.begin + column.minLength;
+      else if constexpr (!std::same_as<std::remove_cvref_t<decltype(value)>, ShortString>) value = column.min;
       return &value;
     };
     ((pointers[I] = fill(std::get<I>(Table::columns()), std::get<I>(row))), ...);
@@ -62,183 +70,145 @@ TableView<Table> oneRow() {
   return TableView<Table>::check(pointers, 1);
 }
 
-// What the commands need to know about a query.
+/// One column that is being imported. Writes to a temporary file, which `finish` renames.
+template <class C>
+class ColumnWriter {
+  static constexpr bool kText = std::same_as<typename C::Logical, Text>;
 
-template <class Tables, class Params, class Result>
-struct Baseline {
-  const char* name;
-  Result (*run)(const Tables&, const Params&);
+public:
+  ColumnWriter(const std::filesystem::path& dir, const C& column)
+      : column_(column), path_(dir / std::format("{}.bin", column.name)), file_(create(temporary(".tmp"))) {}
+
+  /// Returns whether the value is valid.
+  bool add(std::string_view field) {
+    if constexpr (kText) {
+      if (field.size() < column_.minLength) return false;
+      begins_.push_back(begins_.back() + field.size());
+      write(field.data(), field.size());
+    } else {
+      typename C::Storage value{};
+      if constexpr (std::same_as<typename C::Storage, ShortString>) {
+        value = field; // throws if it is too long
+        if (field.empty()) return false;
+      } else if constexpr (std::same_as<typename C::Logical, Char>) {
+        if (field.size() != 1) return false;
+        value = static_cast<uint8_t>(field[0]);
+        if (value < column_.min || value > column_.max) return false;
+      } else if constexpr (requires { C::Logical::at(0).view(); }) {
+        value = static_cast<typename C::Storage>(typename C::Logical(field).raw); // throws if it is unknown
+      } else {
+        const auto parsed = std::from_chars(field.data(), field.data() + field.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != field.data() + field.size() || value < column_.min || value > column_.max) return false;
+      }
+      write(&value, sizeof value);
+    }
+    return true;
+  }
+
+  void finish() {
+    flush();
+    file_.close();
+    if constexpr (kText) { // the positions come first, and they are known only now
+      const uint64_t header = begins_.size() * sizeof(uint32_t);
+      if (header + begins_.back() > UINT32_MAX) throw std::runtime_error(std::format("{}: more than 4 GiB of text", column_.name));
+      std::ofstream whole = create(temporary(".whole"));
+      for (uint64_t begin : begins_) {
+        const auto position = static_cast<uint32_t>(header + begin);
+        whole.write(reinterpret_cast<const char*>(&position), sizeof position);
+      }
+      if (begins_.back()) whole << std::ifstream(temporary(".tmp"), std::ios::binary).rdbuf();
+      whole.write(std::array<char, kTextPadding>{}.data(), kTextPadding);
+      whole.close();
+      std::filesystem::rename(temporary(".whole"), temporary(".tmp"));
+    }
+    std::filesystem::rename(temporary(".tmp"), path_);
+  }
+
+private:
+  static std::ofstream create(const std::filesystem::path& path) {
+    std::ofstream file;
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.open(path, std::ios::binary);
+    return file;
+  }
+  std::filesystem::path temporary(const char* suffix) const { return path_.string() + suffix; }
+  void write(const void* data, size_t bytes) {
+    buffer_.append(static_cast<const char*>(data), bytes);
+    if (buffer_.size() >= 1 << 20) flush();
+  }
+  void flush() {
+    file_.write(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+    buffer_.clear();
+  }
+  C column_;
+  std::filesystem::path path_;
+  std::ofstream file_;
+  std::string buffer_;
+  std::vector<uint64_t> begins_{0};
 };
 
-/// A query with one pipeline over lineitem. Its result is the pipeline's final state.
-template <class P, class State, void (*kPlan)(Scan<Lineitem, State>, const P&)>
-struct LineitemQuery {
-  using Params = P;
-  using Result = State;
-  using Tables = TableView<Lineitem>;
-  using Files = MappedTable<Lineitem>;
-  using Compiled = Pipeline<Lineitem, State>;
-
-  static Tables oneRowEach() { return oneRow<Lineitem>(); }
-  static uint64_t lineitems(const Tables& t) { return t.rows(); }
-  static Compiled compile(Compiler& compiler, const Tables& t, Strategy s, const Params& q) {
-    return compiler.compile<Lineitem, State>(t.rows(), s, [&](auto scan) { kPlan(scan, q); });
-  }
-  static State execute(const Compiled& pipeline, const Tables& t, WorkerPool& pool) {
-    State state;
-    if (pipeline.run(t, state, pool) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
-    return state;
-  }
-  template <class F>
-  static void forEachPipeline(F&& f) {
-    f.template operator()<Lineitem, State>([](auto scan) { kPlan(scan, {}); });
-  }
-};
-
-struct Q6 : LineitemQuery<Q6Params, Q6State, planQ6> {
-  static constexpr std::string_view kName = "q6";
-  static constexpr auto kReference = q6Reference;
-  static constexpr Baseline<Tables, Params, Result> kBaselines[] = {{"C++ -O2, short-circuit", q6ShortCircuit},
-                                                                    {"C++ -O2, fastest scalar (baseline)", q6Baseline},
-                                                                    {"C++ -O2, fastest NEON (baseline)", q6Neon}};
-  static std::vector<std::string> print(const Result& r) { return {r.result() ? toString(*r.result()) : "NULL"}; }
-
-  /// Every substitution parameter set of the TPC-H specification, plus one that matches nothing.
-  static std::vector<Params> specParams() {
-    std::vector<Params> all;
-    for (int year = 1993; year <= 1997; ++year)
-      for (uint64_t discount = 2; discount <= 9; ++discount)
-        for (uint64_t quantity = 24; quantity <= 25; ++quantity)
-          all.push_back({date(year, 1, 1), date(year + 1, 1, 1), {discount - 1}, {discount + 1}, {quantity}});
-    all.push_back({date(2005, 1, 1), date(2006, 1, 1)});
-    return all;
-  }
-  static std::string describe(const Params& q) { return std::format("{}|{}|{}", q.from.raw, q.discountLo.raw, q.quantity.raw); }
-};
-
-struct Q1 : LineitemQuery<Q1Params, Q1State, planQ1> {
-  static constexpr std::string_view kName = "q1";
-  static constexpr auto kReference = q1Reference;
-  static constexpr Baseline<Tables, Params, Result> kBaselines[] = {{"C++ -O2, same algorithm (baseline)", q1Baseline}};
-  static std::vector<std::string> print(const Result& r) { return resultQ1(r); }
-
-  /// DELTA from 60 to 120 days, plus a date before all orders.
-  static std::vector<Params> specParams() {
-    std::vector<Params> all;
-    for (uint64_t delta = 60; delta <= 120; ++delta) all.push_back({{date(1998, 12, 1).raw - delta}});
-    all.push_back({{0}});
-    return all;
-  }
-  static std::string describe(const Params& q) { return std::to_string(q.to.raw); }
-};
-
-struct Q3 {
-  static constexpr std::string_view kName = "q3";
-  using Params = Q3Params;
-  using Result = Q3Result;
-  using Tables = Q3Tables;
-  using Compiled = Q3Query;
-  struct Files {
-    explicit Files(const std::filesystem::path& dir) : customer(dir), orders(dir), lineitem(dir) {}
-    Tables view() const { return {customer.view(), orders.view(), lineitem.view()}; }
-    MappedTable<Customer> customer;
-    MappedTable<Orders> orders;
-    MappedTable<Lineitem> lineitem;
-  };
-  static constexpr auto kReference = q3Reference;
-  static constexpr Baseline<Tables, Params, Result> kBaselines[] = {{"C++ -O2, same algorithm (baseline)", q3Baseline}};
-
-  static Tables oneRowEach() { return {oneRow<Customer>(), oneRow<Orders>(), oneRow<Lineitem>()}; }
-  static uint64_t lineitems(const Tables& t) { return t.lineitem.rows(); }
-  static Compiled compile(Compiler& compiler, const Tables& t, Strategy s, const Params& q) { return {compiler, t, s, q}; }
-  static Result execute(const Compiled& query, const Tables& t, WorkerPool& pool) { return query.run(t, pool); }
-  template <class F>
-  static void forEachPipeline(F&& f) {
-    f.template operator()<Customer, Q3State>([](auto scan) { planQ3Customer(scan, {}); });
-    f.template operator()<Orders, Q3State>([](auto scan) { planQ3Orders(scan, {}); });
-    f.template operator()<Lineitem, Q3State>([](auto scan) { planQ3Lineitem(scan, {}); });
-  }
-  static std::vector<std::string> print(const Result& r) {
-    std::vector<std::string> lines;
-    for (const Q3Row& row : r)
-      lines.push_back(std::format("{}|{}|{}|{}", row.orderkey.raw, toString(row.revenue), toString(row.orderdate), row.shippriority.raw));
-    return lines;
-  }
-
-  /// Every segment with every day of March 1995, plus a segment that does not exist.
-  static std::vector<Params> specParams() {
-    std::vector<Params> all;
-    for (std::string_view segment : {"AUTOMOBILE", "BUILDING", "FURNITURE", "HOUSEHOLD", "MACHINERY"})
-      for (unsigned day = 1; day <= 31; ++day) all.push_back({segment, date(1995, 3, day)});
-    all.push_back({std::string_view("NONE"), date(1995, 3, 15)});
-    return all;
-  }
-  static std::string describe(const Params& q) { return std::format("{}|{}", q.segment.view(), q.date.raw); }
-};
-
-/// Reads CSV lines, one value per schema column, from stdin into `<dir>/<table>/<column>.bin`.
+/// Reads lines with one value per schema column, separated by '|' and perhaps in quotes, from stdin into
+/// `<dir>/<table>/<column>.bin`.
 template <class Table>
-void importCsv(const std::filesystem::path& root) {
+void importTable(const std::filesystem::path& root) {
   const auto dir = root / Table::kName;
   std::filesystem::create_directories(dir);
-  std::array<std::ofstream, columnCount<Table>> files;
-  const auto path = [&](const auto& c, const char* suffix) { return dir / std::format("{}.bin{}", c.name, suffix); };
-  forEachColumn<Table>([&](const auto& c) {
-    files[c.index].exceptions(std::ios::failbit | std::ios::badbit);
-    files[c.index].open(path(c, ".tmp"), std::ios::binary);
-  });
+  auto writers = std::apply([&](const auto&... c) { return std::tuple{ColumnWriter(dir, c)...}; }, Table::columns());
   std::ios::sync_with_stdio(false);
   uint64_t rows = 0;
   for (std::string line; std::getline(std::cin, line); ++rows) {
-    const char* p = line.data();
-    const char* const end = p + line.size();
-    forEachColumn<Table>([&]<class L, class T>(const Column<Table, L, T>& c) {
-      T value{};
-      const char* next;
-      bool valid;
-      if constexpr (std::same_as<T, ShortString>) {
-        next = std::find(p, end, ',');
-        value = std::string_view(p, next); // throws if it is too long
-        valid = value.length > 0;
-      } else {
-        const auto parsed = std::from_chars(p, end, value);
-        next = parsed.ptr;
-        valid = parsed.ec == std::errc{} && value >= c.min && value <= c.max;
-      }
-      const bool last = c.index + 1 == columnCount<Table>;
-      if (!valid || (last ? next != end : next == end || *next != ','))
-        throw std::runtime_error(std::format("row {}: bad value for {} in '{}'", rows + 1, c.name, line));
-      p = last ? next : next + 1;
-      files[c.index].write(reinterpret_cast<const char*>(&value), sizeof value);
-    });
+    std::string_view rest = line;
+    bool more = true;
+    const auto add = [&](auto& writer) {
+      const bool quoted = rest.starts_with('"');
+      if (quoted) rest.remove_prefix(1);
+      const size_t end = rest.find(quoted ? '"' : '|');
+      bool ok = more && (!quoted || end != rest.npos) && writer.add(rest.substr(0, end));
+      rest = end == rest.npos ? std::string_view() : rest.substr(end + quoted);
+      more = rest.starts_with('|');
+      ok &= more || rest.empty();
+      if (more) rest.remove_prefix(1);
+      if (!ok) throw std::runtime_error(std::format("row {}: bad value in '{}'", rows + 1, line));
+    };
+    std::apply([&](auto&... w) { (add(w), ...); }, writers);
+    if (more) throw std::runtime_error(std::format("row {}: too many values in '{}'", rows + 1, line));
   }
   if (!rows) throw std::runtime_error("no input rows");
-  forEachColumn<Table>([&](const auto& c) {
-    files[c.index].close();
-    std::filesystem::rename(path(c, ".tmp"), path(c, ""));
-  });
+  std::apply([](auto&... w) { (w.finish(), ...); }, writers);
   std::println("imported {} rows into {}", rows, dir.string());
 }
 
-/// Prints the result for every parameter set of the specification, to compare with DuckDB. All
-/// strategies, with one and with several workers, and the C++ reference have to agree.
-template <class Q>
-void sweep(const typename Q::Tables& tables) {
-  const auto params = Q::specParams();
-  std::vector<std::string> output(params.size());
+template <class... Tables>
+bool importAnyOf(std::string_view table, const std::filesystem::path& dir) {
+  return ((table == Tables::kName && (importTable<Tables>(dir), true)) || ...);
+}
+
+/// Prints the query in SQL with every parameter set, as input for the DuckDB shell.
+void printSql(const Query& query) {
+  for (size_t set = 0; set < query.parameterSets; ++set) std::println(".print set {}{};", set, query.sql(set));
+}
+
+/// Prints the result for every parameter set, to compare with DuckDB. All strategies, with one and with
+/// several workers, and the C++ reference if there is one have to agree.
+void sweep(const Query& query, const Tpch& tables) {
+  std::vector<std::string> output(query.parameterSets);
   std::atomic<size_t> next = 0;
   WorkerPool pool; // whoever finds it busy works alone
   const auto work = [&] {
     Compiler compiler;
-    for (size_t i; (i = next++) < params.size();) {
-      const auto want = Q::kReference(tables, params[i]);
+    for (size_t set; (set = next++) < query.parameterSets;) {
+      std::optional<Lines> want;
+      if (query.reference) want = query.reference(tables, set);
       for (Strategy s : kStrategies) {
-        const auto compiled = Q::compile(compiler, tables, s, params[i]);
-        for (WorkerPool* p : {&WorkerPool::serial(), &pool})
-          if (Q::execute(compiled, tables, *p) != want)
-            throw std::runtime_error(std::format("{}: strategy {} and the C++ reference disagree", Q::describe(params[i]), name(s)));
+        const auto compiled = query.compile(compiler, tables, s, set);
+        for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+          Lines got = compiled->run(*p);
+          if (!want) want = std::move(got);
+          else if (got != *want) throw std::runtime_error(std::format("set {}: strategy {} has another result", set, name(s)));
+        }
       }
-      for (const std::string& line : Q::print(want)) output[i] += std::format("{}|{}\n", Q::describe(params[i]), line);
+      output[set] = std::format("set {}\n", set);
+      for (const std::string& line : *want) output[set] += line + '\n';
     }
   };
   std::array<std::future<void>, 4> workers;
@@ -248,103 +218,146 @@ void sweep(const typename Q::Tables& tables) {
 }
 
 /// Prints the IR and the machine code of all pipelines as an assembler source file.
-template <class Q>
-void dump(Strategy strategy) {
-  constexpr uint64_t kRows = 6'001'215;
+void dump(const Query& query, Strategy strategy) {
+  // Tables of scale factor 1 without their columns, which is enough to compile.
+  const auto empty = []<class Table>(TableView<Table>& table, uint64_t rows) { table = TableView<Table>::check({}, rows); };
+  Tpch tables;
+  empty(tables.region, 5);
+  empty(tables.nation, 25);
+  empty(tables.supplier, 10'000);
+  empty(tables.customer, 150'000);
+  empty(tables.part, 200'000);
+  empty(tables.partsupp, 800'000);
+  empty(tables.orders, 1'500'000);
+  empty(tables.lineitem, 6'001'215);
   Compiler compiler;
-  Q::forEachPipeline([&]<class Table, class State>(auto plan) {
-    ir::Function fn(std::pmr::get_default_resource(), kRows);
-    plan(Scan<Table, State>(&fn));
+  int pipelines = 0;
+  compiler.onCompile = [&](const char* table, const ir::Function& fn) {
     std::string text = fn.dump();
     for (size_t at = 0; (at = text.find('\n', at)) != text.npos && ++at < text.size();) text.insert(at, "// ");
-    std::print("// {}, pipeline over {}, strategy {}\n// {}", Q::kName, Table::kName, name(strategy), text);
-    const auto pipeline = compiler.compile<Table, State>(kRows, strategy, plan);
+    std::print("// {}, pipeline {} over {}, strategy {}\n// {}", query.name, ++pipelines, table, name(strategy), text);
     const auto code = compiler.lastCode();
-    std::println("{}:", Table::kName);
+    std::println("{}_{}:", table, pipelines);
     for (size_t i = 0; i < code.size(); ++i) {
-      if (i && i == compiler.lastEntry()) std::println("{}_entry:", Table::kName);
+      if (i && i == compiler.lastEntry()) std::println("{}_{}_entry:", table, pipelines);
       std::println(".long {:#010x}", code[i]);
     }
-  });
+  };
+  query.compile(compiler, tables, strategy, 0);
 }
 
 /// First compilation of this process, from the plan to the end of a run over one row. Prints nanoseconds.
-template <class Q>
-void cold() {
-  const auto tables = Q::oneRowEach();
+void cold(const Query& query) {
+  const Tpch tables{oneRow<Region>(), oneRow<Nation>(), oneRow<Supplier>(), oneRow<Customer>(),
+                    oneRow<Part>(), oneRow<Partsupp>(), oneRow<Orders>(), oneRow<Lineitem>()};
   const uint64_t start = nowNs();
   Compiler compiler;
-  Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables, WorkerPool::serial());
+  query.compile(compiler, tables, Strategy::VectorFilter, 0)->run(WorkerPool::serial());
   std::println("{}", nowNs() - start);
 }
 
-template <class Q>
-void bench(const typename Q::Tables& tables, int repeats) {
-  using Result = typename Q::Result;
+/// Compiles the query again and again and returns the times in ns.
+std::vector<uint64_t> compileTimes(const Query& query, Compiler& compiler, const Tpch& tables, Strategy strategy, int repeats) {
+  std::vector<uint64_t> times;
+  for (int i = 0; i < repeats; ++i) {
+    const uint64_t start = nowNs();
+    const auto compiled = query.compile(compiler, tables, strategy, 0);
+    times.push_back(nowNs() - start);
+  }
+  return times;
+}
+
+void bench(const Query& query, const Tpch& tables, int repeats) {
   Compiler compiler;
   std::println("compile with a warm context, 10000 runs (us)   P50     P99");
   for (Strategy s : kStrategies) {
-    std::vector<uint64_t> times;
-    for (int i = 0; i < 10'000; ++i) {
-      const uint64_t start = nowNs();
-      const auto compiled = Q::compile(compiler, tables, s, {});
-      times.push_back(nowNs() - start);
-    }
+    auto times = compileTimes(query, compiler, tables, s, 10'000);
     std::println("  {:42} {:5.2f}   {:5.2f}", name(s), percentile(times, .5) / 1e3, percentile(times, .99) / 1e3);
   }
 
-  const Result expected = Q::kReference(tables, {});
-  const auto rows = static_cast<double>(Q::lineitems(tables));
-  std::println("\nexecute, {} lineitems, {} runs (ms)       min   median   ns/lineitem", Q::lineitems(tables), repeats);
   struct Variant {
     std::string name;
-    std::function<Result()> run;
+    std::function<Lines()> run;
     std::vector<uint64_t> times = {};
   };
   std::vector<Variant> variants;
-  for (const auto& b : Q::kBaselines) variants.emplace_back(b.name, [&] { return b.run(tables, {}); });
-  std::vector<typename Q::Compiled> compiled;
-  for (Strategy s : kStrategies) compiled.push_back(Q::compile(compiler, tables, s, {}));
+  for (const Baseline& b : query.baselines) variants.emplace_back(b.name, [&] { return b.run(tables); });
+  std::vector<std::unique_ptr<CompiledQuery>> compiled;
+  for (Strategy s : kStrategies) compiled.push_back(query.compile(compiler, tables, s, 0));
   for (size_t i = 0; i < compiled.size(); ++i)
-    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return Q::execute(compiled[i], tables, WorkerPool::serial()); });
+    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return compiled[i]->run(WorkerPool::serial()); });
+  const Lines expected = query.reference ? query.reference(tables, 0) : compiled[0]->run(WorkerPool::serial());
+  const uint64_t rows = tables.lineitem.rows(); // most queries read it
+  std::println("\nexecute, {} lineitems, {} runs (ms)       min   median   ns/lineitem", rows, repeats);
   for (int i = 0; i < repeats; ++i) { // take turns, so that other load on the machine hits all of them
     for (Variant& v : variants) {
       const uint64_t start = nowNs();
-      const Result got = v.run();
+      const Lines got = v.run();
       v.times.push_back(nowNs() - start);
       if (got != expected) throw std::runtime_error(std::format("{}: wrong result", v.name));
     }
   }
   for (Variant& v : variants) {
     const double median = percentile(v.times, .5), best = static_cast<double>(v.times.front());
-    std::println("  {:36} {:7.2f}  {:7.2f}  {:7.2f}", v.name, best / 1e6, median / 1e6, best / rows);
+    std::print("  {:36} {:7.2f}  {:7.2f}", v.name, best / 1e6, median / 1e6);
+    if (rows) std::print("  {:7.2f}", best / static_cast<double>(rows));
+    std::println("");
   }
 }
 
+using StrategyTimes = std::array<double, kStrategies.size()>;
+
+/// The median time of every strategy, in ms.
+StrategyTimes medianTimes(std::span<const std::unique_ptr<CompiledQuery>> compiled, WorkerPool& pool, int repeats) {
+  std::array<std::vector<uint64_t>, kStrategies.size()> times;
+  const Lines expected = compiled[0]->run(pool);
+  for (int i = 0; i < repeats; ++i) {
+    for (size_t s = 0; s < compiled.size(); ++s) {
+      const uint64_t start = nowNs();
+      const Lines got = compiled[s]->run(pool);
+      times[s].push_back(nowNs() - start);
+      if (got != expected) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
+    }
+  }
+  StrategyTimes medians;
+  std::ranges::transform(times, medians.begin(), [](auto& t) { return percentile(t, .5) / 1e6; });
+  return medians;
+}
+
 /// Times every strategy with 1, 2, 4, ... workers, up to one per core, and prints the median in ms.
-template <class Q>
-void scaling(const typename Q::Tables& tables, int repeats) {
+void scaling(const Query& query, const Tpch& tables, int repeats) {
   Compiler compiler;
-  std::vector<typename Q::Compiled> compiled;
-  for (Strategy s : kStrategies) compiled.push_back(Q::compile(compiler, tables, s, {}));
-  const auto expected = Q::kReference(tables, {});
+  std::vector<std::unique_ptr<CompiledQuery>> compiled;
+  for (Strategy s : kStrategies) compiled.push_back(query.compile(compiler, tables, s, 0));
   const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
   std::println("median of {} runs (ms)\nworkers        A        B       B'        C", repeats);
   for (unsigned workers = 1;; workers = std::min(2 * workers, cores)) {
     WorkerPool pool(workers);
-    std::array<std::vector<uint64_t>, kStrategies.size()> times;
-    for (int i = 0; i < repeats; ++i) {
-      for (size_t s = 0; s < compiled.size(); ++s) {
-        const uint64_t start = nowNs();
-        const auto got = Q::execute(compiled[s], tables, pool);
-        times[s].push_back(nowNs() - start);
-        if (got != expected) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
-      }
-    }
     std::print("{:7}", workers);
-    for (auto& t : times) std::print("  {:7.2f}", percentile(t, .5) / 1e6);
+    for (double ms : medianTimes(compiled, pool, repeats)) std::print("  {:7.2f}", ms);
     std::println("");
     if (workers == cores) break;
+  }
+}
+
+/// Times all queries with every strategy, with one worker and with one per core.
+void benchAll(const std::filesystem::path& dir, int repeats) {
+  TpchColumns columns;
+  for (const Query& query : tpchQueries()) columns |= query.columns;
+  const TpchFiles files(dir, columns);
+  const Tpch tables = files.view();
+  WorkerPool pool;
+  std::println("       compile  execute, median of {} runs (ms)\n          (us)   with 1 worker                          with {} workers\n"
+               "query        C        A        B       B'        C        A        B       B'        C", repeats, pool.size());
+  for (const Query& query : tpchQueries()) {
+    Compiler compiler;
+    auto compiling = compileTimes(query, compiler, tables, Strategy::VectorFilter, 1000);
+    std::print("{:5}  {:7.2f}", query.name, percentile(compiling, .5) / 1e3);
+    std::vector<std::unique_ptr<CompiledQuery>> compiled;
+    for (Strategy s : kStrategies) compiled.push_back(query.compile(compiler, tables, s, 0));
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool})
+      for (double ms : medianTimes(compiled, *p, repeats)) std::print("  {:7.2f}", ms);
+    std::println("");
   }
 }
 
@@ -381,14 +394,15 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
       q.to = shipdateQuantile(table, date);
       const Q6State want = q6Reference(table, q);
       std::vector<Pipeline<Lineitem, Q6State>> pipelines;
-      for (Strategy s : kStrategies) pipelines.push_back(Q6::compile(compiler, table, s, q));
+      for (Strategy s : kStrategies) pipelines.push_back(compiler.compile<Lineitem, Q6State>(table.rows(), s, [&](auto scan) { planQ6(scan, q); }));
       std::vector<uint64_t> best(pipelines.size(), ~0ull);
       for (int i = 0; i < repeats; ++i) {
         for (size_t s = 0; s < pipelines.size(); ++s) {
           const uint64_t start = nowNs();
-          const Q6State got = Q6::execute(pipelines[s], table, WorkerPool::serial());
+          Q6State got;
+          const Status status = pipelines[s].run(table, got);
           best[s] = std::min(best[s], nowNs() - start);
-          if (got != want) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
+          if (status != Status::Ok || got != want) throw std::runtime_error(std::format("strategy {}: wrong result", name(kStrategies[s])));
         }
       }
       std::print("{},{:.4f}", predicates, static_cast<double>(want.rows.raw) / static_cast<double>(table.rows()));
@@ -399,33 +413,34 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
 }
 
 int usage() {
-  std::println(stderr, "usage: umbrette import <table> <dir>          read CSV from stdin (see scripts/gen_tpch.sh)\n"
-                       "       umbrette run <query> <dir>             run q1, q3 or q6 with generated code\n"
-                       "       umbrette sweep <query> <dir>           run it with every TPC-H parameter set\n"
+  std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
+                       "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
+                       "       umbrette sweep <query> <dir>           run it with every parameter set\n"
+                       "       umbrette sql <query>                   print the same in SQL (see scripts/check.sh)\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time the first compilation of the process, in ns\n"
                        "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
+                       "       umbrette tpch <dir> [runs]             measure all queries\n"
                        "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows");
   return 2;
 }
 
-template <class Q>
-int command(std::string_view verb, const std::vector<std::string>& args) {
+int command(std::string_view verb, const Query& query, const std::vector<std::string>& args) {
   const auto number = [&](size_t i, int otherwise) { return args.size() > i ? std::stoi(args[i]) : otherwise; };
-  if (verb == "cold") return cold<Q>(), 0;
-  if (verb == "dump") return dump<Q>(kStrategies.at(static_cast<size_t>(number(2, 0)))), 0;
+  if (verb == "sql") return printSql(query), 0;
+  if (verb == "cold") return cold(query), 0;
+  if (verb == "dump") return dump(query, kStrategies.at(static_cast<size_t>(number(2, 0)))), 0;
   if (args.size() < 3) return usage();
-  const typename Q::Files files(args[2]);
-  const typename Q::Tables tables = files.view();
-  if (verb == "sweep") return sweep<Q>(tables), 0;
-  if (verb == "scaling") return scaling<Q>(tables, std::max(1, number(3, 31))), 0;
-  if (verb == "bench") return bench<Q>(tables, std::max(1, number(3, 31))), 0;
+  const TpchFiles files(args[2], query.columns);
+  const Tpch tables = files.view();
+  if (verb == "sweep") return sweep(query, tables), 0;
+  if (verb == "scaling") return scaling(query, tables, std::max(1, number(3, 31))), 0;
+  if (verb == "bench") return bench(query, tables, std::max(1, number(3, 31))), 0;
   if (verb != "run") return usage();
   Compiler compiler;
   WorkerPool pool;
-  for (const std::string& line : Q::print(Q::execute(Q::compile(compiler, tables, Strategy::VectorFilter, {}), tables, pool)))
-    std::println("{}", line);
+  for (const std::string& line : query.compile(compiler, tables, Strategy::VectorFilter, 0)->run(pool)) std::println("{}", line);
   return 0;
 }
 
@@ -435,19 +450,13 @@ int main(int argc, char** argv) try {
   const std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 2) return usage();
   preferPerformanceCores();
-  if (args[0] == "import" && args.size() == 3) {
-    if (args[1] == Customer::kName) return importCsv<Customer>(args[2]), 0;
-    if (args[1] == Orders::kName) return importCsv<Orders>(args[2]), 0;
-    if (args[1] == Lineitem::kName) return importCsv<Lineitem>(args[2]), 0;
-    return usage();
-  }
-  if (args[0] == "selectivity") {
-    const MappedTable<Lineitem> table(args[1]);
-    return selectivity(table.view(), args.size() > 2 ? std::max(1, std::stoi(args[2])) : 31), 0;
-  }
-  if (args[1] == Q1::kName) return command<Q1>(args[0], args);
-  if (args[1] == Q3::kName) return command<Q3>(args[0], args);
-  if (args[1] == Q6::kName) return command<Q6>(args[0], args);
+  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity") ? std::max(1, std::stoi(args[2])) : 31;
+  if (args[0] == "import" && args.size() == 3)
+    return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
+  if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
+  if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
+  for (const Query& query : tpchQueries())
+    if (query.name == args[1]) return command(args[0], query, args);
   return usage();
 } catch (const std::exception& e) {
   std::println(stderr, "umbrette: {}", e.what());

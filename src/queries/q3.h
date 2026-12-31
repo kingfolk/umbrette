@@ -12,19 +12,13 @@
 #include <string>
 #include <vector>
 
-#include "umb/codegen.h"
+#include "queries/program.h"
 
 namespace umb {
 
 struct Q3Params {
   ShortString segment{"BUILDING"};
   Date date = umb::date(1995, 3, 15);
-};
-
-struct Q3Tables {
-  TableView<Customer> customer;
-  TableView<Orders> orders;
-  TableView<Lineitem> lineitem;
 };
 
 struct Q3Row {
@@ -56,26 +50,12 @@ struct Q3State {
   HashTable<OrderEntry> orders;
 };
 
-void planQ3Customer(Scan<Customer, Q3State> scan, const Q3Params& params);
-void planQ3Orders(Scan<Orders, Q3State> scan, const Q3Params& params);
-void planQ3Lineitem(Scan<Lineitem, Q3State> scan, const Q3Params& params);
-
-/// All pipelines of the query, compiled for tables of the given sizes.
-class Q3Query {
-public:
-  Q3Query(Compiler& compiler, const Q3Tables& tables, Strategy strategy, const Q3Params& params);
-  Q3Result run(const Q3Tables& tables, WorkerPool& pool = WorkerPool::serial()) const;
-
-private:
-  Pipeline<Customer, Q3State> customer_;
-  Pipeline<Orders, Q3State> orders_;
-  Pipeline<Lineitem, Q3State> lineitem_;
-};
+void planQ3(Program<Q3State>& program, const Tpch& tables, const Q3Params& params);
 
 /// The ten rows with the highest revenue; ties go to the earlier date, then to the smaller key.
 Q3Result topQ3(const Q3State& state, WorkerPool& pool = WorkerPool::serial());
 
-Q3Result q3Reference(const Q3Tables& tables, const Q3Params& params); // std::unordered_map, 128-bit sums
-Q3Result q3Baseline(const Q3Tables& tables, const Q3Params& params);  // the generated algorithm written in C++
+Q3Result q3Reference(const Tpch& tables, const Q3Params& params); // std::unordered_map, 128-bit sums
+Q3Result q3Baseline(const Tpch& tables, const Q3Params& params);  // the generated algorithm written in C++
 
 } // namespace umb

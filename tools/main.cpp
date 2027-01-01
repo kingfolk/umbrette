@@ -17,6 +17,7 @@
 #include "queries/program.h"
 #include "queries/q6.h"
 #include "queries/tiny.h"
+#include "sql/sql.h"
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -436,11 +437,83 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
   }
 }
 
+/// Calls f(statement) for each statement in the text, and prints what follows .print as the DuckDB shell does.
+template <class F>
+void forEachStatement(std::string_view text, F&& f) {
+  constexpr std::string_view kPrint = ".print ";
+  for (;;) {
+    text.remove_prefix(std::min(text.find_first_not_of(" \n\r\t;"), text.size()));
+    if (text.empty()) return;
+    if (text.starts_with(kPrint)) {
+      const size_t end = std::min(text.find('\n'), text.size());
+      std::println("{}", text.substr(kPrint.size(), end - kPrint.size()));
+      text.remove_prefix(end);
+      continue;
+    }
+    f(sql::takeStatement(text));
+  }
+}
+
+/// Runs queries and prints their results.
+void runSql(const Catalog& catalog, std::string_view text, bool timed) {
+  Compiler compiler;
+  WorkerPool pool;
+  forEachStatement(text, [&](std::string_view statement) {
+    sql::Timings times;
+    const sql::CompiledSql query(compiler, catalog, statement, {}, &times);
+    const uint64_t start = nowNs();
+    const Result result = query.run(pool);
+    const uint64_t ran = nowNs() - start;
+    for (const std::string& line : printResult(result, pool)) std::println("{}", line);
+    const auto us = [](uint64_t ns) { return static_cast<double>(ns) / 1e3; };
+    if (timed)
+      std::println(stderr, "parse {:.1f}, bind {:.1f}, plan {:.1f}, compile {:.1f}, run {:.1f} us", us(times.parse), us(times.bind), us(times.plan), us(times.compile), us(ran));
+  });
+}
+
+/// Runs queries in all ways that there are, which have to agree, and prints their results once.
+void checkSql(const Catalog& catalog, std::string_view text) {
+  Compiler compiler;
+  WorkerPool pool;
+  forEachStatement(text, [&](std::string_view statement) {
+    std::optional<Lines> want;
+    const auto check = [&](const sql::Options& options, const std::string& what) {
+      const sql::CompiledSql query(compiler, catalog, statement, options);
+      for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+        Lines got = printResult(query.run(*p), *p);
+        if (!want) want = std::move(got);
+        else if (got != *want) throw std::runtime_error(std::format("with {} and {} workers there is another result for\n{}", what, p->size(), statement));
+      }
+    };
+    for (Strategy s : kStrategies) check({.strategy = s}, std::format("strategy {}", name(s)));
+    check({.planner = {.searchOrder = false}}, "joins as they are written");
+    check({.planner = {.fuse = false}}, "groups outside of joins");
+    check({.planner = {.arrays = false}}, "groups in hash tables");
+    for (const std::string& line : *want) std::println("{}", line);
+  });
+}
+
+void explainSql(const Catalog& catalog, std::string_view text) {
+  Compiler compiler;
+  forEachStatement(text, [&](std::string_view statement) {
+    std::string plan;
+    std::vector<std::string> notes;
+    const sql::CompiledSql query(compiler, catalog, statement, {.planner = {.notes = &notes}, .explanation = &plan});
+    for (const std::string& n : notes) std::println("{}", n);
+    std::println("{}", plan);
+  });
+}
+
+std::string readAll(std::istream& in) { return {std::istreambuf_iterator<char>(in), {}}; }
+
 int usage() {
   std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
                        "       umbrette sweep <query> <dir>           run it with every parameter set\n"
                        "       umbrette sql <query>                   print the same in SQL (see scripts/check.sh)\n"
+                       "       umbrette query <dir> [sql]             run queries in SQL, from here or from stdin\n"
+                       "       umbrette check <dir> [sql]             run them in all ways, which have to agree\n"
+                       "       umbrette explain <dir> [sql]           print the plans\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
@@ -482,6 +555,14 @@ int main(int argc, char** argv) try {
   const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity") ? std::max(1, std::stoi(args[2])) : 31;
   if (args[0] == "import" && args.size() == 3)
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
+  if (args[0] == "query" || args[0] == "check" || args[0] == "explain") {
+    const Catalog catalog(args[1]);
+    const std::string text = args.size() > 2 ? args[2] : readAll(std::cin);
+    if (args[0] == "query") runSql(catalog, text, args.size() > 2);
+    if (args[0] == "check") checkSql(catalog, text);
+    if (args[0] == "explain") explainSql(catalog, text);
+    return 0;
+  }
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
   for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()})

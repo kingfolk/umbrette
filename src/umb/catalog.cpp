@@ -405,11 +405,25 @@ uint64_t Table::nextVersion() {
 }
 
 Table::Table(std::string name, uint64_t rows, std::vector<ColumnSource> columns, std::vector<std::vector<uint32_t>> uniques)
-    : name_(std::move(name)), rows_(rows), columns_(std::make_unique<Column[]>(columns.size())), uniques_([&] {
+    : name_(std::move(name)), rows_(rows), uniques_([&] {
         for (uint32_t i = 0; i < columns.size(); ++i)
           if (columns[i].schema.unique && !columns[i].schema.nullable) uniques.push_back({i});
         return std::move(uniques);
       }()) {
+  const auto given = static_cast<uint32_t>(columns.size());
+  const auto addNumbers = [&](bool nullable, std::function<LoadedColumn()> load) {
+    columns.push_back({.name = "", .schema = {.name = "", .type = {.kind = Kind::Enum}, .bytes = sizeof(uint32_t), .min = 0, .max = 0, .base = nullable ? -1 : 0, .nullable = nullable}, .load = std::move(load)});
+  };
+  ranked_.resize(given);
+  for (uint32_t i = 0; i < given; ++i) {
+    if (columns[i].schema.type.kind != Kind::Text) continue;
+    const auto column = ranked_[i] = static_cast<uint32_t>(columns.size());
+    addNumbers(columns[i].schema.nullable, [this, i, column] { return number(i, column, std::identity()); });
+  }
+  firstPart_ = static_cast<uint32_t>(columns.size());
+  const bool hasTexts = firstPart_ > given;
+  for (uint32_t i = 0; hasTexts && i < kMaxParts; ++i) addNumbers(false, {}); // for `part`
+  columns_ = std::make_unique<Column[]>(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     columns_[i].source = std::move(columns[i]);
     schemas_.push_back(columns_[i].source.schema);
@@ -438,6 +452,58 @@ const void* Table::load(uint32_t i) const {
     if (s.type.kind == Kind::Enum) s.type.names = c.loaded.names;
   });
   return c.loaded.data;
+}
+
+template <class F>
+LoadedColumn Table::number(uint32_t text, uint32_t into, F&& f) const {
+  const auto* begins = static_cast<const uint32_t*>(load(text));
+  const ColumnSchema& schema = schemas_[text];
+  const auto* valid = schema.nullable ? static_cast<const uint8_t*>(load(schema.validity)) : nullptr;
+  const auto at = [&](uint64_t row) { return f(std::string_view(reinterpret_cast<const char*>(begins) + begins[row], begins[row + 1] - begins[row])); };
+  // Most comparisons end within the first eight characters, which are at hand.
+  struct Entry {
+    uint64_t prefix;
+    uint32_t row;
+  };
+  std::vector<Entry> order;
+  order.reserve(rows_);
+  for (uint64_t row = 0; row < rows_; ++row) {
+    if (valid && !valid[row]) continue;
+    const std::string_view s = at(row);
+    uint64_t prefix = 0;
+    std::memcpy(&prefix, s.data(), std::min<size_t>(s.size(), sizeof(prefix)));
+    order.push_back({std::byteswap(prefix), static_cast<uint32_t>(row)});
+  }
+  std::ranges::sort(order, [&](const Entry& a, const Entry& b) { return a.prefix != b.prefix ? a.prefix < b.prefix : at(a.row) < at(b.row); });
+  std::vector<std::byte> codes(rows_ * sizeof(uint32_t));
+  std::vector<std::string> names;
+  for (const Entry& e : order) {
+    if (names.empty() || names.back() != at(e.row)) names.emplace_back(at(e.row));
+    const auto code = static_cast<uint32_t>(names.size() - 1 + schema.nullable);
+    std::memcpy(codes.data() + uint64_t{e.row} * sizeof(code), &code, sizeof(code));
+  }
+  return loadValues(columns_[text].source.name, schemas_[into], rows_, blockOf(std::move(codes)), std::make_shared<Strings>(std::move(names)));
+}
+
+uint32_t Table::part(uint32_t text, uint32_t from, uint32_t length) const {
+  const std::scoped_lock lock(partsMutex_);
+  const Part part{text, from, length};
+  const auto known = std::ranges::find(parts_, part);
+  const uint32_t column = firstPart_ + static_cast<uint32_t>(known - parts_.begin());
+  if (known != parts_.end()) return column;
+  if (parts_.size() == kMaxParts) throw std::runtime_error(std::format("table {}: too many parts of strings", name_));
+  const bool nullable = schemas_[text].nullable;
+  schemas_[column].base = nullable ? -1 : 0, schemas_[column].nullable = nullable;
+  columns_[column].source.load = [this, text, column, from, length] {
+    return number(text, column, [&](std::string_view s) {
+      for (char c : s)
+        if (c & 0x80) throw std::runtime_error(std::format("column {}: parts of strings are only supported for ASCII", columns_[text].source.name));
+      return s.substr(std::min<size_t>(from, s.size()), length);
+    });
+  };
+  load(column);
+  parts_.push_back(part);
+  return column;
 }
 
 uint64_t Table::distinct(uint32_t column) const {

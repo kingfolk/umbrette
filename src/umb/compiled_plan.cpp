@@ -386,6 +386,7 @@ private:
     if (const auto* join = std::get_if<GroupJoin>(&node(sink))) {
       if (use(*build, Access::Update, join->keys.count).duplicates == Duplicates::Keep) fail("needs a table with one entry for a key");
       p.rowsOut = pipeOf(*build).rowsOut;
+      uses.push_back({number, Access::Write}); // the same entries as rows
     } else {
       uses.push_back({number, Access::Write});
       if (asSingle(node(sink))) p.rowsOut = 1;
@@ -504,12 +505,12 @@ private:
           case UnaryOp::Not: expect(x.type.kind == Type::Kind::Bool), info.lo = 1 - x.hi, info.hi = 1 - x.lo; break;
           case UnaryOp::IsNull: isCondition(), info.nullable = false; break;
           case UnaryOp::ToDouble:
-            expect(x.type.kind == Type::Kind::Decimal);
+            expect(isWholeOrDecimal(x.type));
             isDouble(info);
             break;
           case UnaryOp::Rescale:
-            expect(x.type.kind == Type::Kind::Decimal && x.type.scale + u.amount <= 18 && u.amount <= 18);
-            info.type.scale = static_cast<uint8_t>(x.type.scale + u.amount);
+            expect(isWholeOrDecimal(x.type) && x.type.scale + u.amount <= 18 && u.amount <= 18);
+            info.type = {.kind = Type::Kind::Decimal, .scale = static_cast<uint8_t>(x.type.scale + u.amount)};
             info.lo = multiply(x.lo, powerOfTen(u.amount)), info.hi = multiply(x.hi, powerOfTen(u.amount));
             limit(info);
             break;
@@ -557,6 +558,7 @@ private:
     close(info, depth);
   }
 
+  static bool isWholeOrDecimal(const Type& t) { return t.kind == Type::Kind::Decimal || t.kind == Type::Kind::Count; }
   static void isDouble(Info& info) { info.type = typeOf<double>(), info.lo = 0, info.hi = UINT64_MAX; }
   /// Numbers outside of 64 bits end the query, so no value has them.
   static void limit(Info& info) {
@@ -860,19 +862,23 @@ private:
   // ---- Layouts ------------------------------------------------------------------------------------
 
   void layOut() {
+    bool arrays = false;
     for (Pipe& p : pipes_) {
       at_ = p.sink;
       match(node(p.sink), Overloaded{[&](const HashBuild& build) UMB_INLINE { layOutEntry(p, build); },
                                      [&](const Collect&) UMB_INLINE { layOutRows(p); },
                                      [&](const Aggregate& a) UMB_INLINE {
                                        if (!a.keys.count) layOutStates(p, result_.layout_);
-                                       else if (a.grouping == Grouping::Array) layOutGroups(p);
+                                       else if (a.grouping == Grouping::Array) arrays = true;
                                        else layOutRows(p);
                                      },
                                      [](const auto&) UMB_INLINE {}});
     }
     for (Pipe& p : pipes_)
       if (p.scalar && std::holds_alternative<Collect>(node(p.sink))) p.single = result_.layout_.addBlock(p.rowBytes);
+    if (arrays) // behind all others, which code reaches by their offsets
+      for (Pipe& p : pipes_)
+        if (at_ = p.sink, asArray(node(p.sink))) layOutGroups(p);
     result_.layout_.freeze();
     for (Pipe& p : pipes_) p.fields = fieldsOf(p);
     planReleases();
@@ -1581,6 +1587,7 @@ private:
             return {.ir = toDouble(withSign(n), x.type.scale), .valid = n.valid};
           }
           case UnaryOp::Rescale: {
+            if (!u.amount) return valueOf(u.a);
             Info factor;
             factor.lo = factor.hi = powerOfTen(u.amount);
             return compute(BinaryOp::Mul, valueOf(u.a), x, {.ir = fn_->constant(static_cast<uint64_t>(factor.lo))}, factor, info);

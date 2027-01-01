@@ -69,8 +69,8 @@ struct Binary {
 enum class UnaryOp : uint8_t {
   Not,
   IsNull,
-  ToDouble, // of a decimal
-  Rescale,  // a decimal with `amount` more digits behind the point
+  ToDouble, // of a decimal or a count
+  Rescale,  // a decimal with `amount` more digits behind the point, or a count as a decimal
   Year,     // of a date, as a decimal
 };
 struct Unary {

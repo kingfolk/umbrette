@@ -67,6 +67,13 @@ public:
   /// Also those without a name, which belong to other columns.
   uint32_t columns() const { return static_cast<uint32_t>(schemas_.size()); }
   std::optional<uint32_t> find(std::string_view column) const;
+  /// For a column of texts: another one without a name, with the positions of these texts in a dictionary of all of them.
+  /// Those can be compared and grouped. It is made when somebody loads it, which takes time.
+  uint32_t ranked(uint32_t text) const { return ranked_[text]; }
+  /// A column of texts again, but without a name and with only `length` characters from position `from` on, counted from
+  /// 0. They are in a dictionary. The first call makes it, which takes time. Throws std::runtime_error if that is not
+  /// possible, also if there are too many such columns already.
+  uint32_t part(uint32_t text, uint32_t from, uint32_t length) const;
   std::span<const std::vector<uint32_t>> uniques() const { return uniques_; }
 
   /// The column as it is in memory. Loads it if nobody has needed it before, also while other threads do so. Throws
@@ -82,11 +89,23 @@ private:
     LoadedColumn loaded;
   };
   static uint64_t nextVersion();
+  /// Positions of the texts that f makes of those in a column, in a dictionary of all of them.
+  template <class F>
+  LoadedColumn number(uint32_t text, uint32_t into, F&& f) const;
 
   const std::string name_;
   const uint64_t rows_;
   const uint64_t version_ = nextVersion();
-  const std::unique_ptr<Column[]> columns_;
+  std::unique_ptr<Column[]> columns_;
+  std::vector<uint32_t> ranked_; // for each column
+  static constexpr uint32_t kMaxParts = 16;
+  struct Part {
+    uint32_t text, from, length;
+    bool operator==(const Part&) const = default;
+  };
+  uint32_t firstPart_ = 0; // the column of parts_[0]
+  mutable std::mutex partsMutex_;
+  mutable std::vector<Part> parts_;
   mutable std::vector<ColumnSchema> schemas_;
   TableSchema schema_;
   const std::vector<std::vector<uint32_t>> uniques_;
@@ -98,6 +117,7 @@ public:
   explicit PinnedTable(std::shared_ptr<const Table> table) : table_(std::move(table)), columns_(table_->columns()) {}
   const std::shared_ptr<const Table>& table() const { return table_; }
   const ColumnSchema& need(uint32_t column);
+  bool has(uint32_t column) const { return columns_[column]; }
   TableData data() const { return {columns_.data(), table_->rows(), &table_->schema()}; }
 
 private:

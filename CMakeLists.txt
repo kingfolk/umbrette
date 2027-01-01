@@ -23,6 +23,12 @@ FetchContent_Declare(asmjit
 FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
+  src/sql/binder.cpp
+  src/sql/expressions.cpp
+  src/sql/keys.cpp
+  src/sql/parser.cpp
+  src/sql/planner.cpp
+  src/sql/sql.cpp
   src/umb/catalog.cpp
   src/umb/compiled_plan.cpp
   src/umb/dense_table.cpp

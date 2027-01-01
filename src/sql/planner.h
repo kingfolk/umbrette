@@ -17,6 +17,7 @@ struct PlannerOptions {
   bool searchOrder = true;      // else as they are written
   bool deriveEqualities = true; // a = c from a = b and b = c, for more orders
   Use direct = Use::IfFaster;   // tables with an entry for each possible key
+  Use lateFilters = Use::IfFaster; // conditions that compare columns of a row, after its first join
   // Groups.
   bool arrays = true;         // one for each worker, if there are few combinations of keys
   Use shared = Use::IfFaster; // one array for all workers
@@ -26,6 +27,7 @@ struct PlannerOptions {
   bool lookUpGroups = true;           // look at groups where they are, without another table
   Use restrictGroups = Use::IfFaster; // of a subquery to those that somebody looks for
   bool groupEarly = true;             // before an outer join, if each group has one row of the other side
+  bool shareReads = true;             // one pass over a table for several subqueries, and one join for groups and their total
 
   unsigned workers = std::thread::hardware_concurrency(); // that will run it
   std::vector<std::string>* notes = nullptr;              // gets a line for each decision

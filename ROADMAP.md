@@ -239,9 +239,9 @@ a reference. All 22 queries run from SQL. The results are in [docs/measurements.
 
 - **There is no streaming aggregation.** Rows in the order of a dense key go to an array, whose accesses are then
   sequential. Keys that are in order but far apart still go to a hash table.
-- **Some queries are still slower than by hand.** Q21 and Q11 take more than twice as long, Q16 and Q10 about 1.7 times. Q21 reads lineitem
-  once for each of its two subqueries, where the handwritten plan reads it once for both. Q11 joins twice, for the groups and for their
-  total. Q16 puts groups with hardly more than one row each into a hash table that is merged.
+- **Some queries are still slower than by hand.** Q11 and Q16 take about twice as long with eight workers, Q10 and Q2 more than 1.5 times. Q16,
+  Q10 and Q11 put groups with hardly more than one row each into hash tables that are merged. (At first Q21 read lineitem once for each
+  of its two subqueries, and Q11 joined twice, for the groups and for their total. Both were done later: Q21 is now as fast as by hand.)
 - **Q3 groups in its join whenever that is correct**, without comparing costs. This needs a quarter of the memory and is as fast with eight
   workers, but with one worker a join and then groups takes half the time at SF10 (85 and 172 ms).
 - **Estimates know nothing about correlation.** They come from ranges and from how many different values a column has.

@@ -1,7 +1,9 @@
 // Queries in SQL over small tables. scripts/check_random.py compares many more with DuckDB; what is here has a reason to be
 // fragile, or is about errors, which are not the same there.
 #include <algorithm>
+#include <map>
 #include <memory_resource>
+#include <optional>
 
 #include "check.h"
 #include "sql/csv.h"
@@ -192,6 +194,84 @@ void testSumOfJoinedKey(WorkerPool& pool) {
   db.expect("select g, sum(id), sum(w), sum(v) from f, d where n = id group by g", want);
 }
 
+/// What several subqueries read, or a total and the groups it is compared with, is read only once.
+void testSharedReads(WorkerPool& pool) {
+  struct Row {
+    int id, g, w;
+    std::optional<int> v;
+  };
+  std::vector<Row> rows;
+  std::string csv, keys;
+  for (int i = 0; i < 900; ++i) {
+    rows.push_back({i, i * 7 % 300, i % 11, i % 13 ? std::optional(i * i % 5) : std::nullopt});
+    csv += std::format("{},{},{},{}\n", i, rows.back().g, rows.back().w, rows.back().v ? std::to_string(*rows.back().v) : "");
+  }
+  for (int i = 0; i < 300; i += 2) keys += std::format("{}\n", i);
+  Database db(pool);
+  db.create("create table t (id bigint not null unique, g bigint not null, w bigint not null, v bigint)", csv);
+  db.create("create table d (k bigint not null unique)", keys);
+  const auto expect = [&](const std::string& query, std::string_view note, bool has, const std::string& want) {
+    std::vector<std::string> notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.notes = &notes}});
+    check(std::ranges::any_of(notes, [&](const std::string& n) { return n.contains(note); }) == has, std::format("{} {} a note: {}", query, has ? "needs" : "must not have", note));
+    db.expect(query, want);
+  };
+
+  // Each subquery has conditions of its own, and compares in its own way.
+  using Test = bool (*)(const Row& other, const Row& row);
+  struct Part {
+    std::string_view text;
+    Test test;
+  };
+  const Part parts[] = {
+      {"x.v <> a.v", [](const Row& o, const Row& r) { return o.v && r.v && *o.v != *r.v; }},
+      {"x.v <> a.v and x.w > 3", [](const Row& o, const Row& r) { return o.v && r.v && *o.v != *r.v && o.w > 3; }},
+      {"x.v < a.v and x.w > x.v", [](const Row& o, const Row& r) { return o.v && r.v && *o.v < *r.v && o.w > *o.v; }},
+      {"x.w > a.v and x.w > 3 and x.v is null", [](const Row& o, const Row& r) { return r.v && o.w > *r.v && o.w > 3 && !o.v; }},
+      {"a.w >= x.w and x.v = 1", [](const Row& o, const Row& r) { return r.w >= o.w && o.v == 1; }},
+  };
+  for (const Part& first : parts)
+    for (const Part& second : parts)
+      for (const int nots : {0, 1, 2, 3}) {
+        if (&first == &second) continue;
+        std::vector<std::string> want;
+        for (const Row& r : rows) {
+          const auto exists = [&](Test test) { return std::ranges::any_of(rows, [&](const Row& o) { return o.g == r.g && test(o, r); }); };
+          if (exists(first.test) != ((nots & 1) != 0) && exists(second.test) != ((nots & 2) != 0)) want.push_back(std::to_string(r.id) + "\n");
+        }
+        std::ranges::sort(want);
+        std::string all;
+        for (const std::string& line : want) all += line;
+        const auto exists = [](bool isNot, std::string_view text) { return std::format("{}exists (select * from t x where x.g = a.g and {})", isNot ? "not " : "", text); };
+        expect(std::format("select id from t a where {} and {}", exists(nots & 1, first.text), exists(nots & 2, second.text)), "in the same pass", true, all);
+      }
+  // With another key they have nothing in common.
+  expect("select count(*) from t a where exists (select * from t x where x.g = a.g and x.id <> a.id) and exists (select * from t x where x.w = a.w and x.id <> a.id)", "in the same pass", false, "900\n");
+
+  // A total of the rows that are in the groups.
+  int64_t sum = 0, count = 0, values = 0;
+  std::map<int, std::pair<int64_t, int>> groups; // sum and rows
+  for (const Row& r : rows) {
+    if (r.g % 2 || r.w < 2) continue;
+    auto& [s, n] = groups[r.g];
+    s += r.v.value_or(0), ++n;
+    sum += r.v.value_or(0), ++count, values += r.v.has_value();
+  }
+  const auto joined = [](std::string_view a, std::string_view b, int least = 2) { return std::format("from t {0}, d {1} where {0}.g = {1}.k and {0}.w >= {2}", a, b, least); };
+  const auto totals = std::format("(select sum(v) {0}), (select count(*) {0}), (select count(v) + max(w) {0})", joined("x", "y"));
+  std::vector<std::string> want;
+  for (const auto& [g, group] : groups)
+    if (static_cast<double>(group.second) > static_cast<double>(sum) / static_cast<double>(values)) want.push_back(std::format("{}|{}|{}|{}\n", g, sum, count, values + 10));
+  std::ranges::sort(want);
+  std::string all;
+  for (const std::string& line : want) all += line;
+  check(!want.empty() && want.size() < groups.size(), "a total that some groups exceed");
+  const std::string note = "the total of all groups";
+  expect(std::format("select a.g, {} {} group by a.g having count(*) > (select avg(v) {})", totals, joined("a", "b"), joined("c", "e")), note, true, all);
+  expect(std::format("select count(*) from (select a.g {} group by a.g having count(*) * 0 = (select count(*) {})) s", joined("a", "b"), joined("x", "y", 100)), note, false, std::format("{}\n", groups.size()));
+  expect(std::format("select a.g {} group by a.g having sum(v) >= (select sum(v) {})", joined("a", "b", 100), joined("x", "y", 100)), note, true, "");
+}
+
 /// The groups of Q3 can be in the entries of the join, unless an order is there twice.
 void testGroupsInJoin(WorkerPool& pool) {
   constexpr int kOrders = 3000, kLines = 12'000;
@@ -350,6 +430,7 @@ void testSql(WorkerPool& pool) {
   testQueries(pool);
   testManyMatches(pool);
   testSumOfJoinedKey(pool);
+  testSharedReads(pool);
   testGroupsInJoin(pool);
   testWidePlans(pool);
   testErrors(pool);

@@ -5,6 +5,8 @@
 #include <format>
 #include <utility>
 
+#include "umb/memory.h"
+
 namespace umb::plan {
 
 using ir::CompileError;
@@ -130,10 +132,15 @@ public:
     checkSchedule(result_.stages());
 
     ir::SumBounds bounds;
+    std::optional<Compiler::Batch> batch;
+    if (pipes_.size() > 1) batch.emplace(compiler);
     for (uint32_t i = 0; i < pipes_.size(); ++i) {
       const char* name = pipes_[i].table == kNone ? "rows" : tables_[pipes_[i].table].schema->name;
       result_.pipelines_[i].code.emplace(compiler.build(name, pipes_[i].rows, strategy, &bounds, [&](ir::Function& fn) { translate(i, fn); }, headBytes(i)));
     }
+    if (!batch) return;
+    result_.code_ = batch->publish();
+    for (Pipeline& p : result_.pipelines_) p.code->place(result_.code_);
   }
 
 private:
@@ -141,7 +148,8 @@ private:
   static constexpr uint32_t kMaxDepth = 256; // of expressions in each other, so that recursion ends in time
   static constexpr uint64_t kMaxGroups = 1 << 16;
   static constexpr uint64_t kMaxMap = 1 << 16;
-  static constexpr size_t kMaxInits = 4;
+  static constexpr size_t kMaxInits = 4, kMaxLocal = 4;
+  static constexpr uint64_t kMaxEntries = uint64_t{1} << 32;
   static constexpr uint32_t kNone = UINT32_MAX;
   static constexpr uint32_t kRows = kNone - 1; // for ColumnInfo::count: that of all rows of the group
   static constexpr ir::ValueId kNever{UINT32_MAX}; // for Number::valid of a value that is never null
@@ -154,6 +162,8 @@ private:
     uint32_t firstColumn = kNone, lastColumn = kNone; // those that somebody needs
     ir::ValueId entry{kNone}; // address of what a probe has found, or of a row
     ir::ValueId found{kNone}; // whether there is one, if that is not sure
+    ir::ValueId present{kNone}; // the field of the entry that is zero if there is no row, if it has been read
+    Handle presentField;        // which one that is
   };
   struct Number {
     ir::ValueId ir{kNone};
@@ -173,6 +183,7 @@ private:
     uint32_t seenIn = 0, madeIn = 0; // passes that have checked it and that have made `number`
     uint32_t heldIn[2] = {0, 0};     // and `holds`,
     uint32_t testedIn = 0;           // and `test`
+    uint32_t lastState = kNone;      // in states_, with this argument
     ir::ValueId test{kNone};         // TextTest: the outcome as the runtime writes it down
     ir::ValueId holds[2] = {{kNone}, {kNone}}; // conditions: whether it is false, and whether it is true
     Number number;
@@ -182,6 +193,7 @@ private:
     Encoding encoding;     // in an entry, a row or a group
     Handle field;
     uint32_t aggregate = kNone, count = kNone; // positions in states_: what it reads and how many values that stands for
+    uint32_t key = kNone; // of a direct table: the key that has the same value
   };
   /// A key of a hash table, for all pipelines that use it, or of a group.
   struct KeyPart {
@@ -189,6 +201,7 @@ private:
     Type type;
     uint64_t width = 1; // how many values there can be; 0 if the key has a word for itself
     uint32_t word = 0;  // of a group in a row store, where it lies
+    bool nulls = false; // `lo` stands for null
   };
   struct Pipe {
     NodeId sink;
@@ -204,15 +217,25 @@ private:
     uint64_t rowBound = 0;                  // reach the end
     uint64_t rowsOut = 0;                   // and come out for whoever reads them
     uint32_t count = kNone;                 // in states_: how many rows each group stands for
+    uint32_t presence = kNone;              // and what tells in a direct table whether there is a group
     uint64_t groups = 1;
     bool wide = false;                      // HashBuild: the keys need 64 bits
     bool noKey = false;                     // HashBuild: some probe needs a key that no entry has
     bool scalar = false;                    // somebody needs the values of its only row
     bool isRead = false;                    // another pipeline takes its rows
-    HashTableSlot<void> entries;            // HashBuild
+    HashTableSlot<void> hashed;             // HashBuild
     Handle key;                             // of its entries
     GroupsSlot array;                       // Aggregate with an array of groups
     RowsSlot store;                         // Aggregate with a hash table, Collect
+    DenseSlot direct;                       // direct HashBuild or Aggregate:
+    uint64_t entries = 0;                   // so many at most,
+    ColumnId measured{kNone};               // or as many as the largest of these counts says,
+    uint32_t ofTable = kNone, ofColumn = 0; // or the largest value of this column in the whole table,
+    uint64_t atLeast = 0;                   // but enough for this one
+    bool isMeasured() const { return measured.index != kNone || ofTable != kNone; }
+    Handle present;                         // a field that is zero where there is no row
+    uint8_t presentBytes = 8;
+    uint64_t presentLargest = 1;            // and what it can be at most
     Handle single;                          // the only row in the state
     const Layout* fields = nullptr;         // of an entry, a group or a row; none if they are in the state
     uint32_t words = 0;                     // keys of a group in `store`, 64 bits each
@@ -226,6 +249,7 @@ private:
     Form form = Form::Plain;
     Handle field;
     uint8_t bytes = sizeof(uint64_t);
+    uint32_t next = kNone; // with the same argument
   };
 
   // ---- Errors and access by position --------------------------------------------------------------
@@ -265,6 +289,16 @@ private:
   }
   Pipe& pipeOf(NodeId sink) { return pipes_[nodes_[sink.index].pipe]; }
   const Pipe& pipeOf(NodeId sink) const { return pipes_[nodes_[sink.index].pipe]; }
+  /// The node that has made the entries in which a probe looks.
+  NodeId tableOf(NodeId build) const {
+    const auto* join = std::get_if<GroupJoin>(&node(build));
+    return join ? join->build : build;
+  }
+  static bool isDirect(const Node& n) {
+    if (const auto* build = std::get_if<HashBuild>(&n)) return build->placement == Placement::Direct;
+    const auto* a = std::get_if<Aggregate>(&n);
+    return a && a->keys.count && plan::isDirect(a->grouping);
+  }
   const Aggregate* asArray(const Node& n) const {
     const auto* a = std::get_if<Aggregate>(&n);
     return a && a->keys.count && a->grouping == Grouping::Array ? a : nullptr;
@@ -329,14 +363,17 @@ private:
     std::pmr::vector<TableUse>& uses = result_.uses_;
     const auto firstUse = static_cast<uint32_t>(uses.size());
     uint64_t matches = 1;
-    const auto use = [&](NodeId table, Access access, uint32_t keyCount) -> const HashBuild& {
+    const auto use = [&](NodeId table, Access access, uint32_t keyCount) -> Duplicates {
       const auto* filling = std::get_if<HashBuild>(&node(table));
-      if (!filling) fail(std::format("needs a hash build to look into, not a {}", nameOf(node(table))));
-      if (filling->keys.count != keyCount) fail(std::format("looks for {} keys in a table with {}", keyCount, filling->keys.count));
+      const auto* groups = std::get_if<Aggregate>(&node(table));
+      const auto* join = std::get_if<GroupJoin>(&node(table));
+      if (!filling && (access == Access::Update || (!join && !isDirect(node(table))))) fail(std::format("needs a hash build to look into, not a {}", nameOf(node(table))));
+      const uint32_t keys = filling ? filling->keys.count : join ? join->keys.count : groups->keys.count;
+      if (keys != keyCount) fail(std::format("looks for {} keys in a table with {}", keyCount, keys));
       const uint32_t filledBy = nodes_[table.index].pipe;
       uses.push_back({filledBy, access});
       p.after |= uint64_t{1} << filledBy | pipes_[filledBy].after;
-      return *filling;
+      return filling ? filling->duplicates : Duplicates::Refuse;
     };
     for (NodeId id = input;; ) {
       at_ = id;
@@ -372,8 +409,7 @@ private:
       } else if (const auto* project = std::get_if<Project>(&n)) {
         id = project->input;
       } else if (const auto* probe = std::get_if<HashProbe>(&n)) {
-        const HashBuild& table = use(probe->build, Access::Read, probe->keys.count);
-        if (table.duplicates == Duplicates::Keep && (probe->join == Join::Inner || probe->join == Join::Outer))
+        if (use(probe->build, Access::Read, probe->keys.count) == Duplicates::Keep && (probe->join == Join::Inner || probe->join == Join::Outer))
           matches = multiplySaturating(matches, std::max<uint64_t>(pipeOf(probe->build).rowsOut, 1));
         id = probe->input;
       } else {
@@ -384,13 +420,16 @@ private:
     p.rowsOut = p.rowBound;
     at_ = sink;
     if (const auto* join = std::get_if<GroupJoin>(&node(sink))) {
-      if (use(*build, Access::Update, join->keys.count).duplicates == Duplicates::Keep) fail("needs a table with one entry for a key");
+      if (use(*build, Access::Update, join->keys.count) == Duplicates::Keep) fail("needs a table with one entry for a key");
       p.rowsOut = pipeOf(*build).rowsOut;
       uses.push_back({number, Access::Write}); // the same entries as rows
     } else {
       uses.push_back({number, Access::Write});
       if (asSingle(node(sink))) p.rowsOut = 1;
-      if (std::holds_alternative<HashBuild>(node(sink)) && matches > 1) fail("a join can multiply its rows, so they have to be collected first");
+      if (const auto* filling = std::get_if<HashBuild>(&node(sink))) {
+        if (isDirect(node(sink)) && filling->duplicates == Duplicates::Keep) fail("several rows for a key need a hash table");
+        if (!isDirect(node(sink)) && matches > 1) fail("a join can multiply its rows, so they have to be collected first");
+      }
     }
     std::ranges::reverse(chain_.begin() + p.firstNode, chain_.end());
     p.nodeCount = static_cast<uint32_t>(chain_.size()) - p.firstNode;
@@ -653,7 +692,9 @@ private:
           if (const auto* join = std::get_if<GroupJoin>(&from)) build = &join->build;
           expect(build);
           const Column& kept = this->column(c.kept);
-          if (kept.node != *build || !std::holds_alternative<Computed>(kept.value))
+          const bool isKept = std::holds_alternative<Aggregated>(kept.value) || std::holds_alternative<GroupKey>(kept.value) ||
+                              (std::holds_alternative<HashBuild>(node(*build)) ? std::holds_alternative<Computed>(kept.value) : std::holds_alternative<FromEntry>(kept.value));
+          if (kept.node != *build || !isKept)
             fail(std::format("the entries of node {} do not keep column {}", build->index, c.kept.index));
           take(resolve(c.kept));
           if (const auto* probe = std::get_if<HashProbe>(&from)) info.nullable |= probe->join == Join::Outer;
@@ -724,6 +765,10 @@ private:
           }
           p.keyCount = build.keys.count;
           if (!p.keyCount) fail("there is no key");
+          if (isDirect(node(p.sink))) {
+            if (p.keyCount == 1) measure(p, items(plan_.exprLists, build.keys)[0]);
+            countEntries(p);
+          }
           forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); });
         },
         [&](const Collect&) UMB_INLINE { forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); }); },
@@ -743,6 +788,15 @@ private:
     p.firstKey = static_cast<uint32_t>(keys_.size());
     p.keyCount = aggregate.keys.count;
     const bool array = aggregate.grouping == Grouping::Array;
+    if (isDirect(node(p.sink))) {
+      for (ExprId e : items(plan_.exprLists, aggregate.keys)) {
+        see(e);
+        const Info& info = exprs_[e.index];
+        keys_.push_back({.lo = info.lo - info.nullable, .hi = info.hi, .type = info.type, .nulls = info.nullable});
+      }
+      if (p.keyCount == 1) measure(p, items(plan_.exprLists, aggregate.keys)[0]);
+      return countEntries(p);
+    }
     uint64_t packed = 1; // combinations of the keys in the last word so far
     for (ExprId e : items(plan_.exprLists, aggregate.keys)) {
       see(e);
@@ -771,7 +825,63 @@ private:
     if (p.groups > 1 || array) p.rowsOut = p.keyCount ? std::min(p.rowsOut, array ? p.groups : UINT64_MAX) : 1;
   }
 
+  /// Finds out how many entries a direct table has.
+  void countEntries(Pipe& p) {
+    Int count = 1;
+    for (KeyPart& part : keys(p)) {
+      if (p.keyCount == 1 && part.lo > 0 && part.lo <= (part.hi - part.lo) / 8 + 64) part.lo = 0; // some more entries, but no subtraction
+      const Int width = part.hi - part.lo + 1;
+      count = multiply(count, width);
+      part.width = static_cast<uint64_t>(std::min(width, kPowers - 1));
+    }
+    if (count > Int{kMaxEntries} && !p.isMeasured()) fail("the keys have too many values for a direct table");
+    p.entries = static_cast<uint64_t>(std::min(count, kPowers - 1));
+    p.rowsOut = std::min(p.rowsOut, p.entries);
+  }
+  /// If the key is how many rows an earlier pipeline has counted, or comes from a column whose largest value is only known
+  /// with the data, the largest key is known before this pipeline begins.
+  void measure(Pipe& p, ExprId id) {
+    constexpr Int kFew = 1 << 12;
+    if (keys(p)[0].hi - keys(p)[0].lo < kFew) return;
+    // Whether all values are constants or come from the same counts or column. The rows with the counts have to be there.
+    const auto fits = [&](auto&& self, ExprId e, bool rowsAreThere) -> bool {
+      const auto fromColumn = [&](auto&& again, ColumnId id, bool near) -> bool {
+        const Column& c = plan_.columns[id.index];
+        return match(c.value, Overloaded{
+            [&](const TableColumn& t) UMB_INLINE {
+              const uint32_t table = std::get<Scan>(node(c.node)).table;
+              if (!tables_[table].largest || tables_[table].schema->columns[t.index].base > 0) return false;
+              if (p.measured.index != kNone || (p.ofTable != kNone && (p.ofTable != table || p.ofColumn != t.index))) return false;
+              p.ofTable = table, p.ofColumn = t.index;
+              return true;
+            },
+            [&](const Computed& x) UMB_INLINE { return self(self, x.value, near && std::holds_alternative<Project>(node(c.node))); },
+            [&](const FromEntry& x) UMB_INLINE { return again(again, x.kept, near && std::holds_alternative<Aggregated>(plan_.columns[x.kept.index].value)); },
+            [&](const GroupKey& k) UMB_INLINE { return self(self, items(plan_.exprLists, std::get<Aggregate>(node(c.node)).keys)[k.index], false); },
+            [&](const Aggregated& a) UMB_INLINE {
+              if (a.function == Function::Min || a.function == Function::Max || a.function == Function::Any) return self(self, a.argument, false);
+              if (!near || (a.function != Function::Count && a.function != Function::CountRows)) return false;
+              if (p.ofTable != kNone || (p.measured.index != kNone && p.measured != id)) return false;
+              p.measured = id;
+              return true;
+            },
+            [](const Found&) UMB_INLINE { return false; }});
+      };
+      return match(plan_.exprs[e.index], Overloaded{
+          [&](const Constant& c) UMB_INLINE {
+            p.atLeast = std::max(p.atLeast, c.null ? 0 : c.raw[0]);
+            return c.null || static_cast<int64_t>(c.raw[0]) >= 0;
+          },
+          [&](const ColumnRef& r) UMB_INLINE { return fromColumn(fromColumn, r.column, rowsAreThere); },
+          [&](const Unary& u) UMB_INLINE { return u.op == UnaryOp::Rescale && !u.amount && self(self, u.a, rowsAreThere); },
+          [&](const Case& c) UMB_INLINE { return self(self, c.then, rowsAreThere) && self(self, c.otherwise, rowsAreThere); },
+          [](const auto&) UMB_INLINE { return false; }});
+    };
+    if (!fits(fits, id, true)) p.measured = {kNone}, p.ofTable = kNone;
+  }
+
   void checkKeys(List<ExprId> list, NodeId build, bool keepsNulls) {
+    build = tableOf(build);
     Pipe& filling = pipeOf(build);
     const auto parts = keys(filling);
     const auto mine = items(plan_.exprLists, list);
@@ -781,6 +891,7 @@ private:
       KeyPart& part = parts[i];
       if (info.type != part.type)
         fail(std::format("looks for a {} in a table with a {} (node {})", toString(info.type), toString(part.type), build.index));
+      if (isDirect(node(build))) continue; // which has no entries for other keys
       part.lo = std::min(part.lo, info.lo), part.hi = std::max(part.hi, info.hi);
       filling.noKey |= keepsNulls && info.nullable;
     }
@@ -791,13 +902,16 @@ private:
     p.firstState = static_cast<uint32_t>(states_.size());
     const Node& sink = node(p.sink);
     const auto stateOf = [&](Kind kind, ExprId argument) { // an average and a sum of the same values share it
-      uint32_t i = p.firstState;
-      while (i < states_.size() && (states_[i].kind != kind || states_[i].argument != argument)) ++i;
-      if (i == states_.size()) states_.push_back({kind, argument, formOf(kind, exprs_[argument.index], p.rowBound), {}});
-      return i;
+      uint32_t& last = exprs_[argument.index].lastState;
+      for (uint32_t i = last; i != kNone && i >= p.firstState; i = states_[i].next)
+        if (states_[i].kind == kind) return i;
+      states_.push_back({kind, argument, formOf(kind, exprs_[argument.index], p.rowBound), {}});
+      states_.back().next = std::exchange(last, static_cast<uint32_t>(states_.size() - 1));
+      return last;
     };
-    const bool hashed = !asSingle(sink) && !asArray(sink) && !std::holds_alternative<GroupJoin>(sink);
-    bool needsRows = !hashed;
+    const bool direct = isDirect(sink);
+    const bool copies = !asSingle(sink) && !asArray(sink) && !std::holds_alternative<GroupJoin>(sink); // keeps any value as it is
+    bool needsRows = !copies;
     forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
       const auto* a = std::get_if<Aggregated>(&c.value);
       if (!a) return;
@@ -807,7 +921,7 @@ private:
       if (a->function == Function::Sum || a->function == Function::Average) info.aggregate = stateOf(Kind::Sum, a->argument);
       if (a->function == Function::Min) info.aggregate = stateOf(Kind::Min, a->argument);
       if (a->function == Function::Max || a->function == Function::Any) {
-        const bool any = a->function == Function::Any && hashed;
+        const bool any = a->function == Function::Any && copies;
         if (!any && (x.type.kind == Type::Kind::Double || x.type.kind == Type::Kind::Text || x.type.kind == Type::Kind::Bool)) fail(std::format("cannot keep a {} here", toString(x.type)));
         info.aggregate = stateOf(any ? Kind::Any : Kind::Max, a->argument);
       }
@@ -816,11 +930,24 @@ private:
       if (x.nullable) info.count = stateOf(Kind::Values, a->argument);
       else needsRows = true, info.count = kRows;
     });
+    const auto isPositive = [&](const State_& s) { // as soon as there is a row
+      const Info& x = exprs_[s.argument.index];
+      return !x.nullable && (s.kind == Kind::Min || s.kind == Kind::Max || (s.kind == Kind::Sum && s.form == Form::Plain && x.lo > 0));
+    };
+    if (direct && !needsRows) needsRows = std::none_of(states_.begin() + p.firstState, states_.end(), isPositive);
     if (needsRows) {
       p.count = static_cast<uint32_t>(states_.size());
       states_.push_back({.kind = Kind::Rows, .argument = {}, .field = {}});
     }
     p.stateCount = static_cast<uint32_t>(states_.size()) - p.firstState;
+    if (!direct) return;
+    p.presence = needsRows ? p.count : static_cast<uint32_t>(std::find_if(states_.begin() + p.firstState, states_.end(), isPositive) - states_.begin());
+    const bool local = std::get<Aggregate>(sink).grouping == Grouping::Local;
+    if (local && p.stateCount > kMaxLocal) fail("a worker has not so many sums of its own");
+    for (const State_& s : states(p)) {
+      if (local && (s.kind == Kind::Min || s.kind == Kind::Max || s.kind == Kind::Any || s.form != Form::Plain)) fail("a worker can only have counts and sums of its own that are never negative");
+      if (s.form == Form::Real) fail("workers cannot share a sum of doubles");
+    }
   }
   const State_& countOf(const Pipe& p, const ColumnInfo& info) const { return states_[info.count == kRows ? p.count : info.count]; }
   /// How to add up values of this argument so that the sum is right for sure.
@@ -863,6 +990,10 @@ private:
     bool arrays = false;
     for (Pipe& p : pipes_) {
       at_ = p.sink;
+      if (isDirect(node(p.sink))) {
+        layOutDirect(p);
+        continue;
+      }
       match(node(p.sink), Overloaded{[&](const HashBuild& build) UMB_INLINE { layOutEntry(p, build); },
                                      [&](const Collect&) UMB_INLINE { layOutRows(p); },
                                      [&](const Aggregate& a) UMB_INLINE {
@@ -879,6 +1010,7 @@ private:
         if (at_ = p.sink, asArray(node(p.sink))) layOutGroups(p);
     result_.layout_.freeze();
     for (Pipe& p : pipes_) p.fields = fieldsOf(p);
+    planReserves();
     planReleases();
     planFinishes();
   }
@@ -920,13 +1052,68 @@ private:
       forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
         if (!isKey(c) && info.encoding.bytes == bytes) info.field = entry.addField(bytes, bytes);
       });
+    if (Pipe* const join = groupJoinOf(p)) layOutStates(*join, entry);
+    const Repeated repeated = build.duplicates == Duplicates::Refuse ? Repeated::Fails : build.duplicates == Duplicates::Keep ? Repeated::Stays : Repeated::IsDropped;
+    p.hashed = result_.layout_.addHashTable(std::move(entry), keyBytes, repeated);
+  }
+
+  /// The pipeline that aggregates into the entries, if there is one.
+  Pipe* groupJoinOf(Pipe& p) {
+    Pipe* found = nullptr;
     for (Pipe& other : pipes_)
       if (const auto* join = std::get_if<GroupJoin>(&node(other.sink)); join && join->build == p.sink) {
-        if (std::exchange(p.isRead, true)) fail("two group joins cannot use the same table");
-        layOutStates(other, entry);
+        if (found) fail("two group joins cannot use the same table");
+        found = &other;
       }
-    const Repeated repeated = build.duplicates == Duplicates::Refuse ? Repeated::Fails : build.duplicates == Duplicates::Keep ? Repeated::Stays : Repeated::IsDropped;
-    p.entries = result_.layout_.addHashTable(std::move(entry), keyBytes, repeated);
+    return found;
+  }
+
+  /// A table that has an entry for each combination of keys, which starts as zero.
+  void layOutDirect(Pipe& p) {
+    Layout entry(&result_.memory_);
+    const auto* build = std::get_if<HashBuild>(&node(p.sink));
+    const auto keyExprs = items(plan_.exprLists, build ? build->keys : std::get<Aggregate>(node(p.sink)).keys);
+    Pipe* const join = build ? groupJoinOf(p) : nullptr;
+    layOutStates(join ? *join : p, entry);
+    for (State_& s : states(p))
+      if (s.kind == Kind::Any) s.bytes = encodingOf(exprs_[s.argument.index]).bytes;
+    const bool isRead = p.isRead || (join && join->isRead);
+    ColumnInfo* smallest = nullptr; // that can tell whether there is an entry
+    forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
+      if (std::holds_alternative<Aggregated>(c.value)) return;
+      if (const auto* key = std::get_if<GroupKey>(&c.value)) {
+        info.key = key->index;
+        const KeyPart& part = keys(p)[key->index];
+        info.encoding = {part.lo, bytesFor(part.width - 1), part.nulls};
+        return;
+      }
+      for (uint32_t i = 0; i < keyExprs.size(); ++i)
+        if (keyExprs[i] == std::get<Computed>(c.value).value) info.key = i;
+      info.encoding = encodingOf(info);
+      if (info.key != kNone && !isRead) return;
+      if (build->duplicates == Duplicates::Drop && info.key == kNone) fail("rows with the same key could differ in what the entries keep");
+      if (info.nullable || info.type.kind == Type::Kind::Double || info.hi - info.lo + 1 >= kPowers) return;
+      if (!smallest || info.encoding.bytes < smallest->encoding.bytes) smallest = &info;
+    });
+    if (smallest) smallest->encoding = {smallest->lo - 1, bytesFor(static_cast<uint64_t>(smallest->hi - smallest->lo + 1)), false};
+    for (uint32_t bytes : {8, 4, 2, 1}) {
+      forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
+        if (!std::holds_alternative<Aggregated>(c.value) && (info.key == kNone || isRead) && info.encoding.bytes == bytes) info.field = entry.addField(bytes, bytes);
+      });
+      for (State_& s : states(p))
+        if (s.kind == Kind::Any && s.bytes == bytes) s.field = entry.addField(bytes, bytes);
+    }
+    if (!build) {
+      const State_& s = states_[p.presence];
+      p.present = s.field;
+      if (s.kind == Kind::Rows) p.presentLargest = std::min<uint64_t>(p.rowBound, INT64_MAX);
+      else if (const Info& x = exprs_[s.argument.index]; s.kind == Kind::Sum) p.presentLargest = static_cast<uint64_t>(multiply(x.hi, p.rowBound));
+      else p.presentLargest = static_cast<uint64_t>(x.hi - x.lo + 1);
+    } else if (smallest) p.present = smallest->field, p.presentBytes = smallest->encoding.bytes, p.presentLargest = static_cast<uint64_t>(smallest->hi - smallest->encoding.base);
+    else p.present = entry.addField(1, 1), p.presentBytes = 1;
+    entry.freeze();
+    if (!p.isMeasured() && multiplySaturating(p.entries, entry.stride()) > memoryLimit() / 2) fail("the keys have too many values for a direct table");
+    p.direct = result_.layout_.addDense(std::move(entry), p.entries);
   }
 
   template <class L>
@@ -987,14 +1174,35 @@ private:
     p.store = result_.layout_.addRows(std::move(row));
   }
 
+  void planReserves() {
+    for (uint32_t number = 0; number < pipes_.size(); ++number) {
+      const Pipe& p = pipes_[number];
+      if (!isDirect(node(p.sink))) continue;
+      const StateLayout::Dense& table = result_.layout_[p.direct];
+      Reserve r{number, p.direct, table.entry.stride(), p.entries};
+      if (p.isMeasured()) r.atLeast = p.atLeast, r.more = static_cast<uint64_t>(1 - keys(p)[0].lo);
+      if (p.ofTable != kNone) {
+        r.by = CompiledPlan::Reserve::By::Column;
+        r.from = p.ofTable, r.field = p.ofColumn;
+      } else if (p.isMeasured()) {
+        const Pipe& from = pipeOf(plan_.columns[p.measured.index].node);
+        r.by = CompiledPlan::Reserve::By::Rows;
+        r.source = sourceOf(from);
+        r.field = offsetOf(from, countOf(from, columns_[p.measured.index]).field);
+      }
+      result_.reserves_.push_back(r);
+    }
+  }
+
   /// The result reads the last rows. All others go when the last pipeline that needs them is done.
   void planReleases() {
     for (uint32_t number = 0; number < pipes_.size(); ++number) {
       const Pipe& p = pipes_[number];
-      const bool table = std::holds_alternative<HashBuild>(node(p.sink));
+      const Node& sink = node(p.sink);
       const auto* join = std::get_if<GroupJoin>(&node(source_));
       if (p.sink == source_ || (join && join->build == p.sink)) continue;
-      if (!table && (asSingle(node(p.sink)) || asArray(node(p.sink)) || std::holds_alternative<GroupJoin>(node(p.sink)))) continue;
+      if (asSingle(sink) || asArray(sink) || std::holds_alternative<GroupJoin>(sink)) continue;
+      const auto kind = isDirect(sink) ? Release::Kind::Direct : std::holds_alternative<HashBuild>(sink) ? Release::Kind::Hashed : Release::Kind::Rows;
       uint32_t last = number;
       for (uint32_t i = 0; i < pipes_.size(); ++i) {
         for (const TableUse& use : std::span(result_.uses_).subspan(pipes_[i].firstUse, pipes_[i].useCount)) {
@@ -1003,7 +1211,7 @@ private:
           if (const auto* j = std::get_if<GroupJoin>(&node(pipes_[use.table].sink)); j && j->build == p.sink) last = std::max(last, i);
         }
       }
-      result_.releases_.push_back({last, number, p.entries, !table, p.store});
+      result_.releases_.push_back({last, number, kind, p.hashed, p.store, p.direct});
     }
   }
 
@@ -1018,6 +1226,16 @@ private:
           Finish f{number, Finish::Kind::Key, groups.offset, groups.group.stride(), groups.count, groups.group.offsetOf(info.field)};
           f.width = keys(p)[key->index].width;
           for (const KeyPart& below : keys(p).subspan(key->index + 1)) f.below *= below.width;
+          result_.finishes_.push_back(f);
+        });
+      }
+      if (p.isRead && isDirect(node(p.sink))) { // an Aggregate; a HashBuild stores its keys
+        const StateLayout::Dense& table = result_.layout_[p.direct];
+        forEachColumn(p.sink, [&](const Column&, ColumnInfo& info) {
+          if (info.key == kNone) return;
+          Finish f{number, Finish::Kind::DirectKey, table.offset, table.entry.stride(), 0, table.entry.offsetOf(info.field)};
+          f.width = keys(p)[info.key].width, f.bytes = info.encoding.bytes;
+          for (const KeyPart& below : keys(p).subspan(info.key + 1)) f.below *= below.width;
           result_.finishes_.push_back(f);
         });
       }
@@ -1065,9 +1283,16 @@ private:
   RowSource sourceOf(const Pipe& p) const {
     RowSource s;
     const StateLayout& layout = result_.layout_;
+    const auto dense = [&](const Pipe& table, const State_& rows) { s = {RowSource::Kind::Dense, layout[table.direct].offset, layout[table.direct].entry.stride(), 0, offsetOf(p, rows.field)}; };
+    if (isDirect(node(p.sink))) {
+      dense(p, states_[p.presence]);
+      return s;
+    }
     match(node(p.sink), Overloaded{[&](const GroupJoin& join) UMB_INLINE {
+                                     const Pipe& table = pipeOf(join.build);
+                                     if (isDirect(node(join.build))) return dense(table, states_[p.count]);
                                      s.kind = RowSource::Kind::Entries;
-                                     s.offset = layout[pipeOf(join.build).entries].offset;
+                                     s.offset = layout[table.hashed].offset;
                                      s.rowsAt = offsetOf(p, states_[p.count].field);
                                    },
                                    [&](const Aggregate& a) UMB_INLINE {
@@ -1085,8 +1310,12 @@ private:
 
   const Layout* fieldsOf(const Pipe& p) const {
     const StateLayout& layout = result_.layout_;
-    return match(node(p.sink), Overloaded{[&](const GroupJoin& join) UMB_INLINE -> const Layout* { return &layout[pipeOf(join.build).entries].entry; },
-                                          [&](const HashBuild&) UMB_INLINE -> const Layout* { return &layout[p.entries].entry; },
+    if (isDirect(node(p.sink))) return &layout[p.direct].entry;
+    return match(node(p.sink), Overloaded{[&](const GroupJoin& join) UMB_INLINE -> const Layout* {
+                                            const Pipe& table = pipeOf(join.build);
+                                            return isDirect(node(join.build)) ? &layout[table.direct].entry : &layout[table.hashed].entry;
+                                          },
+                                          [&](const HashBuild&) UMB_INLINE -> const Layout* { return &layout[p.hashed].entry; },
                                           [&](const Aggregate& a) UMB_INLINE -> const Layout* {
                                             if (!a.keys.count) return nullptr;
                                             return a.grouping == Grouping::Array ? &layout[p.array].group : &layout[p.store].row;
@@ -1102,6 +1331,13 @@ private:
     field.type = info.type;
     const auto stored = [&](const Pipe& from, const Encoding& e, const Handle& handle) {
       field.bytes = e.bytes, field.nullable = e.nullable, field.base = static_cast<int64_t>(e.base), field.offset = offsetOf(from, handle);
+    };
+    const auto byPosition = [&](const Pipe& from, uint32_t key) {
+      field.kind = OutputStep::Field::Kind::GroupKey;
+      field.nullable = info.nullable;
+      field.base = static_cast<int64_t>(keys(from)[key].lo);
+      field.width = keys(from)[key].width;
+      for (const KeyPart& below : keys(from).subspan(key + 1)) field.below *= below.width;
     };
     match(plan_.columns[id.index].value, Overloaded{
         [&](const Aggregated& c) UMB_INLINE {
@@ -1130,14 +1366,15 @@ private:
           }
         },
         [&](const GroupKey& c) UMB_INLINE {
-          if (!asArray(node(p.sink))) return stored(p, info.encoding, info.field);
-          field.kind = OutputStep::Field::Kind::GroupKey;
-          field.nullable = info.nullable;
-          field.base = static_cast<int64_t>(keys(p)[c.index].lo);
-          field.width = keys(p)[c.index].width;
-          for (const KeyPart& below : keys(p).subspan(c.index + 1)) field.below *= below.width;
+          if (!asArray(node(p.sink)) && !isDirect(node(p.sink))) return stored(p, info.encoding, info.field);
+          byPosition(p, c.index);
         },
-        [&](const FromEntry& c) UMB_INLINE { stored(pipeOf(plan_.columns[c.kept.index].node), columns_[c.kept.index].encoding, columns_[c.kept.index].field); },
+        [&](const FromEntry& c) UMB_INLINE {
+          const Pipe& from = pipeOf(plan_.columns[c.kept.index].node);
+          const ColumnInfo& kept = columns_[c.kept.index];
+          if (kept.key != kNone && !p.isRead) return byPosition(from, kept.key);
+          stored(from, kept.encoding, kept.field);
+        },
         [&](const Computed&) UMB_INLINE { stored(p, info.encoding, info.field); },
         [](const auto&) UMB_INLINE {}});
     return field;
@@ -1169,9 +1406,11 @@ private:
         translate(id, *probe);
       } else if (endsPipeline(node(id))) { // whose rows these are
         nodes_[id.index].entry = fn.load(0, sizeof(uint64_t), {0, UINT64_MAX});
+        nodes_[id.index].present = {kNone};
       }
     }
     at_ = p.sink;
+    if (isDirect(node(p.sink))) return fillDirect(p);
     match(node(p.sink), Overloaded{[&](const HashBuild& build) UMB_INLINE { fill(p, build); },
                                    [&](const Collect&) UMB_INLINE {
                                      values_.clear();
@@ -1183,7 +1422,12 @@ private:
                                    },
                                    [&](const GroupJoin& join) UMB_INLINE {
                                      const Pipe& filling = pipeOf(join.build);
-                                     const StateLayout::Table& table = result_.layout_[filling.entries];
+                                     if (isDirect(node(join.build))) {
+                                       const ir::ValueId present = findDirect(p.sink, filling, join.keys, false);
+                                       fn.filter(std::span(&present, 1));
+                                       return aggregate(p, nodes_[p.sink.index].entry);
+                                     }
+                                     const StateLayout::Table& table = result_.layout_[filling.hashed];
                                      const ir::ValueId key = keyOf(filling, join.keys, false);
                                      aggregate(p, nodes_[p.sink.index].entry = fn.lookup(table.offset, table.entry.stride(), key, table.keyBytes));
                                    },
@@ -1196,14 +1440,32 @@ private:
   }
 
   void translate(NodeId id, const HashProbe& probe) {
-    const Pipe& filling = pipeOf(probe.build);
-    const StateLayout::Table& table = result_.layout_[filling.entries];
+    const Pipe& filling = pipeOf(tableOf(probe.build));
     const bool keeps = probe.join != Join::Inner && probe.join != Join::Semi; // rows without an entry
+    const auto* joined = std::get_if<GroupJoin>(&node(probe.build));
+    const auto filterPresent = [&] {
+      ir::ValueId& present = nodes_[id.index].present;
+      if (joined) { // only these entries have a row
+        const Pipe& from = pipeOf(probe.build);
+        nodes_[id.index].presentField = states_[from.count].field;
+        present = fn_->field(nodes_[id.index].entry, offsetOf(from, states_[from.count].field), sizeof(uint64_t), {0, std::min<uint64_t>(from.rowBound, INT64_MAX)});
+      }
+      if (keeps && probe.join != Join::Anti) return;
+      const ir::ValueId fits = fn_->inRange(present, keeps ? ir::Range{0, 0} : ir::Range{1, UINT64_MAX});
+      fn_->filter(std::span(&fits, 1));
+    };
+    if (isDirect(node(tableOf(probe.build)))) {
+      findDirect(id, filling, probe.keys, keeps, !joined);
+      return filterPresent();
+    }
+    const StateLayout::Table& table = result_.layout_[filling.hashed];
     const bool each = table.repeated == Repeated::Stays && (probe.join == Join::Inner || probe.join == Join::Outer);
     const ir::ValueId key = keyOf(filling, probe.keys, keeps);
     nodes_[id.index].entry = fn_->lookup(table.offset, table.entry.stride(), key, table.keyBytes, (each ? ir::kEach : 0) | (keeps ? ir::kOptional : 0), filling.rowsOut);
     nodes_[id.index].found = kNever;
+    nodes_[id.index].present = {kNone};
     filtersText_ = false;
+    if (joined) return filterPresent();
     if (probe.join != Join::Anti) return;
     const ir::ValueId none = fn_->compare(ir::Relation::Equal, linkOf(id), fn_->constant(ir::kNoLink));
     fn_->filter(std::span(&none, 1));
@@ -1212,6 +1474,7 @@ private:
   /// Whether an optional probe has found an entry.
   ir::ValueId foundBy(NodeId probe) {
     ir::ValueId& found = nodes_[probe.index].found;
+    if (found == kNever && nodes_[probe.index].present.index != kNone) found = bitOf(fn_->inRange(nodes_[probe.index].present, {1, UINT64_MAX}));
     if (found == kNever) found = bitOf(fn_->compare(ir::Relation::NotEqual, linkOf(probe), fn_->constant(ir::kNoLink)));
     return found;
   }
@@ -1238,8 +1501,101 @@ private:
     return masked(key, valid);
   }
 
+  /// The distance of the value from `base`, or something very large if it is less.
+  ir::ValueId distanceFrom(const Number& n, Int base) {
+    const Int delta = n.base - base;
+    const ir::Range r = fn_->range(n.ir);
+    if (!delta) return n.ir;
+    if (r.lo + delta < 0 || r.hi + delta >= kPowers) return fn_->wrap(ir::Op::Add, n.ir, fn_->constant(static_cast<uint64_t>(delta)));
+    return delta > 0 ? fn_->add(n.ir, fn_->constant(static_cast<uint64_t>(delta))) : fn_->sub(n.ir, fn_->constant(static_cast<uint64_t>(-delta)));
+  }
+  /// The position of the entry with these keys in a direct table, and whether there is such a position for sure. Rows that
+  /// cannot have an entry are dropped, or get a position behind the end.
+  std::pair<ir::ValueId, bool> positionOf(const Pipe& filling, List<ExprId> list, bool keepsAll) {
+    const auto parts = keys(filling);
+    const auto mine = items(plan_.exprLists, list);
+    predicates_.clear();
+    const auto need = [&](ir::ValueId p) { if (p != kNever) predicates_.push_back(p); };
+    for (ExprId e : mine) need(valueOf(e).valid);
+    bool inside = !filling.isMeasured();
+    values_.clear();
+    for (size_t i = 0; i < mine.size(); ++i) {
+      const KeyPart& part = parts[i];
+      const Info& x = exprs_[mine[i].index];
+      const ir::ValueId distance = distanceFrom(valueOf(mine[i]), part.lo);
+      values_.push_back(distance);
+      const uint64_t first = part.nulls; // nobody looks for the group with the null
+      const bool fits = x.lo >= part.lo + first && x.hi <= part.hi;
+      if (fits) continue;
+      if (mine.size() > 1) {
+        const ir::ValueId inTable = fn_->inRange(distance, {first, part.width - 1});
+        need(inTable);
+        if (keepsAll) values_.back() = masked(distance, inTable); // rows with other values stay, so nothing may be assumed about these
+      } else if (inside = false; first && x.lo <= part.lo) {
+        need(fn_->inRange(distance, {first, UINT64_MAX}));
+      }
+    }
+    ir::ValueId valid = kNever;
+    if (!keepsAll) fn_->filter(predicates_);
+    else for (ir::ValueId p : predicates_) valid = bothOf(valid, p);
+    // The distances have their ranges only because of the filter, which has to know those that they had before.
+    ir::ValueId position = values_[0];
+    uint64_t width = parts[0].width;
+    for (size_t i = 1; i < mine.size(); ++i) {
+      const ir::ValueId before = fn_->wrap(ir::Op::Mul, position, fn_->constant(parts[i].width), {0, (width - 1) * parts[i].width});
+      width *= parts[i].width;
+      position = fn_->wrap(ir::Op::Add, before, values_[i], {0, width - 1});
+    }
+    if (valid == kNever) return {position, inside};
+    position = fn_->wrap(ir::Op::Add, position, fn_->constant(1));
+    return {fn_->wrap(ir::Op::Add, masked(position, valid), fn_->constant(UINT64_MAX)), false}; // zero gets the largest number
+  }
+  /// Looks an entry up for the node. Returns the condition that there is one, if `reads` says that it is of interest.
+  ir::ValueId findDirect(NodeId id, const Pipe& filling, List<ExprId> list, bool keepsAll, bool reads = true) {
+    const StateLayout::Dense& table = result_.layout_[filling.direct];
+    const auto [position, inside] = positionOf(filling, list, keepsAll);
+    NodeInfo& info = nodes_[id.index];
+    info.entry = fn_->at(table.offset, table.entry.stride(), position, (inside ? ir::kInside : 0) | (keepsAll && !inside ? ir::kOptional : 0));
+    info.found = kNever;
+    filtersText_ = false;
+    if (!reads) return kNever;
+    info.presentField = filling.present;
+    info.present = fn_->field(info.entry, table.entry.offsetOf(filling.present), filling.presentBytes, {0, filling.presentLargest});
+    return fn_->inRange(info.present, {1, UINT64_MAX});
+  }
+  void fillDirect(const Pipe& p) {
+    const StateLayout::Dense& table = result_.layout_[p.direct];
+    if (const auto* a = std::get_if<Aggregate>(&node(p.sink))) {
+      const auto parts = keys(p);
+      const auto mine = items(plan_.exprLists, a->keys);
+      ir::ValueId position{kNone};
+      for (size_t i = 0; i < mine.size(); ++i) {
+        const ir::ValueId key = encode(mine[i], {parts[i].lo, sizeof(uint64_t), parts[i].nulls});
+        fn_->assume(key, {0, parts[i].width - 1});
+        position = i ? fn_->add(fn_->mul(position, fn_->constant(parts[i].width)), key) : key;
+      }
+      const int place = (p.isMeasured() ? 0 : ir::kInside) | (a->grouping == Grouping::Local ? ir::kOwn : 0);
+      return aggregate(p, fn_->at(table.offset, table.entry.stride(), position, place));
+    }
+    const auto& build = std::get<HashBuild>(node(p.sink));
+    const ir::ValueId position = positionOf(p, build.keys, false).first;
+    const ir::ValueId entry = fn_->at(table.offset, table.entry.stride(), position, p.isMeasured() ? 0 : ir::kInside);
+    const auto put = [&](const Handle& field, uint8_t bytes, ir::ValueId v) {
+      if (field != p.present || build.duplicates != Duplicates::Refuse) return fn_->store(entry, table.entry.offsetOf(field), bytes, v);
+      fn_->assume(v, {1, UINT64_MAX});
+      fn_->claim(entry, table.entry.offsetOf(field), bytes, v);
+    };
+    bool claimed = false;
+    forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
+      if (info.field == Handle{}) return; // the position says it
+      claimed |= info.field == p.present;
+      put(info.field, info.encoding.bytes, encode(std::get<Computed>(c.value).value, info.encoding));
+    });
+    if (!claimed) put(p.present, p.presentBytes, fn_->constant(1));
+  }
+
   void fill(const Pipe& p, const HashBuild& build) {
-    const StateLayout::Table& table = result_.layout_[p.entries];
+    const StateLayout::Table& table = result_.layout_[p.hashed];
     const ir::ValueId key = keyOf(p, build.keys, false);
     const ir::ValueId entry = fn_->insert(table.offset, table.entry.stride(), table.keyBytes);
     fn_->store(entry, table.entry.offsetOf(p.key), table.keyBytes, key);
@@ -1260,8 +1616,9 @@ private:
       const Int distance = parts[i].lo - n.base;
       ir::ValueId key = n.ir;
       if (exprs_[e.index].nullable ? !(n.zeroIfNull && distance == 0) : distance < 0) key = encode(e, {parts[i].lo, sizeof(uint64_t), exprs_[e.index].nullable});
-      const uint64_t smallest = key == n.ir ? static_cast<uint64_t>(distance) : 0;
-      fn_->assume(key, {smallest, smallest + parts[i].width - 1});
+      const uint64_t smallest = key == n.ir ? static_cast<uint64_t>(distance) : 0, largest = smallest + parts[i].width - 1;
+      if (const ir::Range r = fn_->range(key); r.hi < smallest || r.lo > largest) key = fn_->constant(smallest); // no row comes here
+      fn_->assume(key, {smallest, largest});
       index = i ? fn_->add(fn_->mul(index, fn_->constant(parts[i].width)), key) : key;
       first = first * parts[i].width + smallest;
     }
@@ -1308,7 +1665,10 @@ private:
 
   void aggregate(const Pipe& p, ir::ValueId target) {
     for (const State_& s : states(p)) {
-      if (s.kind == Kind::Any) continue;
+      if (s.kind == Kind::Any) { // new rows have it already
+        if (isDirect(node(p.sink))) fn_->store(target, offsetOf(p, s.field), s.bytes, encode(s.argument, encodingOf(exprs_[s.argument.index])));
+        continue;
+      }
       const uint32_t offset = offsetOf(p, s.field);
       if (s.kind == Kind::Rows) {
         fn_->count(target, offset);
@@ -1529,7 +1889,9 @@ private:
     const Number n = valueOf(id);
     const Info& info = exprs_[id.index];
     const ir::ValueId v = n.valid != kNever && n.zeroIfNull && n.base == e.base ? n.ir : masked(at(n, info, e.base), n.valid);
-    if (const uint64_t largest = rangeOf(info, e.base).hi; fn_->range(v).hi > largest) fn_->assume(v, {0, largest});
+    const uint64_t largest = rangeOf(info, e.base).hi;
+    if (fn_->range(v).lo > largest) return fn_->constant(largest); // no row gets here, such as with a join on 1 = 2
+    if (fn_->range(v).hi > largest) fn_->assume(v, {0, largest});
     return v;
   }
 
@@ -1782,10 +2144,13 @@ private:
     return info.number;
   }
   Number make(const Column& column, const ColumnInfo& info) {
+    const auto field = [&](const Pipe& from, const Handle& handle, uint32_t more, uint8_t bytes, ir::Range r) {
+      const NodeInfo& at = nodes_[column.node.index];
+      if (at.present.index != kNone && !more && handle == at.presentField) return at.present;
+      return fn_->field(at.entry, offsetOf(from, handle) + more, bytes, r);
+    };
     const auto inEntry = [&](const Pipe& from, const ColumnInfo& kept, bool optional) {
-      Number n = decode(kept, kept.encoding, optional, [&](ir::Range r) {
-        return fn_->field(nodes_[column.node.index].entry, offsetOf(from, kept.field), kept.encoding.bytes, r);
-      });
+      Number n = decode(kept, kept.encoding, optional, [&](ir::Range r) { return field(from, kept.field, 0, kept.encoding.bytes, r); });
       n.valid = normal(n.valid);
       return n;
     };
@@ -1809,8 +2174,27 @@ private:
         [&](const FromEntry& c) UMB_INLINE {
           const auto* probe = std::get_if<HashProbe>(&node(column.node));
           const bool optional = probe && probe->join == Join::Outer;
-          Number n = inEntry(pipeOf(plan_.columns[c.kept.index].node), columns_[c.kept.index], optional);
-          if (optional && !columns_[c.kept.index].encoding.nullable) n.valid = foundBy(column.node);
+          ColumnId id = c.kept;
+          if (const auto* joined = std::get_if<FromEntry>(&plan_.columns[id.index].value)) id = joined->kept; // of a GroupJoin, whose entries these are
+          const Pipe& from = pipeOf(plan_.columns[id.index].node);
+          const ColumnInfo& kept = columns_[id.index];
+          Number n;
+          if (kept.key != kNone && (probe || at_ == column.node)) { // the row itself has it
+            n = valueOf(items(plan_.exprLists, probe ? probe->keys : std::get<GroupJoin>(node(column.node)).keys)[kept.key]);
+            n.valid = optional ? foundBy(column.node) : kNever, n.zeroIfNull = false;
+            return n;
+          }
+          if (const auto* a = std::get_if<Aggregated>(&plan_.columns[id.index].value)) {
+            n = ofAggregate(from, *a, kept, optional, [&](const Handle& h, uint32_t more, uint8_t bytes, ir::Range r) { return field(from, h, more, bytes, r); });
+            if (optional) n.zeroIfNull |= a->function == Function::Count || a->function == Function::CountRows, n.valid = bothOf(n.valid, foundBy(column.node));
+            return n;
+          }
+          n = inEntry(from, kept, optional);
+          if (!optional) return n;
+          const bool joined = std::holds_alternative<GroupJoin>(node(probe->build)); // then the entry may be there without a row
+          if (!kept.encoding.nullable) n.valid = foundBy(column.node);
+          else if (joined) n.valid = bothOf(n.valid, foundBy(column.node));
+          if (joined) n.zeroIfNull = false;
           return n;
         },
         [&](const Found&) UMB_INLINE -> Number { return {.ir = foundBy(column.node)}; },
@@ -1818,7 +2202,7 @@ private:
         [&](const Aggregated& c) UMB_INLINE {
           const Pipe& from = pipeOf(column.node);
           const ir::ValueId row = nodes_[column.node.index].entry;
-          return ofAggregate(from, c, info, [&](const Handle& field, uint32_t more, uint8_t bytes, ir::Range r) { return fn_->field(row, offsetOf(from, field) + more, bytes, r); });
+          return ofAggregate(from, c, info, false, [&](const Handle& field, uint32_t more, uint8_t bytes, ir::Range r) { return fn_->field(row, offsetOf(from, field) + more, bytes, r); });
         }});
   }
 
@@ -1827,7 +2211,7 @@ private:
     const Column& column = plan_.columns[s.column.index];
     const Pipe& from = pipeOf(column.node);
     if (const auto* a = std::get_if<Aggregated>(&column.value))
-      return ofAggregate(from, *a, info, [&](const Handle& field, uint32_t more, uint8_t, ir::Range r) { return fn_->param(offsetOf(from, field) + more, r); });
+      return ofAggregate(from, *a, info, false, [&](const Handle& field, uint32_t more, uint8_t, ir::Range r) { return fn_->param(offsetOf(from, field) + more, r); });
     Number n = decode(info, info.encoding, true, [&](ir::Range r) { return fn_->param(result_.layout_.offsetOf(from.single) + offsetOf(from, info.field), r); });
     n.valid = normal(n.valid);
     return n;
@@ -1835,7 +2219,7 @@ private:
 
   /// `fetch` reads a field of the finished aggregate.
   template <class Fetch>
-  Number ofAggregate(const Pipe& p, const Aggregated& c, const ColumnInfo& info, Fetch&& fetch) {
+  Number ofAggregate(const Pipe& p, const Aggregated& c, const ColumnInfo& info, bool mayBeMissing, Fetch&& fetch) {
     const auto count = [&](uint64_t largest) { return fetch(countOf(p, info).field, 0, 8, ir::Range{0, largest}); };
     if (c.function == Function::CountRows || c.function == Function::Count) return {.ir = count(static_cast<uint64_t>(info.hi))};
     const State_& s = states_[info.aggregate];
@@ -1845,13 +2229,13 @@ private:
     switch (s.kind) {
     case Kind::Any: {
       const Encoding e = encodingOf(x);
-      n = decode(x, e, false, [&](ir::Range r) { return fetch(s.field, 0, e.bytes, r); });
+      n = decode(x, e, mayBeMissing, [&](ir::Range r) { return fetch(s.field, 0, e.bytes, r); });
       n.valid = normal(n.valid);
       return n;
     }
     case Kind::Max:
     case Kind::Min:
-      n.ir = fetch(s.field, 0, 8, ir::Range{info.nullable ? 0u : 1u, most()});
+      n.ir = fetch(s.field, 0, 8, ir::Range{info.nullable || mayBeMissing ? 0u : 1u, most()});
       if (info.nullable) n.valid = fn_->inRange(n.ir, {1, UINT64_MAX});
       n.base = x.lo - 1;
       n.zeroIfNull = true;
@@ -1932,7 +2316,17 @@ size_t CompiledPlan::codeBytes() const {
   return bytes;
 }
 
-void CompiledPlan::finish(const Finish& f, std::byte* state) const {
+void CompiledPlan::finish(const Finish& f, std::byte* state, WorkerPool& pool) const {
+  if (f.kind == Finish::Kind::DirectKey) {
+    const DenseAccess& table = reinterpret_cast<const DenseTableBase*>(state + f.rowsAt)->access;
+    pool.parallelFor(table.count, 1 << 12, [&](unsigned, uint64_t begin, uint64_t end) {
+      for (; begin < end; ++begin) {
+        const uint64_t key = begin / f.below % f.width;
+        std::memcpy(table.entries + begin * f.stride + f.to, &key, f.bytes);
+      }
+    });
+    return;
+  }
   if (f.kind == Finish::Kind::Key) {
     for (uint32_t i = 0; i < f.count; ++i) {
       const uint64_t key = i / f.below % f.width;
@@ -1952,6 +2346,18 @@ Result CompiledPlan::run(std::span<const TableData> tables, WorkerPool& pool) co
   QueryState state(layout_);
   for (uint32_t i = 0; i < pipelines_.size(); ++i) {
     const Pipeline& p = pipelines_[i];
+    for (const Reserve& r : reserves_) {
+      if (r.pipeline != i) continue;
+      uint64_t count = r.count;
+      if (r.by != Reserve::By::Count) {
+        uint64_t largest;
+        if (r.by == Reserve::By::Rows) largest = r.source.largest(state.memory(), r.field, pool);
+        else largest = tables[r.from].largest ? tables[r.from].largest[r.field] : tables[r.from].schema->columns[r.field].max;
+        count = std::min(count, ir::addSaturating(std::max(largest, r.atLeast), r.more));
+      }
+      if (multiplySaturating(count, r.stride) > memoryLimit() - std::min(memoryInUse(), memoryLimit())) throw std::runtime_error("the query needs too much memory");
+      state[r.table].reserve(count, r.stride, pool);
+    }
     Status status;
     if (p.table != kNone) {
       status = p.code->run(tables[p.table].columns, tables[p.table].rows, state.memory(), pool);
@@ -1962,12 +2368,16 @@ Result CompiledPlan::run(std::span<const TableData> tables, WorkerPool& pool) co
     }
     if (status == Status::Overflow) throw std::overflow_error("a number exceeds 64 bits");
     if (status == Status::Full) throw std::runtime_error("the query needs too much memory");
+    if (status == Status::Repeated) throw std::runtime_error("a join key is not unique");
     for (const Finish& f : finishes_)
-      if (f.pipeline == i) finish(f, state.memory());
+      if (f.pipeline == i) finish(f, state.memory(), pool);
     for (const Release& r : releases_) {
       if (r.pipeline != i) continue;
-      if (r.isRows) state[r.rows].release();
-      else state.release(r.slot);
+      switch (r.kind) {
+      case Release::Kind::Hashed: state.release(r.hashed); break;
+      case Release::Kind::Rows: state[r.rows].release(); break;
+      case Release::Kind::Direct: state[r.direct].release();
+      }
     }
   }
   return output_.run(state.memory(), tables, pool);

@@ -106,6 +106,7 @@ struct TableData {
   const void* const* columns = nullptr;
   uint64_t rows = 0;
   const TableSchema* schema = nullptr; // code works only with the one for which it was made
+  const uint64_t* largest = nullptr;   // the largest value that each column keeps, if the schema has only limits
 };
 
 } // namespace umb

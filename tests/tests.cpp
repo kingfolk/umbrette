@@ -974,7 +974,68 @@ void testSavedRegisters(Strategy strategy) {
   std::array<uint64_t, 10> registers{};
   callWithKnownRegisters(pipeline.code().fn, &m, frame.data(), registers.data());
   check(registers == std::array<uint64_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, "x19 to x28 are restored");
-  check(pipeline.code().fn != pipeline.code().memory, "Q1 needs callee-saved registers, else this tests nothing");
+  check(pipeline.code().entry != 0, "Q1 needs callee-saved registers, else this tests nothing");
+}
+
+/// What is known about a value behind a filter must not change the filter, nor a map that was made before.
+void testAssumptions(Strategy strategy) {
+  struct State {
+    Count rows;
+    Dec<0> mapped;
+  };
+  std::vector<uint32_t> a, b;
+  for (uint32_t i = 0; i < 1000; ++i) a.push_back(i % 10), b.push_back(i);
+  const WideData data(a, b);
+  Compiler compiler;
+  for (const auto& [lo, hi] : {std::pair<uint64_t, uint64_t>{1, 9}, {1, 8}, {3, 5}, {4, 4}, {0, 6}}) {
+    const auto pipeline = compiler.compile<Wide, State>(a.size(), strategy, [&](auto s) {
+      ir::Function& fn = *s[Wide::a].function();
+      const ir::ValueId v = fn.inRange(s[Wide::a].id(), {0, 9});
+      fn.filter(std::span(&v, 1));
+      const ir::ValueId position = fn.wrap(ir::Op::Add, s[Wide::a].id(), fn.constant(0), {0, 9}), map = fn.map(position, std::array<uint8_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+      const ir::ValueId fits = fn.inRange(position, {lo, hi});
+      fn.filter(std::span(&fits, 1));
+      fn.assume(position, {lo, hi});
+      fn.sum({ir::kFrame}, static_cast<uint32_t>(offsetOf(&State::mapped)), map);
+      ++s.state(&State::rows);
+    });
+    State state{};
+    check(pipeline.run(data.view(), state) == Status::Ok && state.rows.raw == 100 * (hi - lo + 1) && state.mapped.raw == 100 * (hi * (hi + 1) - (lo - 1) * lo) / 2 + state.rows.raw,
+          std::format("rows from {} to {}: {}, {}", lo, hi, state.rows.raw, state.mapped.raw));
+  }
+}
+
+/// Pipelines that are published together run only then, and give their memory back together.
+void testBatch(Strategy strategy) {
+  struct State {
+    Dec<0> sum;
+    Count rows;
+  };
+  const WideData data({1, 2, 3}, {4, 5, 6});
+  Compiler compiler;
+  const auto plan = [](auto column) {
+    return [column](auto s) { s.filter(s[column] >= 2_dec), s.state(&State::sum) += s[column], ++s.state(&State::rows); };
+  };
+  const auto sumOf = [&](const CompiledPipeline& p) {
+    State state{};
+    check(p.run(data.view().pointers(), 3, memoryOf(state), WorkerPool::serial()) == Status::Ok, "a pipeline of a batch");
+    return std::pair(state.sum.raw, state.rows.raw);
+  };
+  for (int round = 0; round < 3; ++round) {
+    CodeBlock block;
+    std::vector<Pipeline<Wide, State>> pipelines;
+    {
+      const Compiler::Batch batch(compiler);
+      for (const auto& column : {Wide::a, Wide::b}) pipelines.push_back(compiler.compile<Wide, State>(3, strategy, plan(column)));
+      checkThrows<std::logic_error>([&] { sumOf(pipelines[0]); }, "a pipeline that has not been published");
+      if (round == 0) checkThrows<ir::CompileError>([&] { compiler.compile<Wide, State>(3, strategy, [](auto) { throw ir::CompileError("no"); }); }, "no");
+      block = batch.publish();
+    }
+    for (auto& p : pipelines) p.place(block);
+    const auto alone = compiler.compile<Wide, State>(3, strategy, plan(Wide::b)); // not in the batch any more
+    check(sumOf(pipelines[0]) == std::pair<uint64_t, uint64_t>(5, 2) && sumOf(pipelines[1]) == std::pair<uint64_t, uint64_t>(15, 3), "both pipelines of a batch");
+    check(sumOf(alone) == std::pair<uint64_t, uint64_t>(15, 3), "a pipeline after a batch");
+  }
 }
 
 void testSchema(Strategy strategy) {
@@ -1478,12 +1539,28 @@ void testOwnSums(Strategy strategy, WorkerPool& pool) {
       s.filter(s.at(&State::table, s[Wide::b]).get(&Entry::rows) > Count{0});
     });
   }, "reading a field that has own sums");
-  checkThrows<ir::CompileError>([&] {
-    (void)compiler.compile<Wide, State>(1, strategy, [&](auto s) {
-      plan(s);
-      ++s.own(&State::counts, s[Wide::b])[&Single::rows];
-    });
-  }, "too many own sums");
+
+  // More arrays than have room in the code of a pipeline without allocating.
+  struct Many {
+    DenseTable<Single> a, b, c, d, e, f;
+  };
+  constexpr std::array kTables{&Many::a, &Many::b, &Many::c, &Many::d, &Many::e, &Many::f};
+  for (uint32_t& v : a) v %= kKeys;
+  const std::vector<uint32_t> reversed(a.rbegin(), a.rend());
+  const auto many = compiler.compile<Wide, Many>(a.size(), strategy, [&](auto s) {
+    for (size_t i = 0; i < kTables.size(); ++i) ++s.own(kTables[i], s[i % 2 ? Wide::b : Wide::a])[&Single::rows];
+  });
+  std::vector<uint64_t> counts(kKeys); // for both columns, which have the same values
+  for (const uint32_t v : a) ++counts[v];
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    Many state;
+    for (const auto table : kTables) (state.*table).reserve(kKeys - 1, *p);
+    check(many.run(WideData(a, reversed).view(), state, *p) == Status::Ok, "pipeline with many own sums");
+    for (size_t i = 0; i < kTables.size(); ++i)
+      for (uint32_t key = 0; key < kKeys; ++key)
+        if (const uint64_t got = (state.*kTables[i])[key].rows.raw, want = counts[key]; got != want)
+          return check(false, std::format("own sums {}: {} rows of key {} instead of {}", i, got, key, want));
+  }
 }
 
 /// Keys of 64 bits, and entries that are merged.
@@ -1811,8 +1888,12 @@ void testTinyTpch(Strategy strategy, WorkerPool& pool) {
     for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()}) {
       for (const Query& query : queries) {
         const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
+        Lines expected = results->at(query.name.substr(0, query.name.find('-')));
+        if (query.name == "q8-plan") // in C++ zero divided by zero is no number, and in plans it is null
+          for (std::string& line : expected)
+            if (const size_t at = line.find("nan"); at != line.npos) line.replace(at, 3, "NULL");
         for (WorkerPool* p : {&WorkerPool::serial(), &pool})
-          check(compiled->run(*p) == results->at(query.name.substr(0, query.name.find('-'))),
+          check(compiled->run(*p) == expected,
                 std::format("{} on the tiny database{}", query.name, results == &want ? "" : " without prices"));
       }
     }
@@ -2060,13 +2141,26 @@ void testMerges(Strategy strategy, WorkerPool& pool) {
     WorkerPool& p = round % 2 ? pool : WorkerPool::serial();
     check(pipeline.run(data.view(), got, p) == Status::Ok && std::memcmp(&got, &want, sizeof got) == 0, std::format("merges, round {}", round));
   }
-  checkThrows<ir::CompileError>([&] {
-    compiler.compile<Wide, State>(1, strategy, [&](auto s) {
-      ir::Function& fn = *s[Wide::a].function();
-      const auto group = fn.element(fn.constant(0), 0, 512, 1);
-      for (uint32_t i = 0; i < 17; ++i) fn.sum(group, 16 * i, s[Wide::a].id());
-    });
-  }, "aggregates that are too scattered");
+
+  // Nothing of these can be merged together, and there are more than have room in the code without allocating.
+  struct Scattered {
+    std::array<std::array<uint64_t, 2>, 31> sums; // the second number is not touched
+  };
+  const auto scattered = compiler.compile<Wide, Scattered>(data.a.size(), strategy, [&](auto s) {
+    ir::Function& fn = *s[Wide::a].function();
+    const auto group = fn.element(fn.constant(0), 0, sizeof(Scattered), 1);
+    for (uint32_t i = 0; i < 31; ++i) fn.sum(group, 16 * i, s[i % 2 ? Wide::b : Wide::a].id());
+  });
+  Scattered want;
+  for (size_t i = 0; i < want.sums.size(); ++i) {
+    const auto& column = i % 2 ? data.b : data.a;
+    want.sums[i] = {std::accumulate(column.begin(), column.end(), uint64_t{i}), ~uint64_t{i}};
+  }
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    Scattered got;
+    for (size_t i = 0; i < got.sums.size(); ++i) got.sums[i] = {i, ~uint64_t{i}};
+    check(scattered.run(data.view(), got, *p) == Status::Ok && got.sums == want.sums, "scattered aggregates");
+  }
 }
 
 /// Counts like CountRows, but begins at one and knows how many of its kind there are.
@@ -2284,6 +2378,8 @@ void testEngine(WorkerPool& pool) {
     testLayoutCode(s);
     testLayoutErrors(s);
     testMerges(s, pool);
+    testBatch(s);
+    testAssumptions(s);
     testAbortedExecution(s, pool);
     testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);
@@ -2308,7 +2404,8 @@ int main(int argc, char** argv) {
   if (part.empty() || part == "engine") testEmitter(), testCatalog(), testEngine(pool);
   if (part.empty() || part == "plans") testPlans(pool);
   if (part.empty() || part == "sql") testSql(pool);
-  if (part.empty() || part == "typed") testTypedPlans(pool, argc > 3 ? std::stoull(argv[2]) : 0, argc > 3 ? std::stoull(argv[3]) : 400);
+  if (part == "typed" && argc > 3) testTypedPlans(pool, std::stoull(argv[2]), std::stoull(argv[3]));
+  else if (part.empty() || part == "typed") testTypedPlans(pool);
   if (failures) std::println(stderr, "{} checks failed", failures);
   else std::println("all tests passed");
   return failures != 0;

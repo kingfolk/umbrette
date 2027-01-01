@@ -15,6 +15,7 @@
 
 #include "umb/abi.h"
 #include "umb/dense_table.h"
+#include "umb/few.h"
 #include "umb/hash_table.h"
 #include "umb/ir.h"
 #include "umb/table.h"
@@ -451,24 +452,18 @@ constexpr const char* name(Strategy s) {
 /// Generated code, the filters that the runtime applies before calling it, and what has to be in its frame.
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
-  static constexpr size_t kMaxTables = 6;
-  static constexpr size_t kMaxOwnSums = 4;
-  static constexpr size_t kMaxMerges = 16; // neighboring aggregates count as one
   static constexpr size_t kMaxColumns = 256;
   PipelineFn fn = nullptr;
-  void* memory = nullptr; // start of the allocation; `fn` may point behind it
+  size_t entry = 0; // the distance of `fn` from the start of the block
   uint32_t filterCount = 0;
-  uint32_t tableCount = 0;
-  uint32_t ownSumCount = 0;
-  uint32_t mergeCount = 0;
   uint32_t frameBytes = 0;
   uint32_t codeBytes = 0;
   uint32_t columnCount = 0; // with those that the runtime makes for the results of text tests, or 0 if there are none
   std::array<uint64_t, kMaxColumns / 64> columns{}; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
-  std::array<ir::Table, kMaxTables> tables{};
-  std::array<ir::OwnSum, kMaxOwnSums> ownSums{};
-  std::array<ir::Merge, kMaxMerges> merges{};
+  Few<ir::Table, 6> tables;
+  Few<ir::OwnSum, 2> ownSums;
+  Few<ir::Merge, 8> merges; // neighboring aggregates count as one
   std::vector<TextFilter> texts;
   std::vector<RowMerge> rowMerges; // of the groups that the pipeline makes
 };
@@ -495,18 +490,39 @@ public:
   virtual void release(void* code) noexcept = 0;
 };
 
+/// Owns a piece of machine code, or nothing.
+class CodeBlock {
+public:
+  CodeBlock() = default;
+  CodeBlock(std::shared_ptr<CodeMemory> owner, void* code) : owner_(std::move(owner)), code_(code) {}
+  CodeBlock(CodeBlock&& o) noexcept : owner_(std::move(o.owner_)), code_(std::exchange(o.code_, nullptr)) {}
+  CodeBlock& operator=(CodeBlock&& o) noexcept {
+    std::swap(owner_, o.owner_), std::swap(code_, o.code_);
+    return *this;
+  }
+  ~CodeBlock() {
+    if (code_) owner_->release(code_);
+  }
+  std::byte* begin() const { return static_cast<std::byte*>(code_); }
+
+private:
+  std::shared_ptr<CodeMemory> owner_;
+  void* code_ = nullptr;
+};
+
 /// Executable code of one pipeline.
 class CompiledPipeline {
 public:
-  CompiledPipeline(CompiledPipeline&& o) noexcept : owner_(std::move(o.owner_)), code_(std::move(o.code_)), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
+  CompiledPipeline(CompiledPipeline&&) noexcept = default;
   CompiledPipeline& operator=(CompiledPipeline&&) = delete;
-  ~CompiledPipeline() {
-    if (code_.fn) owner_->release(code_.memory);
-  }
+
+  /// Only for a pipeline from a Compiler::Batch: its code lies in this block, which has to outlive it.
+  void place(const CodeBlock& block) { code_.fn = reinterpret_cast<PipelineFn>(block.begin() + code_.entry); }
 
   /// Runs over all rows of the table and adds to the state at `state`. Several pipelines may add to the same fields. If
   /// sums in the entries of a table could then exceed 64 bits without a check, this throws; see Compiler::compile.
   Status run(const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool) const {
+    if (!code_.fn) throw std::logic_error("the pipeline has not been published");
     for (size_t word = 0; rows && word < code_.columns.size(); ++word)
       for (uint64_t left = code_.columns[word]; left; left &= left - 1)
         if (!columns[word * 64 + static_cast<size_t>(std::countr_zero(left))]) throw std::logic_error("a column that the pipeline reads is not loaded");
@@ -519,7 +535,7 @@ public:
 private:
   friend class Compiler;
   inline CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy);
-  std::shared_ptr<CodeMemory> owner_;
+  CodeBlock block_; // none in a batch
   PipelineCode code_;
   uint64_t maxRows_;
 };
@@ -564,6 +580,20 @@ public:
     return pipeline;
   }
 
+  /// As long as there is one, compiled pipelines cannot run yet: they get their code all at once, which takes hardly
+  /// longer than for a single one.
+  class Batch {
+  public:
+    explicit Batch(Compiler& compiler) : compiler_(compiler) { compiler_.batch_.clear(), compiler_.batching_ = true; }
+    ~Batch() { compiler_.batching_ = false; }
+    Batch(const Batch&) = delete;
+    /// For CompiledPipeline::place.
+    CodeBlock publish() const { return compiler_.publishBatch(); }
+
+  private:
+    Compiler& compiler_;
+  };
+
   /// Called after each compilation with the name of the scanned table, for looking at the code.
   std::function<void(const char* table, const ir::Function& fn)> onCompile;
 
@@ -573,15 +603,18 @@ public:
 
 private:
   friend class CompiledPipeline;
-  const std::shared_ptr<CodeMemory>& memory() const;
-  PipelineCode publish(const ir::Function& fn, Strategy strategy);
+  /// Makes the code and publishes it in `block`, or adds it to the batch.
+  PipelineCode generate(const ir::Function& fn, Strategy strategy, CodeBlock& block);
+  CodeBlock publishBatch();
   struct Backend;
   std::array<std::byte, 8192> buffer_;
   std::pmr::monotonic_buffer_resource arena_{buffer_.data(), buffer_.size()};
   std::unique_ptr<Backend> backend_;
+  bool batching_ = false;
+  std::vector<std::byte> batch_; // the code so far
 };
 
 CompiledPipeline::CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy)
-    : owner_(owner->memory()), code_(owner->publish(fn, strategy)), maxRows_(fn.maxRows()) {}
+    : code_(owner->generate(fn, strategy, block_)), maxRows_(fn.maxRows()) {}
 
 } // namespace umb

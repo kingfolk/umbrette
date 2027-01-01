@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "umb/aggregate.h"
+#include "umb/dense_table.h"
 #include "umb/hash_table.h"
 #include "umb/row_store.h"
 #include "umb/types.h"
@@ -173,6 +174,8 @@ class HashTableSlot : public Handle {};
 
 /// Rows that a pipeline appends, or groups.
 class RowsSlot : public Handle {};
+/// A table with an entry for every key.
+class DenseSlot : public Handle {};
 /// What a hash table does with another entry that has the same key.
 enum class Repeated : uint8_t { Fails, Stays, IsDropped };
 
@@ -192,8 +195,14 @@ public:
     uint32_t offset;
     Layout row;
   };
+  struct Dense {
+    uint32_t offset;
+    uint64_t count; // of entries, at most
+    Layout entry;
+  };
 
-  explicit StateLayout(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) : slots_(memory), groups_(memory), tables_(memory), rows_(memory) {}
+  explicit StateLayout(std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+      : slots_(memory), groups_(memory), tables_(memory), rows_(memory), dense_(memory) {}
 
   template <Aggregate A>
   AggregateField<A> aggregate() { return slots_.aggregate<A>(); }
@@ -213,6 +222,8 @@ public:
   }
   /// A row with groups has to begin like kGroupKeysAt says.
   RowsSlot addRows(Layout row);
+  /// Somebody has to reserve the table in each state.
+  DenseSlot addDense(Layout entry, uint64_t count);
 
   void freeze() { slots_.freeze(kCacheLine); }
 
@@ -224,6 +235,7 @@ public:
   template <class K>
   const Table& operator[](HashTableSlot<K> slot) const { return table(slot); }
   const Rows& operator[](RowsSlot slot) const;
+  const Dense& operator[](DenseSlot slot) const;
 
 private:
   friend class QueryState;
@@ -234,6 +246,7 @@ private:
   std::pmr::vector<Groups> groups_;
   std::pmr::vector<Table> tables_;
   std::pmr::vector<Rows> rows_;
+  std::pmr::vector<Dense> dense_;
 };
 
 /// What one execution owns: the tables and the final aggregates. The layout has to outlive it.
@@ -256,6 +269,7 @@ public:
   /// Gives the memory of the table back when no pipeline needs it any more.
   void release(HashTableSlot<void> slot) { reinterpret_cast<HashTableBase*>(memory_ + layout_[slot].offset)->release(); }
   RowStore& operator[](RowsSlot slot) { return *reinterpret_cast<RowStore*>(memory_ + layout_[slot].offset); }
+  DenseTableBase& operator[](DenseSlot slot) { return *reinterpret_cast<DenseTableBase*>(memory_ + layout_[slot].offset); }
 
   const StateLayout& layout() const { return layout_; }
   std::byte* memory() { return memory_; }

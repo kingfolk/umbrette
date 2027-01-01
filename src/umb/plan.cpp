@@ -1,6 +1,7 @@
 #include "umb/plan.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace umb::plan {
 
@@ -56,15 +57,33 @@ uint64_t hashOf(const Column& column) {
   }
 }
 
-/// Plans are small, so looking at the hashes of all that is there is faster than a table.
+/// Most plans are small, and then looking at the hashes of all that is there is faster than a table.
 template <class Id, class T>
-Id addOnce(std::pmr::vector<T>& all, std::pmr::vector<uint32_t>& hashes, const T& item) {
+Id addOnce(std::pmr::vector<T>& all, Plan::Known& known, const T& item) {
+  constexpr uint32_t kFew = 48;
+  auto& [hashes, slots] = known;
   const auto hash = static_cast<uint32_t>(hashOf(item) >> 32);
   const auto n = static_cast<uint32_t>(hashes.size());
-  for (uint32_t i = 0; i < n; ++i)
-    if (hashes[i] == hash && all[i] == item) return {i};
+  size_t at = 0;
+  if (slots.empty()) {
+    for (uint32_t i = 0; i < n; ++i)
+      if (hashes[i] == hash && all[i] == item) return {i};
+  } else {
+    for (at = hash & (slots.size() - 1); slots[at]; at = (at + 1) & (slots.size() - 1))
+      if (const uint32_t i = slots[at] - 1; hashes[i] == hash && all[i] == item) return {i};
+  }
   all.push_back(item);
   hashes.push_back(hash);
+  if (n < kFew) return {n};
+  if (2 * hashes.size() <= slots.size()) {
+    slots[at] = n + 1;
+    return {n};
+  }
+  slots.assign(8 * std::bit_ceil(hashes.size()), 0);
+  for (uint32_t i = 0; i <= n; ++i) {
+    for (at = hashes[i] & (slots.size() - 1); slots[at];) at = (at + 1) & (slots.size() - 1);
+    slots[at] = i + 1;
+  }
   return {n};
 }
 template <class T>
@@ -76,12 +95,12 @@ List<T> append(std::pmr::vector<T>& lists, std::span<const T> items) {
 } // namespace
 
 Plan::Plan(std::pmr::memory_resource* memory)
-    : nodes(memory), exprs(memory), columns(memory), exprLists(memory), columnLists(memory), sortKeys(memory), bytes(memory), patterns(memory), exprHashes_(memory), columnHashes_(memory) {
+    : nodes(memory), exprs(memory), columns(memory), exprLists(memory), columnLists(memory), sortKeys(memory), bytes(memory), patterns(memory), knownExprs_(memory), knownColumns_(memory) {
   nodes.reserve(16);
   exprs.reserve(32);
   columns.reserve(32);
-  exprHashes_.reserve(32);
-  columnHashes_.reserve(32);
+  knownExprs_.hashes.reserve(32);
+  knownColumns_.hashes.reserve(32);
   exprLists.reserve(16);
   columnLists.reserve(16);
 }
@@ -90,8 +109,8 @@ NodeId Plan::add(const Node& node) {
   nodes.push_back(node);
   return {static_cast<uint32_t>(nodes.size() - 1)};
 }
-ExprId Plan::add(const Expr& expr) { return addOnce<ExprId>(exprs, exprHashes_, expr); }
-ColumnId Plan::add(const Column& column) { return addOnce<ColumnId>(columns, columnHashes_, column); }
+ExprId Plan::add(const Expr& expr) { return addOnce<ExprId>(exprs, knownExprs_, expr); }
+ColumnId Plan::add(const Column& column) { return addOnce<ColumnId>(columns, knownColumns_, column); }
 List<ExprId> Plan::list(std::span<const ExprId> items) { return append(exprLists, items); }
 List<ColumnId> Plan::list(std::span<const ColumnId> items) { return append(columnLists, items); }
 List<SortKey> Plan::list(std::span<const SortKey> items) { return append(sortKeys, items); }

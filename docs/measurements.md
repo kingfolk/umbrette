@@ -2,6 +2,83 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M4, 2027-01-01
+
+Direct tables, groups that workers share, probes into groups, and plans without limits for columns and sums. The machine is
+the same as for M0. `q8-plan`, `q13-plan`, `q16-plan` and `q21-plan` are the same plans as the handwritten ones, as data.
+
+### Compilation
+
+P50 of 10,000 runs in us with strategy C, from the receipt of the plan to published code. "With the plan" includes making it with
+the builder. All code of a plan is published at once, which saves about half a microsecond for each pipeline but the first. Q8
+has 9 pipelines with 3,950 bytes of code, Q13 has 2 with 288. With making the plan, their P99 is 12.6 and 3.2 us.
+
+| Query | Target | Compile the plan | Before publishing at once | With the plan | Handwritten |
+|---|---:|---:|---:|---:|---:|
+| Q6 | 1.5 | 1.48 | 1.46 | 1.62 | |
+| Q1 | 2.5 | 2.39 | 2.38 | 2.62 | |
+| Q3 | 5.0 | 3.67 | 4.02 | 3.96 | |
+| Q13 | 3.0 | 2.64 | 2.79 | 3.00 | 1.67 |
+| Q8 | 12.0 | 10.89 | 12.34 | 11.88 | 7.46 |
+| Q16 | | 6.19 | 6.81 | 7.21 | |
+| Q21 | | 8.32 | 9.22 | 9.38 | |
+
+### Execution
+
+Minimum and median in ms, both versions taking turns in one process for 1.5 to 2.5 seconds each. Memory is the most that tables and
+intermediate rows took at the same time, with eight workers.
+
+| Query | SF | Handwritten, 1 worker | Plan, 1 worker | Handwritten, 8 workers | Plan, 8 workers | Memory of the plan (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Q8 | 1 | 8.13 / 8.23 | 8.17 / 8.24 | 2.13 / 2.18 | 2.20 / 2.29 | |
+| Q13 | 1 | 20.86 / 20.92 | 21.01 / 21.06 | 3.98 / 4.13 | 4.02 / 4.15 | |
+| Q16 | 1 | 5.15 / 5.20 | 7.06 / 7.10 | 2.38 / 2.61 | 4.03 / 4.34 | |
+| Q21 | 1 | 21.85 / 21.94 | 21.77 / 21.86 | 5.32 / 5.42 | 5.50 / 5.66 | |
+| Q8 | 10 | 100.9 / 101.1 | 100.8 / 101.3 | 24.4 / 24.6 | 24.4 / 24.6 | 63.5 |
+| Q13 | 10 | 214.3 / 216.3 | 213.8 / 217.6 | 47.2 / 47.6 | 47.4 / 47.7 | 24.1 |
+| Q16 | 10 | 30.2 / 30.9 | 63.8 / 64.3 | 10.9 / 11.2 | 24.2 / 25.1 | 67.9 |
+| Q21 | 10 | 369.7 / 372.2 | 386.5 / 395.9 | 95.3 / 96.8 | 101.4 / 102.7 | 117.0 |
+
+- **Q16 is slower as a plan.** Nearly all of its distinct rows have a key of their own. The plan collects them in row
+  stores, divides them by hash and merges them, while the handwritten plan inserts them into one table that it has sized before.
+  It was 2.4 times as slow at SF1 until sorting put as many columns as fit into one number of 128 bits.
+- **Nothing else has changed.** Against the commit that ended M3, both taking turns, the medians of all 22 handwritten
+  queries and the three older plans at SF1 differ by at most 3%, but for one of 8% for Q6, whose minimum is 2% off. At SF10
+  they differ by at most 1.3% for Q3, Q8, Q13, Q16, Q18, Q20 and the plans of Q3 and Q6. The machine code of the 112 dumps of M3
+  is the same byte for byte.
+
+### Plans that grow
+
+`scripts/bench_sizes.py`: P50 from SQL to code in us, and the most memory while running with eight workers, over random tables with
+20,000 and 50 rows.
+
+| n | columns selected | predicates | sums | sums by a key with 50 values | sums by a unique key | joins with one table each | joins in a chain |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.1 us, 0.04 MB | 1.9 us | 1.9 us | 2.5 us | 2.8 us, 1.5 MB | 3.8 us | 3.8 us |
+| 4 | 3.0 us, 0.04 MB | 2.4 us | 3.2 us | 3.9 us | 4.2 us, 1.5 MB | 11.3 us | 9.5 us |
+| 8 | 4.3 us, 0.04 MB | 3.3 us | 5.3 us | 6.0 us | 6.3 us, 2.9 MB | 50.9 us | 20.2 us |
+| 16 | 6.8 us, 0.11 MB | 5.0 us | 9.4 us | 10.4 us | 10.9 us, 5.5 MB | 47.0 us | 36.0 us |
+| 20 | 8.3 us, 0.11 MB | 5.9 us | 11.8 us | 12.9 us | 13.5 us, 5.5 MB | 62.4 us | |
+| 32 | 11.8 us, 0.11 MB | 8.4 us | 17.3 us | 19.3 us | 20.1 us, 10.7 MB | | |
+| 64 | 21.7 us, 0.24 MB | 16.8 us | 33.0 us | 38.2 us | 39.8 us, 21.2 MB | | |
+| 128 | 41.2 us, 0.50 MB | 34.9 us | 64.8 us | 82.1 us | 85.7 us, 33.8 MB | | |
+| 200 | 62.7 us, 1.0 MB | 55.4 us | 101.5 us | 136.2 us | 144.0 us, 42.2 MB | | |
+
+Time grows in proportion to the plan. Eight joins take longer than sixteen because up to eight the planner looks at all join
+orders. Where no memory is given, it is at most 0.03 MB.
+
+### Correctness
+
+- The four new plans match DuckDB 2.0.1 with all their parameter sets at SF0.01, also where nearly all prices are zero, and with the
+  first set at SF1 and SF10. Where Q8 divides zero by zero, the plan gives null and DuckDB nan.
+- 11,997 random queries in SQL match DuckDB, and three on which DuckDB contradicts itself are left out.
+- 440,000 random plans match the interpreter with four strategies and with one and six workers. The first 12,000 found nothing any more;
+  the others found six errors, each in fewer than one plan of five thousand: values of an entry whose group has no row, the
+  count read in place of a column, negative numbers next to a column with 128 bits, a maximum that an outer join lacks, a
+  key that is always null, and scalars that took the last registers. Timing found one that they did not: a plan for Q8 that was
+  faster than it could be had lost the lower bound of a filter.
+- The unit tests and 1,100 random plans ran under the address, undefined behavior and thread sanitizers.
+
 ## M3 and M5, 2027-01-01
 
 Queries in SQL over a catalog. The machine is the same as for M0. `scripts/bench_sql.py 1` prints the first table.

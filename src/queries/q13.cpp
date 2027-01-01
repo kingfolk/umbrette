@@ -76,4 +76,24 @@ GROUP BY c_count ORDER BY custdist DESC, c_count DESC)", q.first, q.second);
 
 Query q13() { return makeQuery<Q13>(); }
 
+namespace {
+struct Q13Plan : Q13 {
+  static constexpr std::string_view kName = "q13-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto order = b.scan<Orders>();
+    const auto usual = b.filter(order, {!b.like(order[Orders::comment], std::format("%{}%{}%", q.first, q.second))});
+    const auto orders = b.aggregate(usual, {order[Orders::custkey]}, plan::Grouping::Local);
+    const auto customer = b.scan<Customer>();
+    const auto all = b.hashProbe(customer, orders, customer[Customer::custkey], plan::Join::Outer);
+    const auto counted = b.value(b.fromEntry(all, b.countRows(orders)));
+    // The largest count says how many groups there can be when this pipeline begins.
+    const auto groups = b.aggregate(all, {counted.isNull().choose(b.constant(Count{0}), counted)}, plan::Grouping::Local);
+    const auto customers = b.countRows(groups), count = b.groupKey(groups, 0);
+    b.output(b.topK(groups, UINT32_MAX, {{.column = customers, .descending = true}, {.column = count, .descending = true}}), {count, customers});
+  }
+};
+} // namespace
+
+Query q13Plan() { return makePlanQuery<Q13Plan>(); }
+
 } // namespace umb

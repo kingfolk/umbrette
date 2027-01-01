@@ -30,4 +30,5 @@ void testCatalog();                    // catalog_tests.cpp
 void testPlans(umb::WorkerPool& pool); // plan_tests.cpp
 void testSql(umb::WorkerPool& pool);   // sql_tests.cpp
 /// With the random plans [first, last). typed_plan_tests.cpp
+void testTypedPlans(umb::WorkerPool& pool);
 void testTypedPlans(umb::WorkerPool& pool, uint64_t first, uint64_t last);

@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -196,6 +197,8 @@ struct TestData {
 
 /// The number does not fit. The compiled plan may compute it or not, because it is free to leave out what nobody needs.
 struct TooLarge {};
+/// Joins on joins can have billions of rows, and here each takes a kilobyte.
+struct TooManyRows {};
 
 bool matchesNaively(std::string_view s, std::string_view pattern) {
   if (pattern.empty()) return s.empty();
@@ -205,8 +208,10 @@ bool matchesNaively(std::string_view s, std::string_view pattern) {
 
 class Interpreter {
 public:
+  using Key = std::vector<std::pair<bool, Int>>; // whether it is null, and its number
   /// A row that the plan has put together. Columns that are computed once, such as aggregates, are in `values`.
   struct Row {
+    Key key = {}; // of a group
     std::map<uint32_t, uint64_t> position;
     std::map<uint32_t, std::shared_ptr<const Row>> entry;
     std::map<uint32_t, Cell> values;
@@ -215,6 +220,8 @@ public:
   Interpreter(const Plan& plan, const TestData& data, std::span<const std::string> patterns) : plan_(plan), data_(data), patterns_(patterns) {}
 
   std::vector<std::vector<Cell>> run() {
+    for (const Expr& e : plan_.exprs) // generated code reads them before the first row, also if none comes
+      if (const auto* scalar = std::get_if<Scalar>(&e)) evaluate(*scalar, {});
     const auto& output = std::get<Output>(plan_.nodes[plan_.output.index]);
     std::vector<std::vector<Cell>> rows;
     for (const Row& r : rowsOf(output.input)) {
@@ -371,7 +378,6 @@ private:
     return entry ? valueOf(std::get<FromEntry>(c.value).kept, *entry) : Cell{};
   }
 
-  using Key = std::vector<std::pair<bool, Int>>;
   Key keyOf(List<ExprId> keys, const Row& row) {
     Key key;
     for (ExprId e : list(keys)) {
@@ -383,8 +389,13 @@ private:
   static bool hasNull(const Key& key) { return std::ranges::any_of(key, &std::pair<bool, Int>::first); }
 
   std::multimap<Key, std::shared_ptr<const Row>> tableOf(NodeId id) {
-    const auto& build = std::get<HashBuild>(node(id));
     std::multimap<Key, std::shared_ptr<const Row>> table;
+    if (std::holds_alternative<Aggregate>(node(id)) || std::holds_alternative<GroupJoin>(node(id))) {
+      for (const Row& r : rowsOf(id))
+        if (!hasNull(r.key)) table.emplace(r.key, std::make_shared<Row>(r));
+      return table;
+    }
+    const auto& build = std::get<HashBuild>(node(id));
     for (const Row& r : rowsOf(build.input)) {
       const Key key = keyOf(build.keys, r);
       if (hasNull(key) || (build.duplicates == Duplicates::Drop && table.contains(key))) continue;
@@ -412,19 +423,23 @@ private:
     std::vector<Row> rows;
     const Node& n = node(id);
     if (const auto* scan = std::get_if<Scan>(&n)) {
-      for (uint64_t i = 0; i < data_.tables[scan->table]->rows(); ++i) rows.push_back({{{id.index, i}}, {}, {}});
+      for (uint64_t i = 0; i < data_.tables[scan->table]->rows(); ++i) rows.push_back({.position = {{id.index, i}}});
     } else if (const auto* project = std::get_if<Project>(&n)) {
       rows = rowsOf(project->input);
     } else if (const auto* filter = std::get_if<Filter>(&n)) {
       for (Row& r : rowsOf(filter->input))
-        if (std::ranges::all_of(list(filter->predicates), [&](ExprId p) { const Cell c = valueOf(p, r); return !c.null && c.number; })) rows.push_back(std::move(r));
+        if (std::ranges::count_if(list(filter->predicates), [&](ExprId p) { const Cell c = valueOf(p, r); return !c.null && c.number; }) == filter->predicates.count) // all are computed
+          rows.push_back(std::move(r));
     } else if (const auto* probe = std::get_if<HashProbe>(&n)) {
       const auto table = tableOf(probe->build);
       for (Row& r : rowsOf(probe->input)) {
         const Key key = keyOf(probe->keys, r);
         const auto [first, last] = hasNull(key) ? std::pair(table.end(), table.end()) : table.equal_range(key);
         const bool found = first != last;
-        const auto pass = [&](std::shared_ptr<const Row> e) { rows.push_back(r), rows.back().entry[id.index] = std::move(e); };
+        const auto pass = [&](std::shared_ptr<const Row> e) {
+          if (rows.size() == 200'000) throw TooManyRows();
+          rows.push_back(r), rows.back().entry[id.index] = std::move(e);
+        };
         switch (probe->join) {
         case Join::Inner:
         case Join::Outer:
@@ -488,7 +503,8 @@ private:
     }
     for (auto& [key, group] : groups) {
       auto& [entry, members] = group;
-      fill(id, rows.emplace_back(), [&](const Column& c) -> Cell {
+      rows.emplace_back().key = key;
+      fill(id, rows.back(), [&](const Column& c) -> Cell {
         if (const auto* k = std::get_if<GroupKey>(&c.value)) return {key[k->index].first, key[k->index].second};
         if (const auto* kept = std::get_if<FromEntry>(&c.value)) return valueOf(kept->kept, *entry);
         return aggregated(std::get<Aggregated>(c.value), members);
@@ -532,7 +548,7 @@ public:
   /// Returns whether the order of the result is defined.
   bool make() {
     for (uint64_t n = pick(3); n; --n) scalars_.push_back(scalar());
-    Stream s = scan(0);
+    Stream s = chance(8) ? groupJoin() : scan(0);
     for (uint64_t n = pick(3); n; --n) join(s);
     if (chance(3)) filter(s);
     if (chance(4)) collect(s);
@@ -555,6 +571,8 @@ private:
     Type type;
     std::optional<ColumnId> text = {}; // of the scan, so that it can be tested
     bool exact = true;                 // no sum of doubles, which depends on the order
+    bool unique = false;               // as long as no join multiplies the rows
+    bool positive = false;             // or zero, and never null
   };
   /// Rows and what is known about them.
   struct Stream {
@@ -579,7 +597,9 @@ private:
     for (uint32_t c = 0; c < t.columns(); ++c) {
       if (!*t.column(c).name) continue;
       const ColumnId id = plan_.add(Column{node, TableColumn{c}});
-      Term term{b_.value(id), t.column(c).type};
+      const ColumnSchema& schema = t.column(c);
+      Term term{b_.value(id), schema.type};
+      term.unique = schema.unique, term.positive = schema.type == decimal(2) && !schema.nullable && schema.base >= 0;
       if (term.type.kind == Kind::Text) term.text = id, term.type.table = static_cast<uint16_t>(table), term.type.column = static_cast<uint16_t>(c);
       s.terms.push_back(term);
     }
@@ -699,7 +719,7 @@ private:
       const Term& t = s.terms[pick(s.terms.size())];
       const ColumnId c = b_.computed(rows, t.value);
       if (std::ranges::find(all.columns, c) != all.columns.end()) continue;
-      all.terms.push_back({b_.value(c), t.type, {}, t.exact}), all.columns.push_back(c);
+      all.terms.push_back({b_.value(c), t.type, {}, t.exact, t.unique && !s.multiplied}), all.columns.push_back(c);
     }
     const ColumnId c = b_.computed(rows, value(s, decimal(2), 2));
     all.terms.push_back({b_.value(c), decimal(2)}), all.columns.push_back(c);
@@ -719,8 +739,9 @@ private:
     Stream build = scan(1 + static_cast<uint32_t>(pick(2)));
     if (chance(4)) join(build);
     if (chance(6)) aggregate(build);
-    if (build.multiplied) collect(build);
     const auto kind = std::array{Join::Inner, Join::Inner, Join::Semi, Join::Anti, Join::Outer, Join::Mark}[pick(6)];
+    if (chance(3)) return joinDirect(s, build, kind);
+    if (build.multiplied) collect(build);
     std::vector<Value> mine, theirs;
     for (uint64_t n = chance(3) ? 2 : 1; n; --n) {
       const Type type = chance(4) ? kColor : decimal(0);
@@ -740,24 +761,118 @@ private:
     }
   }
 
-  void aggregate(Stream& s) {
-    std::vector<Term> keys;
-    for (uint64_t n = pick(4); n; --n) {
-      const Type type = std::array{decimal(0), decimal(0), decimal(2), kColor, kDate, kBool}[pick(6)];
-      keys.push_back({chance(3) ? value(s, type, 1) : leaf(s, type), type});
+  /// A lookup in a direct table: of groups, of rows with a unique key, or of whether there are any rows.
+  void joinDirect(Stream& s, Stream& build, Join kind) {
+    const bool any = kind != Join::Inner && kind != Join::Outer;
+    std::vector<Term> mine, theirs;
+    const auto match = [&](Type type, std::optional<Value> y) {
+      const auto x = column(s, type);
+      mine.push_back({x ? *x : constant(type, 1), type}), theirs.push_back({y ? *y : constant(type, 1), type});
+    };
+    const auto valuesOf = [](const std::vector<Term>& terms) {
+      std::vector<Value> values;
+      for (const Term& t : terms) values.push_back(t.value);
+      return values;
+    };
+    const auto unique = std::ranges::find_if(build.terms, &Term::unique);
+    NodeId table;
+    if (chance(4)) {
+      build = groupJoin();
+      table = build.node;
+      mine.push_back({column(s, decimal(0)).value_or(constant(decimal(0), 1)), decimal(0)});
+    } else if (unique != build.terms.end() && !build.multiplied && chance(2)) {
+      match(unique->type, unique->value);
+      if (chance(4)) match(kColor, column(build, kColor));
+      if (chance(3)) std::ranges::reverse(mine), std::ranges::reverse(theirs);
+      table = b_.hashBuild(build.node, valuesOf(theirs), Duplicates::Refuse, Placement::Direct);
+    } else {
+      for (uint64_t n = 1 + pick(2); n; --n) {
+        const Type type = chance(3) ? kColor : chance(6) ? kBool : decimal(0);
+        match(type, column(build, type));
+      }
+      if (any && chance(2)) {
+        table = b_.hashBuild(build.node, valuesOf(theirs), Duplicates::Drop, Placement::Direct);
+      } else {
+        aggregate(build, theirs, chance(3) ? Grouping::Local : Grouping::Shared);
+        table = build.node;
+      }
     }
-    aggregate(s, keys, Grouping::Hash);
+    s.node = b_.hashProbe(s.node, table, valuesOf(mine), kind);
+    s.ends = false;
+    if (kind == Join::Mark) s.terms.push_back({b_.value(b_.found(s.node)), kBool});
+    if (any) return;
+    for (uint64_t n = 1 + pick(5); n; --n) {
+      const size_t i = pick(build.terms.size());
+      const Term& t = build.terms[i];
+      const ColumnId kept = build.ends && build.node == table ? build.columns[i] : b_.computed(table, t.value);
+      s.terms.push_back({b_.value(b_.fromEntry(s.node, kept)), t.type, {}, t.exact});
+    }
+  }
+
+  /// Rows of one table, grouped by the unique key of another one.
+  Stream groupJoin() {
+    Stream build = scan(1 + static_cast<uint32_t>(pick(2))), s = scan(static_cast<uint32_t>(pick(2)));
+    if (chance(3)) join(s);
+    const Placement placement = chance(2) ? Placement::Direct : Placement::Hashed;
+    const Value key = std::ranges::find_if(build.terms, &Term::unique)->value;
+    const NodeId table = b_.hashBuild(build.node, key, chance(2) && placement == Placement::Hashed ? Duplicates::Drop : Duplicates::Refuse, placement);
+    const NodeId groups = b_.groupJoin(s.node, table, *column(s, decimal(0)));
+    Stream all{groups, {}, false, true};
+    for (uint64_t n = 1 + pick(4); n; --n) {
+      const size_t i = chance(3) ? 0 : pick(build.terms.size()); // most often the key
+      const Term& t = build.terms[i];
+      const ColumnId c = b_.fromEntry(groups, b_.computed(table, t.value));
+      if (std::ranges::find(all.columns, c) != all.columns.end()) continue;
+      all.terms.push_back({b_.value(c), t.type, {}, t.exact, t.unique}), all.columns.push_back(c);
+      if (chance(3)) s.terms.push_back({b_.value(c), t.type, {}, t.exact}); // can be aggregated, too
+    }
+    addAggregates(s, all, Grouping::Shared);
+    return all;
+  }
+
+  void aggregate(Stream& s) {
+    const Grouping grouping = std::array{Grouping::Hash, Grouping::Hash, Grouping::Shared, Grouping::Local, Grouping::Array}[pick(5)];
+    const bool few = grouping != Grouping::Hash; // there are not too many possible keys
+    std::vector<Term> keys;
+    for (uint64_t n = pick(few ? 3 : 4); n; --n) {
+      const Type type = few ? std::array{decimal(0), kColor, kBool}[pick(3)] : std::array{decimal(0), decimal(0), decimal(2), kColor, kDate, kBool}[pick(6)];
+      const auto counted = column(s, {.kind = Kind::Count});
+      if (counted && chance(3)) keys.push_back({*counted, {.kind = Kind::Count}});
+      else if (few) keys.push_back({leaf(s, type), type});
+      else keys.push_back({chance(3) ? value(s, type, 1) : leaf(s, type), type});
+    }
+    aggregate(s, keys, keys.empty() ? Grouping::Hash : grouping);
+  }
+  /// A number that is never negative.
+  Value positive(const Stream& s) {
+    for (const Term& t : s.terms)
+      if (t.positive && chance(2)) return t.value;
+    return condition(s, 1).choose(constant(decimal(2), between(0, 5)), constant(decimal(2), between(0, 3)));
   }
   void aggregate(Stream& s, std::span<const Term> keys, Grouping grouping) {
     std::vector<Value> values;
     for (const Term& k : keys) values.push_back(k.value);
     const NodeId groups = b_.aggregate(s.node, values, grouping);
     Stream all{groups, {}, false, true};
-    const auto add = [&](ColumnId c, Type type, bool exact) {
-      if (std::ranges::find(all.columns, c) != all.columns.end()) return;
-      all.terms.push_back({b_.value(c), type, {}, exact}), all.columns.push_back(c);
-    };
-    for (uint32_t i = 0; i < keys.size(); ++i) add(b_.groupKey(groups, i), keys[i].type, true);
+    for (uint32_t i = 0; i < keys.size(); ++i) add(all, b_.groupKey(groups, i), keys[i].type, true);
+    addAggregates(s, all, grouping, keys);
+    s = all;
+  }
+  void add(Stream& all, ColumnId c, Type type, bool exact) {
+    if (std::ranges::find(all.columns, c) != all.columns.end()) return;
+    all.terms.push_back({b_.value(c), type, {}, exact}), all.columns.push_back(c);
+  }
+  void addAggregates(const Stream& s, Stream& all, Grouping grouping, std::span<const Term> keys = {}) {
+    const NodeId groups = all.node;
+    const auto add = [&](ColumnId c, Type type, bool exact) { this->add(all, c, type, exact); };
+    if (grouping == Grouping::Local) {
+      for (uint64_t n = 1 + pick(3); n; --n) {
+        if (chance(3)) add(b_.countRows(groups), {.kind = Kind::Count}, true);
+        else if (chance(3)) add(b_.aggregated(groups, Function::Count, value(s, kDouble, 1)), {.kind = Kind::Count}, true);
+        else add(b_.sum(groups, positive(s)), decimal(2), true);
+      }
+      return;
+    }
     for (uint64_t n = 1 + pick(6); n; --n) {
       switch (pick(8)) {
       case 0: add(b_.countRows(groups), {.kind = Kind::Count}, true); break;
@@ -773,18 +888,20 @@ private:
       }
       case 3: if (!keys.empty()) {
         const Term& k = keys[pick(keys.size())];
-        if (grouping == Grouping::Hash || k.type != kBool) add(b_.aggregated(groups, Function::Any, k.value), k.type, true);
+        if (grouping != Grouping::Array || k.type != kBool) add(b_.aggregated(groups, Function::Any, k.value), k.type, true);
         break;
       } [[fallthrough]];
-      case 4: add(b_.sum(groups, value(s, kDouble, 1)), kDouble, false); break;
-      case 5: add(b_.average(groups, value(s, chance(3) ? kDouble : decimal(2), 1)), kDouble, false); break;
+      case 4:
+        if (grouping == Grouping::Shared) add(b_.sum(groups, positive(s)), decimal(2), true);
+        else add(b_.sum(groups, value(s, kDouble, 1)), kDouble, false);
+        break;
+      case 5: add(b_.average(groups, value(s, chance(3) && grouping != Grouping::Shared ? kDouble : decimal(2), 1)), kDouble, false); break;
       default: {
         const Type type = decimal(std::array<uint8_t, 3>{0, 2, 4}[pick(3)]);
         add(b_.sum(groups, value(s, type, 2)), type, true);
       }
       }
     }
-    s = all;
   }
 
   /// A value from a query with a single row.
@@ -825,7 +942,7 @@ private:
 
 std::string toString(const std::vector<Cell>& row) {
   std::string s;
-  for (const Cell& c : row) s += c.null ? " null" : c.real != 0 ? std::format(" {}", c.real) : std::format(" {}", static_cast<int64_t>(c.number));
+  for (const Cell& c : row) s += c.null ? " null" : c.real != 0 ? std::format(" {}", c.real) : std::format(" {}", c.number);
   return s;
 }
 
@@ -884,11 +1001,13 @@ void compare(const CompiledPlan& plan, const TestData& data, std::span<const Typ
       if (got.size() != want->size()) difference = std::format("{} rows instead of {}", got.size(), want->size());
       for (size_t r = 0; difference.empty() && r < got.size(); ++r)
         for (size_t c = 0; c < types.size(); ++c)
-          if (!isClose(types[c], got[r][c], (*want)[r][c])) difference = std::format("row {} is{} instead of{}", r, toString(got[r]), toString((*want)[r]));
+          if (!isClose(types[c], got[r][c], (*want)[r][c])) difference = std::format("column {} of row {} is{} instead of{}", c, r, toString(got[r]), toString((*want)[r]));
       check(difference.empty(), std::format("{}: {}", title, difference));
     }
   } catch (const std::overflow_error&) {
     check(!want, std::format("{}: overflow", title));
+  } catch (const std::runtime_error& e) { // some of the plans ask for huge tables
+    check(std::string_view(e.what()).contains("too much memory"), std::format("{}: {}", title, e.what()));
   }
   check(memoryInUse() == before, std::format("{}: everything is given back", title));
 }
@@ -903,21 +1022,20 @@ extern "C" void onCrash(int signal) {
   std::raise(signal);
 }
 
-} // namespace
-
-void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
+void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds) {
   const TestData usual({1500, 120, 25}, 5), empty({0, 3, 0}, 6), large({30'000, 200, 10}, 7), noPartners({300, 0, 1}, 8);
   Compiler compiler;
-  if (last - first == 1) compiler.onCompile = [](const char* table, const ir::Function& fn) { std::println(stderr, "{}:\n{}", table, fn.dump()); };
+  if (seeds.size() == 1) compiler.onCompile = [](const char* table, const ir::Function& fn) { std::println(stderr, "{}:\n{}", table, fn.dump()); };
   for (int signal : {SIGSEGV, SIGBUS, SIGILL}) std::signal(signal, onCrash);
-  uint64_t found = 0, overflows = 0, refused = 0;
-  for (uint64_t seed = first; seed < last; ++seed) {
+  setMemoryLimit(size_t{512} << 20);
+  uint64_t found = 0, overflows = 0, refused = 0, skipped = 0;
+  for (const uint64_t seed : seeds) {
     currentPlan = seed;
     const TestData& data = seed % 20 == 3 ? empty : seed % 20 == 7 ? noPartners : seed % 40 == 11 ? large : usual;
     Plan plan;
     RandomPlan random(plan, data, seed);
     const bool ordered = random.make();
-    if (last - first == 1) std::println(stderr, "{}", toString(plan));
+    if (seeds.size() == 1) std::println(stderr, "{}", toString(plan));
     Interpreter interpreter(plan, data, random.patterns());
     const std::vector<Type> types = interpreter.types();
     std::optional<Table> want;
@@ -930,6 +1048,9 @@ void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
       if (!ordered) std::ranges::stable_sort(*want, [&](const auto& a, const auto& b) { return comesBefore(types, a, b); });
     } catch (const TooLarge&) {
       ++overflows;
+    } catch (const TooManyRows&) {
+      ++skipped;
+      continue;
     }
     for (Strategy strategy : kStrategies) {
       const std::string title = std::format("typed plan {} with strategy {}", seed, name(strategy));
@@ -937,11 +1058,28 @@ void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
         const CompiledPlan compiled(compiler, plan, data.data(), strategy);
         for (WorkerPool* p : {&WorkerPool::serial(), &pool}) compare(compiled, data, types, want, ordered, *p, std::format("{}, {} workers", title, p->size()));
       } catch (const ir::CompileError& e) {
-        if (std::string_view(e.what()).contains("the keys take more than 64 bits")) ++refused; // counts strategies; there is no way around this limit yet
+        const std::string_view what = e.what();
+        if (what.contains("the keys take more than 64 bits") || what.contains("too many values for a")) ++refused; // counts strategies; there is no way around this limit yet
         else check(false, std::format("{}: {}", title, e.what()));
       }
     }
   }
-  const uint64_t plans = last - first;
-  check(found > plans * 10 && overflows < plans / 4 && refused < plans, std::format("typed plans: {} rows, {} overflows, {} refused", found, overflows, refused));
+  setMemoryLimit(0);
+  const uint64_t plans = seeds.size();
+  check(plans < 100 || (found > plans * 10 && overflows < plans / 4 && refused < plans && skipped <= plans / 20), std::format("typed plans: {} rows, {} overflows, {} refused, {} skipped", found, overflows, refused, skipped));
+}
+
+} // namespace
+
+void testTypedPlans(WorkerPool& pool) {
+  std::vector<uint64_t> seeds(400);
+  std::iota(seeds.begin(), seeds.end(), 0);
+  // Each of these has found an error that the others do not find. They are of no use when the generator has changed.
+  for (uint64_t seed : {40802, 41874, 54874, 55410, 59171, 62429, 68640, 71159, 82364, 98115, 106758, 158898, 169075, 216615, 238741}) seeds.push_back(seed);
+  testSeeds(pool, seeds);
+}
+void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
+  std::vector<uint64_t> seeds(last - first);
+  std::iota(seeds.begin(), seeds.end(), first);
+  testSeeds(pool, seeds);
 }

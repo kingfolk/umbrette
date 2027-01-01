@@ -120,8 +120,8 @@ struct Computed {
   ExprId value;
   bool operator==(const Computed&) const = default;
 };
-/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild. Null if
-/// there is no entry.
+/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild, or any
+/// column of the Aggregate or GroupJoin. Null if there is no entry.
 struct FromEntry {
   ColumnId kept;
   bool operator==(const FromEntry&) const = default;
@@ -170,11 +170,16 @@ enum class Duplicates : uint8_t {
   Keep,   // a probe finds all of them
   Drop,   // only one of them stays
 };
-/// Collects the rows in a hash table, except those where a key is null.
+enum class Placement : uint8_t {
+  Hashed,
+  Direct, // an entry for every possible combination of keys, where the keys say. Not if there can be several for a key
+};
+/// Collects the rows in a table, except those where a key is null.
 struct HashBuild {
   NodeId input;
   List<ExprId> keys;
   Duplicates duplicates = Duplicates::Refuse;
+  Placement placement = Placement::Hashed;
 };
 enum class Join : uint8_t {
   Inner, // a row for each entry with these keys
@@ -183,7 +188,8 @@ enum class Join : uint8_t {
   Outer, // like Inner, but rows without an entry stay as well
   Mark,  // all rows; the column Found tells whether there is an entry
 };
-/// Looks into `build`, a HashBuild. No entry has the keys of a row if one of them is null.
+/// Looks into `build`, a HashBuild, an Aggregate that is Shared or Local, or a GroupJoin, of which only entries with a row
+/// count. No entry has the keys of a row if one of them is null.
 struct HashProbe {
   NodeId input, build;
   List<ExprId> keys;
@@ -192,7 +198,12 @@ struct HashProbe {
 enum class Grouping : uint8_t {
   Array, // with a group for every possible combination, so only keys with few values are allowed. Groups have the order of their keys
   Hash,
+  Shared, // like Array, but there is only one, in which all workers change the groups by atomic instructions. So there can
+          // be many groups, but no sums of doubles
+  Local,  // like Shared, but each worker adds up in arrays of its own, which are added to the groups at the end. Only for
+          // counts and for sums of numbers that are never negative
 };
+constexpr bool isDirect(Grouping g) { return g == Grouping::Shared || g == Grouping::Local; }
 /// A row for each combination of keys that occurs. Without keys there is always one row; if it stands for no rows, its
 /// sums and averages are null.
 struct Aggregate {
@@ -261,8 +272,15 @@ struct Plan {
   std::pmr::vector<TextPattern> patterns;
   NodeId output; // an Output
 
+  /// What has been added, to find it again.
+  struct Known {
+    explicit Known(std::pmr::memory_resource* memory) : hashes(memory), slots(memory) {}
+    std::pmr::vector<uint32_t> hashes;
+    std::pmr::vector<uint32_t> slots; // a hash table with positions counted from 1, or empty if there are only few
+  };
+
 private:
-  std::pmr::vector<uint32_t> exprHashes_, columnHashes_;
+  Known knownExprs_, knownColumns_;
 };
 /// For people to read. A column is a number after #, and each node names those that it adds.
 std::string toString(const Plan& plan);
@@ -272,6 +290,13 @@ std::string toString(const Plan& plan);
 /// A type of constants.
 template <class L>
 concept Literal = requires { typeOf<L>(); };
+template <Literal L>
+Constant constantOf(L v) {
+  Constant c{typeOf<L>(), {}};
+  if constexpr (std::same_as<L, ShortString>) c.raw = v.words();
+  else c.raw[0] = v.raw;
+  return c;
+}
 
 /// An expression, for writing others with operators. Whether the types fit is checked with the plan.
 class Value {
@@ -314,10 +339,7 @@ private:
   Value with(UnaryOp op, uint32_t amount = 0) const { return {plan_, plan_->add(Expr(Unary{op, id_, amount}))}; }
   template <class L>
   Value constant(L v) const {
-    Constant c{typeOf<L>(), {}};
-    if constexpr (std::same_as<L, ShortString>) c.raw = v.words();
-    else c.raw[0] = v.raw;
-    return {plan_, plan_->add(Expr(c))};
+    return {plan_, plan_->add(Expr(constantOf(v)))};
   }
   Plan* plan_;
   ExprId id_;
@@ -345,13 +367,33 @@ public:
   template <class Table>
   ScanOf<Table> scan() { return {plan_, plan_->add(Scan{kTableNumber<Table>})}; }
 
+  /// Whether a text column of the table that the pipeline scans matches the pattern.
+  Value like(Value text, std::string_view pattern) {
+    const uint32_t index = plan_->add(TextPattern{TextFilter::Test::Like, LikePattern(pattern)});
+    return {plan_, plan_->add(Expr(TextTest{std::get<ColumnRef>(plan_->exprs[text.id().index]).column, index}))};
+  }
+  /// bytes[v - first] as a value of the type, or null for other values.
+  Value mapped(Value v, int64_t first, std::span<const uint8_t> bytes, Type type) {
+    return {plan_, plan_->add(Expr(Mapped{v.id(), first, plan_->list(bytes), type}))};
+  }
+  /// test(x) for a value from `first` to `last`, asked for all of them now.
+  template <class F>
+  Value where(Value v, uint8_t first, uint8_t last, F&& test) {
+    std::array<uint8_t, 256> results;
+    for (unsigned x = first; x <= last; ++x) results[x - first] = test(x);
+    return mapped(v, first, std::span(results).first(last - first + 1u), typeOf<bool>());
+  }
+
   NodeId filter(NodeId input, std::span<const Value> predicates) { return plan_->add(Filter{input, list(predicates)}); }
   NodeId filter(NodeId input, std::initializer_list<Value> predicates) { return filter(input, std::span(predicates)); }
   NodeId project(NodeId input) { return plan_->add(Project{input}); }
-  NodeId hashBuild(NodeId input, std::span<const Value> keys, Duplicates duplicates = Duplicates::Refuse) {
-    return plan_->add(HashBuild{input, list(keys), duplicates});
+  NodeId hashBuild(NodeId input, std::span<const Value> keys, Duplicates duplicates = Duplicates::Refuse, Placement placement = Placement::Hashed) {
+    return plan_->add(HashBuild{input, list(keys), duplicates, placement});
   }
-  NodeId hashBuild(NodeId input, Value key, Duplicates duplicates = Duplicates::Refuse) { return hashBuild(input, std::span(&key, 1), duplicates); }
+  NodeId hashBuild(NodeId input, Value key, Duplicates duplicates = Duplicates::Refuse, Placement placement = Placement::Hashed) {
+    return hashBuild(input, std::span(&key, 1), duplicates, placement);
+  }
+  NodeId directBuild(NodeId input, Value key) { return hashBuild(input, key, Duplicates::Refuse, Placement::Direct); }
   NodeId hashProbe(NodeId input, NodeId build, std::span<const Value> keys, Join join = Join::Inner) {
     return plan_->add(HashProbe{input, build, list(keys), join});
   }
@@ -375,6 +417,9 @@ public:
   ColumnId average(NodeId node, Value v) { return aggregated(node, Function::Average, v); }
   ColumnId aggregated(NodeId node, Function function, Value v) { return plan_->add(Column{node, Aggregated{function, v.id()}}); }
   ColumnId found(NodeId node) { return plan_->add(Column{node, Found{}}); }
+  template <Literal L>
+  Value constant(L v) { return {plan_, plan_->add(Expr(constantOf(v)))}; }
+  Value null(Type type) { return {plan_, plan_->add(Expr(Constant{.type = type, .raw = {}, .null = true}))}; }
   /// The column in an expression.
   Value value(ColumnId column) { return {plan_, plan_->add(Expr(ColumnRef{column}))}; }
 

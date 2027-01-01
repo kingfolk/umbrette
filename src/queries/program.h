@@ -247,8 +247,8 @@ Query makePlanQuery() {
               },
               [](size_t set) { return Q::sql(kSets.at(set)); }};
   query.plan = [](plan::Plan& plan, size_t set) { Q::plan(plan::Builder(plan), kSets.at(set)); };
-  query.reference = [](const Tpch& t, size_t set) { return Q::reference(t, kSets.at(set)); };
-  query.baselines = Q::kBaselines;
+  if constexpr (requires { &Q::reference; }) query.reference = [](const Tpch& t, size_t set) { return Q::reference(t, kSets.at(set)); };
+  if constexpr (requires { Q::kBaselines; }) query.baselines = Q::kBaselines;
   return query;
 }
 
@@ -263,6 +263,6 @@ std::span<const Query> planQueries();
 Query q1(), q2(), q3(), q4(), q5(), q6(), q7(), q8(), q9(), q10(), q11(), q12(), q13(), q14(), q15(), q16(), q17(), q18(), q19(),
     q20(), q21(), q22();
 Query q1Layout(), q3Layout(), q6Layout();
-Query q1Plan(), q3Plan(), q6Plan();
+Query q1Plan(), q3Plan(), q6Plan(), q8Plan(), q13Plan(), q16Plan(), q21Plan();
 
 } // namespace umb

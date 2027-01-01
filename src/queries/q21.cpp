@@ -96,4 +96,46 @@ GROUP BY s_name ORDER BY numwait DESC, s_name LIMIT 100)", q.nation.view());
 
 Query q21() { return makeQuery<Q21>(); }
 
+namespace {
+struct Q21Plan : Q21 {
+  static constexpr std::string_view kName = "q21-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto nation = b.scan<Nation>();
+    const auto nations = b.directBuild(b.filter(nation, {nation[Nation::name] == q.nation}), nation[Nation::nationkey]);
+    const auto supplier = b.scan<Supplier>();
+    const auto suppliers = b.directBuild(b.hashProbe(supplier, nations, supplier[Supplier::nationkey], plan::Join::Semi), supplier[Supplier::suppkey]);
+
+    const auto late = b.scan<Lineitem>();
+    const auto isLate = [](const auto& line) { return line[Lineitem::commitdate] < line[Lineitem::receiptdate]; };
+    const auto lateHere = b.filter(b.hashProbe(late, suppliers, late[Lineitem::suppkey], plan::Join::Semi), {isLate(late)});
+    const auto waiting = b.hashBuild(lateHere, late[Lineitem::orderkey], plan::Duplicates::Drop);
+
+    // If the first and the last supplier of an order are the same, there is no other one. The same for those who were late.
+    const auto line = b.scan<Lineitem>();
+    const auto all = b.groupJoin(line, waiting, line[Lineitem::orderkey]);
+    const auto suppkey = line[Lineitem::suppkey], lateSuppkey = isLate(line).choose(suppkey, b.null(typeOf<Key<Supplier>>()));
+    const auto of = [&](plan::Function f, plan::Value v) { return b.aggregated(all, f, v); };
+    const auto first = of(plan::Function::Min, suppkey), last = of(plan::Function::Max, suppkey);
+    const auto firstLate = of(plan::Function::Min, lateSuppkey), lastLate = of(plan::Function::Max, lateSuppkey);
+    const auto lateRows = of(plan::Function::Count, lateSuppkey);
+
+    const auto order = b.scan<Orders>();
+    const auto failed = b.filter(order, {order[Orders::orderstatus] == Char{'F'}});
+    const auto found = b.hashProbe(failed, all, order[Orders::orderkey]);
+    const auto kept = [&](plan::ColumnId c) { return b.value(b.fromEntry(found, c)); };
+    const auto alone = b.filter(found, {kept(firstLate) == kept(lastLate), kept(first) != kept(last)});
+    const auto counts = b.aggregate(alone, {kept(firstLate)}, plan::Grouping::Shared);
+    const auto numwait = b.sum(counts, kept(lateRows).rescale(0));
+
+    const auto named = b.hashProbe(counts, suppliers, b.value(b.groupKey(counts, 0)));
+    const auto rows = b.collect(named);
+    const auto name = b.computed(rows, b.value(b.fromEntry(named, b.computed(suppliers, supplier[Supplier::name]))));
+    const auto total = b.computed(rows, b.value(numwait));
+    b.output(b.topK(rows, 100, {{.column = total, .descending = true}, {name}}), {name, total});
+  }
+};
+} // namespace
+
+Query q21Plan() { return makePlanQuery<Q21Plan>(); }
+
 } // namespace umb

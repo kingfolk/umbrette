@@ -36,19 +36,15 @@ public:
 
   /// Sums can have more than 64 bits.
   __int128 number(size_t column, uint64_t row) const {
-    const uint64_t low = values_[column * rows_ + row];
-    const int64_t high = high_.empty() ? static_cast<int64_t>(low) >> 63 : high_[column * rows_ + row];
-    return static_cast<__int128>(static_cast<unsigned __int128>(static_cast<__int128>(high)) << 64 | low);
+    const auto low = static_cast<int64_t>(values_[column * rows_ + row]);
+    return high_.empty() ? low : low + (__int128{high_[column * rows_ + row]} << 64);
   }
   void setNumber(size_t column, uint64_t row, __int128 value) {
     const auto low = static_cast<int64_t>(value);
     values_[column * rows_ + row] = static_cast<uint64_t>(low);
     if (low == value && high_.empty()) return;
-    if (high_.empty()) {
-      high_.resize(values_.size());
-      for (size_t i = 0; i < values_.size(); ++i) high_[i] = static_cast<int64_t>(values_[i]) >> 63;
-    }
-    high_[column * rows_ + row] = static_cast<int64_t>(value >> 64);
+    high_.resize(values_.size());
+    high_[column * rows_ + row] = static_cast<int64_t>((value - low) >> 64);
   }
 
   std::string_view text(size_t column, uint64_t row) const {
@@ -65,7 +61,7 @@ private:
   uint64_t rows_;
   std::vector<uint64_t> values_;
   std::vector<bool> nulls_;   // empty if there are none
-  std::vector<int64_t> high_; // the upper half of every number, or empty if they all fit 64 bits
+  std::vector<int64_t> high_; // what the numbers have beyond 64 bits with a sign, in units of 2^64, or empty if they all fit
   std::string text_;
 };
 
@@ -104,6 +100,7 @@ struct RowSource {
   enum class Kind : uint8_t {
     Single,  // the state itself is the only row
     Groups,  // an array of `count` groups of `stride` bytes at `offset` in the state
+    Dense,   // the dense table at `offset` in the state, with entries of `stride` bytes
     Entries, // the hash table at `offset` in the state
     Rows     // the row store at `offset` in the state
   };
@@ -111,6 +108,10 @@ struct RowSource {
   uint32_t offset = 0, stride = 0, count = 0;
   uint32_t rowsAt = UINT32_MAX; // offset in a group or entry of how many rows it stands for. Those without any are left out
 
+  /// Of Groups and Dense: where the first one is.
+  const std::byte* begin(const std::byte* state) const;
+  /// The largest of the numbers with 64 bits at `field` in all rows, or 0 if there are none.
+  uint64_t largest(const std::byte* state, uint32_t field, WorkerPool& pool) const;
   /// Positions, at some of which there can be a row.
   uint64_t positions(const std::byte* state) const;
   /// Calls f(row) for the rows at positions [from, to).

@@ -79,6 +79,7 @@ build/umbrette query data/sf1 "select count(*) from orders where o_totalprice > 
 scripts/check.sh q3 1           # all parameter sets of a query against DuckDB, handwritten and in SQL
 scripts/check_random.py 0 100   # random queries over random tables against DuckDB
 scripts/bench_sql.py 1          # from SQL to code and to the result, all queries
+scripts/bench_sizes.py          # compile time and memory of queries that get larger and larger
 build/umbrette tpch data/sf1    # compile and execution times of all queries
 build/umbrette bench q1 data/sf1 # compile latency and execution time on one thread
 build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
@@ -332,9 +333,9 @@ const plan::CompiledPlan compiled(compiler, plan, tableData(tables), Strategy::V
 const Result result = compiled.run(pool); // columns with types, in batches
 ```
 
-`q1-plan`, `q3-plan` and `q6-plan` are written like this. They have no state struct, no code of their own that is called while
-compiling, and none that makes the result. Their machine code has as many instructions as that of the handwritten plans,
-and for Q6 it is the same, byte for byte.
+`q1-plan`, `q3-plan`, `q6-plan`, `q8-plan`, `q13-plan`, `q16-plan` and `q21-plan` are written like this. They have no state struct, no
+code of their own that is called while compiling, and none that makes the result. The machine code of the first three has as many
+instructions as that of the handwritten plans, and for Q6 it is the same, byte for byte.
 
 - **Only what is needed.** A column that nobody uses is neither read nor stored nor computed. Equal expressions are one
   expression, and an average shares the sum and the count of its group.
@@ -347,8 +348,15 @@ and for Q6 it is the same, byte for byte.
 - **Formatting comes last.** The result has batches of raw values and the type of each column; the command line prints
   them.
 
-Compiling takes 1.5 us for Q6, 2.3 for Q1 and 4.2 for Q3, which is 0.5 to 1 us more than for the handwritten plans. Putting
-the plan together adds 0.2 to 0.4 us.
+Compiling takes 1.5 us for Q6, 2.4 for Q1, 2.6 for Q13, 3.7 for Q3 and 10.9 for Q8, which is 0.5 to 4 us more than for the
+handwritten plans. Putting the plan together adds 0.2 to 0.9 us.
+
+A plan also says where its tables are. A hash build can be *direct*: an array with an entry for each key, as in the dense tables
+below. One field of an entry that is never zero tells whether there is a row, and if there is none, the entry gets a byte for it.
+The size comes from the range of the key, or is measured when the pipeline begins: from the largest count that an
+earlier pipeline has found, as in Q13, or the largest value in a column. Groups can lie in an array for each worker, in one that all
+workers share and update with atomic instructions, or in a hash table. Joins can look things up in such groups without
+another table.
 
 The SQL front end uses more of these plans than the three queries do: joins with several matches or none, nulls, groups in
 hash tables, rows that one pipeline leaves for the next one, and arithmetic with a sign. Where a join can pass on several

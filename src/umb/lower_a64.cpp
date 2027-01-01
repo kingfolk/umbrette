@@ -110,6 +110,11 @@ public:
       a_.mov(a64::w0, static_cast<uint32_t>(Status::Overflow));
       a_.b(exit);
     }
+    if (repeatedUsed_) {
+      a_.bind(repeated_);
+      a_.mov(a64::w0, static_cast<uint32_t>(Status::Repeated));
+      a_.b(exit);
+    }
     for (const Growth& g : growths_) emitGrowth(g, exit);
     asmjit::Label entry = body;
     if (saved || spilled) {
@@ -200,7 +205,10 @@ private:
   }
   uint8_t allocTemp() { return alloc(kTempFirst); }
   /// Whether `n` more registers can be fixed without leaving too few for what changes with each row.
-  bool hasRoom(int n = 1) const { return std::popcount(freeRegs_ & (kFixedFirst | kCalleeSaved)) >= n && std::popcount(freeRegs_) - n >= kLeftFree; }
+  bool hasRoom(int n = 1) const {
+    n += (wantsHashFactor_ && hashFactor_ == kNone) + (wantsTags_ && tags_ == kNone); // they are fixed in any case
+    return std::popcount(freeRegs_ & (kFixedFirst | kCalleeSaved)) >= n && std::popcount(freeRegs_) - n >= kLeftFree;
+  }
 
   /// Puts the value that was not used for the longest time on the stack and returns its register.
   uint8_t spill() {
@@ -261,6 +269,7 @@ private:
       a_.ldr(x(state), a64::ptr(morsel_, offsetof(Morsel, state)));
     }
     a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
+    wantsHashFactor_ = uses({Op::Lookup, Op::Upsert}), wantsTags_ = uses({Op::Lookup});
     if (uses({Op::Add, Op::Mul}))
       for (uint32_t i = 0; i < insts.size(); ++i)
         if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
@@ -290,18 +299,25 @@ private:
         continue;
       }
       switch (inst.op) {
-      case Op::Param:
-        s.reg = allocFixed();
-        s.usesLeft = kForever;
+      case Op::Param: {
+        const bool fixed = hasRoom(); // else it is read from the stack where it is needed
+        s.reg = fixed ? allocFixed() : allocTemp();
         if (inst.b < 32760 && inst.b % 8 == 0) {
           a_.ldr(x(s.reg), a64::ptr(x(state), inst.b));
         } else {
           a_.mov(x(s.reg), inst.b);
           a_.ldr(x(s.reg), a64::ptr(x(state), x(s.reg)));
         }
+        if (fixed) {
+          s.usesLeft = kForever;
+        } else {
+          store(s);
+          freeTemp(std::exchange(s.reg, kNone));
+        }
         break;
+      }
       case Op::At:
-        if (inst.bytes) break;
+        if (inst.bytes & ir::kOwn) break;
         s.fixed = allocFixed();
         a_.ldr(x(s.fixed), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
@@ -355,12 +371,12 @@ private:
   /// How many registers the instruction would like to have for the whole loop, apart from those that it gets anyway.
   int fixedFor(const Inst& i) const {
     switch (i.op) {
-    case Op::At: return !i.bytes;
+    case Op::At: return !(i.bytes & ir::kOwn);
     case Op::RowId: return selects();
     case Op::Byte: return 2;
     case Op::Load:
     case Op::Element: return 1;
-    default: return 0; // Param has to have one
+    default: return 0;
     }
   }
   /// Calls f with the register that holds what Slot::fixed stands for, or with a temporary one after make(register).
@@ -375,7 +391,7 @@ private:
   /// Where the entry for zero would be.
   void mapAddress(const Inst& i, uint8_t to) {
     a_.adr(x(to), maps_);
-    const auto bias = static_cast<int64_t>(i.b) - static_cast<int64_t>(fn_.range({i.a}).lo);
+    const int64_t bias = fn_.mapOrigin(i);
     if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
       if (bias > 0) a_.add(x(to), x(to), by.x);
       else a_.sub(x(to), x(to), by.x);
@@ -712,6 +728,8 @@ private:
       write(i.bytes, v, a64::ptr(x(get({i.b})), unsigned{i.offset}));
       done({i.a});
       done({i.b});
+    } else if (i.op == Op::Claim) {
+      emitClaim(i);
     } else if (i.op == Op::Filter) {
       if (strategy_ == Strategy::ShortCircuit) {
         for (ValueId p : fn_.operands(i)) a_.b(asmjit::arm::negate_cond(compare(test(p))), skip_);
@@ -936,15 +954,24 @@ private:
   }
 
   void emitAt(const Inst& i, Slot& s) {
+    const bool optional = i.bytes & ir::kOptional && !(i.bytes & ir::kInside);
     const uint8_t key = get({i.a});
     const uint8_t t = allocTemp();
-    a_.ldr(x(t), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
-    a_.cmp(x(key), x(t));
-    a_.b_hs(skip_);
+    if (!(i.bytes & ir::kInside)) {
+      a_.ldr(x(t), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
+      a_.cmp(x(key), x(t));
+      if (!optional) a_.b_hs(skip_);
+    }
     if (s.usesLeft) {
-      if (i.bytes) a_.mov(x(t), x(key));
+      if (i.bytes & ir::kOwn) a_.mov(x(t), x(key));
       else withFixed(s.fixed, [&](uint8_t to) { a_.ldr(x(to), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, entries)))); },
                      [&](uint8_t entries) { entryAddress(x(t), x(entries), x(key), i.offset); });
+      if (optional) { // the flags are still those of the comparison
+        const uint8_t none = allocTemp();
+        a_.mov(x(none), reinterpret_cast<uint64_t>(ir::kNoDenseEntry));
+        a_.csel(x(t), x(t), x(none), CondCode::kLO);
+        freeTemp(none);
+      }
       s.reg = t;
     } else {
       freeTemp(t);
@@ -991,6 +1018,25 @@ private:
     if (i.op == Op::Min) a_.stumin(value, a64::ptr(x(field)));
     else a_.stumax(value, a64::ptr(x(field)));
     freeTemp(field);
+    done({i.a});
+    done({i.b});
+  }
+
+  void emitClaim(const Inst& i) {
+    needAtomics();
+    const uint8_t v = get({i.a});
+    const uint8_t t = allocTemp();
+    a_.add(x(t), x(get({i.b})), unsigned{i.offset});
+    switch (i.bytes) {
+    case 1: a_.swpb(w(v), w(t), a64::ptr(x(t))); break;
+    case 2: a_.swph(w(v), w(t), a64::ptr(x(t))); break;
+    case 4: a_.swp(w(v), w(t), a64::ptr(x(t))); break;
+    default: a_.swp(x(v), x(t), a64::ptr(x(t)));
+    }
+    if (!repeatedUsed_) repeated_ = a_.new_label();
+    repeatedUsed_ = true;
+    a_.cbnz(i.bytes == 8 ? x(t) : w(t), repeated_);
+    freeTemp(t);
     done({i.a});
     done({i.b});
   }
@@ -1129,7 +1175,7 @@ private:
       return {get(v), is32(fn_.range(v)) && is32(fn_.range(other)), kPasses[p.bytes], 0, v, other};
     }
     if (p.op != Op::InRange) throw CompileError("filter operand is not a predicate");
-    const Range known = fn_.range(v), want = fn_.interval(p);
+    const Range known = fn_.known(p), want = fn_.interval(p);
     const bool narrow = is32(known);
     --slots_[predicate.index].usesLeft;
     const uint8_t r = get(v);
@@ -1220,7 +1266,7 @@ private:
   uint64_t immediateOf(ValueId predicate) const {
     const Inst& p = fn_[predicate];
     if (p.op != Op::InRange) return 0;
-    const Range known = fn_.range({p.a}), want = fn_.interval(p);
+    const Range known = fn_.known(p), want = fn_.interval(p);
     return want.isPoint() ? want.lo : want.lo == known.lo ? want.hi : want.hi == known.hi ? want.lo : want.hi - want.lo;
   }
 
@@ -1379,6 +1425,8 @@ private:
   asmjit::Label skip_ = nextRow_; // where a row goes that drops out: to the next match if there can be several
   asmjit::Label overflow_;
   bool overflowUsed_ = false;
+  asmjit::Label repeated_;
+  bool repeatedUsed_ = false;
   uint8_t mask_ = kNone; // Branchless: all ones if the current row passed the filters, else zero
   uint8_t selection_ = kNone;
   bool columns_ = false, bases_ = false;       // some column has no register for its address; or for the vector's first row
@@ -1388,6 +1436,7 @@ private:
   uint32_t spilled_ = 0, clock_ = 0;
   std::pmr::vector<Growth> growths_{filters_.get_allocator()};
   uint8_t hashFactor_ = kNone, tags_ = kNone; // set if there is a lookup
+  bool wantsHashFactor_ = false, wantsTags_ = false; // some instruction needs them
   asmjit::Label maps_; // if there is one
   size_t codeBytes_ = 0;
   uint32_t freeRegs_ = kFixedFirst | kTempFirst | kCalleeSaved, usedRegs_ = 0;
@@ -1409,6 +1458,12 @@ struct Compiler::Backend {
   size_t entry = 0, codeBytes = 0; // of the last function
 };
 
+namespace {
+void check(asmjit::Error err) {
+  if (err != asmjit::Error::kOk) throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
+}
+} // namespace
+
 Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
   Backend& b = *backend_;
   b.code.init(b.runtime.environment(), b.runtime.cpu_features());
@@ -1418,7 +1473,7 @@ Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
 
 Compiler::~Compiler() = default;
 
-PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
+PipelineCode Compiler::generate(const ir::Function& fn, Strategy strategy, CodeBlock& block) {
   Backend& b = *backend_;
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
@@ -1442,27 +1497,42 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   }
   for (const Inst& i : fn.insts())
     if ((i.op == Op::Load || i.op == Op::Byte) && std::ranges::none_of(fn.texts(), [&](const TextFilter& t) { return t.into == i.a; })) reads(i.a);
-  if (fn.tables().size() > PipelineCode::kMaxTables) throw CompileError("pipeline uses too many hash tables");
-  result.tableCount = static_cast<uint32_t>(fn.tables().size());
-  std::ranges::copy(fn.tables(), result.tables.begin());
-  if (fn.ownSums().size() > PipelineCode::kMaxOwnSums) throw CompileError("pipeline has too many sums of its own");
-  result.ownSumCount = static_cast<uint32_t>(fn.ownSums().size());
-  std::ranges::copy(fn.ownSums(), result.ownSums.begin());
-  if (fn.merges().size() > PipelineCode::kMaxMerges) throw CompileError("aggregates of the pipeline are too scattered");
-  result.mergeCount = static_cast<uint32_t>(fn.merges().size());
-  std::ranges::copy(fn.merges(), result.merges.begin());
+  result.tables.assign(fn.tables());
+  result.ownSums.assign(fn.ownSums());
+  result.merges.assign(fn.merges());
   result.frameBytes = fn.frameBytes();
   result.codeBytes = static_cast<uint32_t>(b.code.code_size());
-  // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
-  if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
-    throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
   b.entry = b.code.label_offset(entry);
   b.codeBytes = lowering.codeBytes() ? lowering.codeBytes() : b.code.text_section()->buffer().size();
-  result.fn = reinterpret_cast<PipelineFn>(static_cast<std::byte*>(result.memory) + b.entry);
+  if (batching_) {
+    // The code does not depend on where it lies, and everything is in one section. So it can just be copied.
+    if (b.code.has_unresolved_fixups() || b.code.has_reloc_entries()) throw CompileError("asmjit: the code cannot be moved");
+    const auto& text = b.code.text_section()->buffer();
+    const auto* begin = reinterpret_cast<const std::byte*>(text.data());
+    constexpr size_t kAlign = 64; // of a block
+    batch_.resize((batch_.size() + kAlign - 1) / kAlign * kAlign);
+    result.entry = batch_.size() + b.entry;
+    batch_.insert(batch_.end(), begin, begin + text.size());
+    return result;
+  }
+  // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
+  void* memory;
+  check(b.runtime.add(&memory, &b.code));
+  block = CodeBlock(b.shared, memory);
+  result.entry = b.entry;
+  result.fn = reinterpret_cast<PipelineFn>(block.begin() + b.entry);
   return result;
 }
 
-const std::shared_ptr<CodeMemory>& Compiler::memory() const { return backend_->shared; }
+CodeBlock Compiler::publishBatch() {
+  Backend& b = *backend_;
+  asmjit::JitAllocator& allocator = b.runtime.allocator();
+  asmjit::JitAllocator::Span span;
+  check(allocator.alloc(asmjit::Out(span), batch_.size()));
+  CodeBlock block(b.shared, span.rx());
+  check(allocator.write(span, 0, batch_.data(), batch_.size()));
+  return block;
+}
 
 size_t Compiler::lastEntry() const { return backend_->entry / sizeof(uint32_t); }
 

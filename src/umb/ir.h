@@ -49,7 +49,7 @@ enum class Op : uint8_t {
   Load,    // a = column index; 16 bytes: a string, of which the value is the word at `offset`
   Byte,    // the character at position `offset` of the text in column a
   RowId,   // number of the current row
-  InRange, // a = value, b = index into intervals()
+  InRange, // a = value, b = index into intervals_, see interval and known
   Compare, // a, b = values, bytes = Relation
   Add,     // a, b = values; a constant is always b
   Sub,     // a, b = values
@@ -60,7 +60,7 @@ enum class Op : uint8_t {
   Narrow,  // a = lower and b = upper half of a number with a sign, which is then a. Ends the query if that does not fit
   Float,   // a, b = the bits of doubles; bytes = FloatOp. Comparisons give a bit
   Param,   // the 8 bytes at b in the state, which are the same for all rows
-  Map,     // entry a of a table of bytes that is part of the code; b = its position in mapBytes()
+  Map,     // entry a of a table of bytes that is part of the code; b = index into intervals_, see mapOrigin
   Bit,     // 1 if predicate a holds, else 0
   And,     // a, b = bits
   Or,      // a, b = bits
@@ -70,7 +70,7 @@ enum class Op : uint8_t {
   Lookup, // address of the entry with key a in the hash table whose access is at frame + b, `offset` = entry size;
           // skips the row if there is none. `bytes` is the size of the table's keys plus what Match adds
   At,     // address of entry a of the dense table whose access is at frame + b, `offset` = entry size; skips the row
-          // if the table ends before it. If bytes = 1 it is not the address but a, for sums in arrays of the worker
+          // if the table ends before it. `bytes` is what Place says
   Field,  // a = address, offset = field, bytes = its size. A value, but one that depends on when it is read
   Insert, // address of a new entry of `offset` bytes in the hash table at frame + b; `bytes` = size of the keys
   Append, // address of a new row of `offset` bytes in the row store whose access is at frame + b
@@ -78,6 +78,8 @@ enum class Op : uint8_t {
           // is a new row if the worker does not find it at once, so there can be several rows for a group
   Init,   // like Store, but only if the Upsert just before has made a new row
   Store,  // a = value, b = address, offset = field, bytes = its size
+  Claim,  // like Store for a value that is not zero, but ends the query if the field was not zero before. Workers can do
+          // this with the same entry at the same time
   Sum,    // a = value, b = address or kFrame, offset = field
   Count,  // b = address or kFrame, offset = field
   SumWide,  // like Sum for a number with a sign and a field of 128 bits, which is always enough
@@ -93,11 +95,19 @@ enum class FloatOp : uint8_t { Add, Sub, Mul, Div, FromInt, FromWide, Less, Less
 enum Match : uint8_t {
   kFirst = 0,     // one of those with the key
   kEach = 16,     // all of them: what follows runs for every one
-  kOptional = 32, // if there is none, kNoEntry
+  kOptional = 32, // if there is none, kNoEntry, or kNoDenseEntry
+};
+/// What is special about an entry of a dense table. These can be combined, also with kOptional.
+enum Place : uint8_t {
+  kShared = 0,
+  kOwn = 1,    // not its address but its position, for sums in arrays of the worker
+  kInside = 2, // the table does not end before it for sure
 };
 /// Stands for the entry that a lookup has not found. All its bytes are zero, except that the link is not an address.
 inline constexpr uint32_t kNoEntryBytes = 4096;
 extern const std::byte* const kNoEntry;
+/// The same for dense tables, whose entries have no link. All its bytes are zero.
+extern const std::byte* const kNoDenseEntry;
 /// The link of kNoEntry, which no other entry in a table has.
 inline constexpr uint64_t kNoLink = 1;
 
@@ -181,7 +191,7 @@ public:
         arrays_(arena), merges_(arena), rowMerges_(arena), mapBytes_(arena), texts_(arena) {
     insts_.reserve(64); // enough for most pipelines
     ranges_.reserve(64);
-    intervals_.reserve(8);
+    intervals_.reserve(16);
     operands_.reserve(8);
   }
 
@@ -226,8 +236,8 @@ public:
   /// This and the following name tables by their offset in the state.
   /// `tableRows` is how many entries there can be, which matters with kEach only.
   ValueId lookup(uint32_t tableOffset, uint32_t entryBytes, ValueId key, uint8_t keyBytes, int match = kFirst, uint64_t tableRows = 1);
-  /// With `own`, the result may only be the target of `sum` and `count`, which then use arrays of the worker.
-  ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own = false);
+  /// With kOwn, the result may only be the target of `sum` and `count`, which then use arrays of the worker.
+  ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, int place = kShared);
   /// `merged`: entries with the same key are allowed, and the runtime may add up their fields.
   ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged = false);
   /// A new row of a RowStore, with any content.
@@ -237,6 +247,8 @@ public:
   void init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
+  /// See Op::Claim.
+  void claim(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   /// `target` is an address, or {kFrame} for a field at `offset` in the state. `kind` tells how to merge what each
   /// worker has; entries of tables are shared, so there is nothing to merge.
   void sum(ValueId target, uint32_t offset, ValueId v, const Aggregation& kind = kAddition);
@@ -264,13 +276,18 @@ public:
   const Inst& operator[](ValueId v) const { return insts_[v.index]; }
   Range range(ValueId v) const { return ranges_[v.index]; }
   Range interval(const Inst& inRange) const { return intervals_[inRange.b]; }
+  /// Of an InRange: the range that the value had when this was added. What has been assumed since may be true only for
+  /// rows that pass, so the test must not rely on it.
+  Range known(const Inst& inRange) const { return intervals_[inRange.b + 1]; }
+  /// Of a Map: how far the entry for the value 0 lies from the first map, which may be before it.
+  int64_t mapOrigin(const Inst& map) const { return static_cast<int64_t>(intervals_[map.b].lo - intervals_[map.b].hi); }
   std::span<const ValueId> operands(const Inst& filter) const { return std::span(operands_).subspan(filter.a, filter.b); }
   /// Includes tables whose lookups and inserts are unreachable: an empty table still has to be built.
   std::span<const Table> tables() const { return tables_; }
   std::span<const OwnSum> ownSums() const { return ownSums_; }
   /// Whether an accumulator is one of these. They have the same order as the instructions.
   bool isOwnSum(const Inst& i) const {
-    return (i.op == Op::Sum || i.op == Op::Count) && i.b != kFrame && insts_[i.b].op == Op::At && insts_[i.b].bytes;
+    return (i.op == Op::Sum || i.op == Op::Count) && i.b != kFrame && insts_[i.b].op == Op::At && insts_[i.b].bytes & kOwn;
   }
   std::span<const uint8_t> mapBytes() const { return mapBytes_; }
   std::span<const TextFilter> texts() const { return texts_; }
@@ -311,7 +328,8 @@ private:
   bool unreachable_ = false; // a filter that is always false came before
   std::pmr::vector<Inst> insts_;
   std::pmr::vector<Range> ranges_; // parallel to insts_
-  std::pmr::vector<Range> intervals_;
+  std::array<uint64_t, 4> loaded_{}; // one bit for each column that has been loaded before
+  std::pmr::vector<Range> intervals_; // of InRange: that and what was known; of Map: the position of its bytes and the smallest value
   std::pmr::vector<ValueId> operands_;
   std::pmr::vector<Table> tables_;
   std::pmr::vector<OwnSum> ownSums_;

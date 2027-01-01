@@ -429,14 +429,14 @@ Table::Table(std::string name, uint64_t rows, std::vector<ColumnSource> columns,
     columns_[i].source = std::move(columns[i]);
     schemas_.push_back(columns_[i].source.schema);
     schemas_[i].name = columns_[i].source.name.c_str();
+    if (const std::string& name = columns_[i].source.name; !name.empty()) names_.emplace(name, i);
   }
   schema_ = {name_.c_str(), schemas_};
 }
 
 std::optional<uint32_t> Table::find(std::string_view column) const {
-  for (uint32_t i = 0; i < schemas_.size(); ++i)
-    if (columns_[i].source.name == column && !column.empty()) return i;
-  return {};
+  const auto found = names_.find(column);
+  return found == names_.end() ? std::nullopt : std::optional(found->second);
 }
 
 const void* Table::load(uint32_t i) const {

@@ -1478,12 +1478,28 @@ void testOwnSums(Strategy strategy, WorkerPool& pool) {
       s.filter(s.at(&State::table, s[Wide::b]).get(&Entry::rows) > Count{0});
     });
   }, "reading a field that has own sums");
-  checkThrows<ir::CompileError>([&] {
-    (void)compiler.compile<Wide, State>(1, strategy, [&](auto s) {
-      plan(s);
-      ++s.own(&State::counts, s[Wide::b])[&Single::rows];
-    });
-  }, "too many own sums");
+
+  // More arrays than have room in the code of a pipeline without allocating.
+  struct Many {
+    DenseTable<Single> a, b, c, d, e, f;
+  };
+  constexpr std::array kTables{&Many::a, &Many::b, &Many::c, &Many::d, &Many::e, &Many::f};
+  for (uint32_t& v : a) v %= kKeys;
+  const std::vector<uint32_t> reversed(a.rbegin(), a.rend());
+  const auto many = compiler.compile<Wide, Many>(a.size(), strategy, [&](auto s) {
+    for (size_t i = 0; i < kTables.size(); ++i) ++s.own(kTables[i], s[i % 2 ? Wide::b : Wide::a])[&Single::rows];
+  });
+  std::vector<uint64_t> counts(kKeys); // for both columns, which have the same values
+  for (const uint32_t v : a) ++counts[v];
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    Many state;
+    for (const auto table : kTables) (state.*table).reserve(kKeys - 1, *p);
+    check(many.run(WideData(a, reversed).view(), state, *p) == Status::Ok, "pipeline with many own sums");
+    for (size_t i = 0; i < kTables.size(); ++i)
+      for (uint32_t key = 0; key < kKeys; ++key)
+        if (const uint64_t got = (state.*kTables[i])[key].rows.raw, want = counts[key]; got != want)
+          return check(false, std::format("own sums {}: {} rows of key {} instead of {}", i, got, key, want));
+  }
 }
 
 /// Keys of 64 bits, and entries that are merged.
@@ -2060,13 +2076,26 @@ void testMerges(Strategy strategy, WorkerPool& pool) {
     WorkerPool& p = round % 2 ? pool : WorkerPool::serial();
     check(pipeline.run(data.view(), got, p) == Status::Ok && std::memcmp(&got, &want, sizeof got) == 0, std::format("merges, round {}", round));
   }
-  checkThrows<ir::CompileError>([&] {
-    compiler.compile<Wide, State>(1, strategy, [&](auto s) {
-      ir::Function& fn = *s[Wide::a].function();
-      const auto group = fn.element(fn.constant(0), 0, 512, 1);
-      for (uint32_t i = 0; i < 17; ++i) fn.sum(group, 16 * i, s[Wide::a].id());
-    });
-  }, "aggregates that are too scattered");
+
+  // Nothing of these can be merged together, and there are more than have room in the code without allocating.
+  struct Scattered {
+    std::array<std::array<uint64_t, 2>, 31> sums; // the second number is not touched
+  };
+  const auto scattered = compiler.compile<Wide, Scattered>(data.a.size(), strategy, [&](auto s) {
+    ir::Function& fn = *s[Wide::a].function();
+    const auto group = fn.element(fn.constant(0), 0, sizeof(Scattered), 1);
+    for (uint32_t i = 0; i < 31; ++i) fn.sum(group, 16 * i, s[i % 2 ? Wide::b : Wide::a].id());
+  });
+  Scattered want;
+  for (size_t i = 0; i < want.sums.size(); ++i) {
+    const auto& column = i % 2 ? data.b : data.a;
+    want.sums[i] = {std::accumulate(column.begin(), column.end(), uint64_t{i}), ~uint64_t{i}};
+  }
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    Scattered got;
+    for (size_t i = 0; i < got.sums.size(); ++i) got.sums[i] = {i, ~uint64_t{i}};
+    check(scattered.run(data.view(), got, *p) == Status::Ok && got.sums == want.sums, "scattered aggregates");
+  }
 }
 
 /// Counts like CountRows, but begins at one and knows how many of its kind there are.

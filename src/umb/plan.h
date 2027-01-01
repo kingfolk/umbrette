@@ -120,8 +120,8 @@ struct Computed {
   ExprId value;
   bool operator==(const Computed&) const = default;
 };
-/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild. Null if
-/// there is no entry.
+/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild or any
+/// column of the Aggregate. Null if there is no entry.
 struct FromEntry {
   ColumnId kept;
   bool operator==(const FromEntry&) const = default;
@@ -170,11 +170,16 @@ enum class Duplicates : uint8_t {
   Keep,   // a probe finds all of them
   Drop,   // only one of them stays
 };
-/// Collects the rows in a hash table, except those where a key is null.
+enum class Placement : uint8_t {
+  Hashed,
+  Direct, // an entry for every possible combination of keys, where the keys say. Not if there can be several for a key
+};
+/// Collects the rows in a table, except those where a key is null.
 struct HashBuild {
   NodeId input;
   List<ExprId> keys;
   Duplicates duplicates = Duplicates::Refuse;
+  Placement placement = Placement::Hashed;
 };
 enum class Join : uint8_t {
   Inner, // a row for each entry with these keys
@@ -183,7 +188,8 @@ enum class Join : uint8_t {
   Outer, // like Inner, but rows without an entry stay as well
   Mark,  // all rows; the column Found tells whether there is an entry
 };
-/// Looks into `build`, a HashBuild. No entry has the keys of a row if one of them is null.
+/// Looks into `build`, a HashBuild or an Aggregate that is Shared or Local. No entry has the keys of a row if one of them
+/// is null.
 struct HashProbe {
   NodeId input, build;
   List<ExprId> keys;
@@ -192,7 +198,12 @@ struct HashProbe {
 enum class Grouping : uint8_t {
   Array, // with a group for every possible combination, so only keys with few values are allowed. Groups have the order of their keys
   Hash,
+  Shared, // like Array, but there is only one, in which all workers change the groups by atomic instructions. So there can
+          // be many groups, but no sums of doubles
+  Local,  // like Shared, but each worker adds up in arrays of its own, which are added to the groups at the end. Only for
+          // counts and for sums of numbers that are never negative
 };
+constexpr bool isDirect(Grouping g) { return g == Grouping::Shared || g == Grouping::Local; }
 /// A row for each combination of keys that occurs. Without keys there is always one row; if it stands for no rows, its
 /// sums and averages are null.
 struct Aggregate {
@@ -355,10 +366,13 @@ public:
   NodeId filter(NodeId input, std::span<const Value> predicates) { return plan_->add(Filter{input, list(predicates)}); }
   NodeId filter(NodeId input, std::initializer_list<Value> predicates) { return filter(input, std::span(predicates)); }
   NodeId project(NodeId input) { return plan_->add(Project{input}); }
-  NodeId hashBuild(NodeId input, std::span<const Value> keys, Duplicates duplicates = Duplicates::Refuse) {
-    return plan_->add(HashBuild{input, list(keys), duplicates});
+  NodeId hashBuild(NodeId input, std::span<const Value> keys, Duplicates duplicates = Duplicates::Refuse, Placement placement = Placement::Hashed) {
+    return plan_->add(HashBuild{input, list(keys), duplicates, placement});
   }
-  NodeId hashBuild(NodeId input, Value key, Duplicates duplicates = Duplicates::Refuse) { return hashBuild(input, std::span(&key, 1), duplicates); }
+  NodeId hashBuild(NodeId input, Value key, Duplicates duplicates = Duplicates::Refuse, Placement placement = Placement::Hashed) {
+    return hashBuild(input, std::span(&key, 1), duplicates, placement);
+  }
+  NodeId directBuild(NodeId input, Value key) { return hashBuild(input, key, Duplicates::Refuse, Placement::Direct); }
   NodeId hashProbe(NodeId input, NodeId build, std::span<const Value> keys, Join join = Join::Inner) {
     return plan_->add(HashProbe{input, build, list(keys), join});
   }

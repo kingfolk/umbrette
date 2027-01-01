@@ -26,9 +26,11 @@ uint16_t fieldOffset(uint32_t offset) {
   if (offset >= 1u << 15) throw CompileError("field offset is too large");
   return static_cast<uint16_t>(offset);
 }
+alignas(16) constexpr std::array<std::byte, kNoEntryBytes> noDenseEntry{};
 } // namespace
 
 const std::byte* const kNoEntry = reinterpret_cast<const std::byte*>(&noEntry);
+const std::byte* const kNoDenseEntry = noDenseEntry.data();
 
 Range sumOf(Range x, Range y) {
   if (x.hi > kMax - y.hi) throw CompileError("sum may exceed 64 bits");
@@ -264,10 +266,11 @@ ValueId Function::lookup(uint32_t tableOffset, uint32_t entryBytes, ValueId key,
   return append({.op = Op::Lookup, .bytes = static_cast<uint8_t>(keyBytes | match), .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
 }
 
-ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own) {
+ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, int place) {
+  if (place & kOptional && entryBytes > kNoEntryBytes) throw CompileError("the entries are too large for an outer join");
   const uint32_t access = addTable({.stateOffset = tableOffset, .entryBytes = entryBytes, .dense = true});
   if (unreachable_) return constant(0);
-  return append({.op = Op::At, .bytes = own, .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
+  return append({.op = Op::At, .bytes = static_cast<uint8_t>(place), .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
 }
 
 ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged) {
@@ -375,6 +378,14 @@ void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v)
   append({.op = Op::Store, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
 }
 
+void Function::claim(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
+  if (unreachable_) return;
+  if (!range(v).lo) throw CompileError("only a value that is never zero can claim an entry");
+  if (offset % bytes || insts_[address.index].offset % bytes) throw CompileError("an atomic update needs an aligned field");
+  store(address, offset, bytes, v);
+  insts_.back().op = Op::Claim;
+}
+
 void Function::sum(ValueId target, uint32_t offset, ValueId v, const Aggregation& kind) {
   if (unreachable_) return;
   if (target.index == kFrame) offset = merge(offset, kind);
@@ -403,7 +414,7 @@ void Function::sumFloat(ValueId target, uint32_t offset, ValueId v) {
 void Function::sumWide(ValueId target, uint32_t offset, ValueId v) {
   if (unreachable_) return;
   if (target.index == kFrame) offset = merge(offset, kWideAddition, 2 * sizeof(uint64_t));
-  else if (insts_[target.index].op == Op::At) throw CompileError("dense tables have no sums of 128 bits");
+  else if (insts_[target.index].op == Op::At && insts_[target.index].bytes & kOwn) throw CompileError("workers have no sums of 128 bits for a dense table");
   accumulate({.op = Op::SumWide, .offset = fieldOffset(offset), .a = v.index, .b = target.index}, kWideAddition);
 }
 
@@ -436,6 +447,7 @@ void Function::boundSums(const SumBounds& earlier) {
     case Op::Sum: return i.bytes ? 0 : product(range({i.a}).hi, rowBound_);
     case Op::Count: return rowBound_;
     case Op::Store:
+    case Op::Claim:
     case Op::Max: // These replace the value, if need be a smaller one. But merging adds up what new entries hold.
       if (i.bytes < 8 || i.b == kFrame) return 0;
       if (insts_[i.b].op != Op::Insert) return range({i.a}).hi;
@@ -490,6 +502,7 @@ void Function::countUses() {
     case Op::Lookup:
     case Op::At: ++insts_[i.a].uses; break;
     case Op::Store:
+    case Op::Claim:
     case Op::Init:
     case Op::Min:
     case Op::Max:
@@ -592,11 +605,12 @@ std::string Function::dump() const {
       break;
     case Op::Lookup: out += std::format("%{} = lookup [frame+{}], %{}", n, i.b, i.a); break;
     case Op::At:
-      out += std::format("%{} = [frame+{}] + %{} * {}{}", n, i.b, i.a, unsigned{i.offset}, i.bytes ? "  ; own sums" : "");
+      out += std::format("%{} = [frame+{}] + %{} * {}{}", n, i.b, i.a, unsigned{i.offset}, i.bytes & kOwn ? "  ; own sums" : i.bytes & kOptional ? "  ; or no entry" : "");
       break;
     case Op::Field: out += std::format("%{} = field.u{} [%{}+{}]", n, i.bytes * 8, i.a, unsigned{i.offset}); break;
     case Op::Insert: out += std::format("%{} = insert [frame+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
     case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
+    case Op::Claim: out += std::format("claim.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Sum: out += std::format("sum{} {}, %{}", i.checked ? ".checked" : "", target(i), i.a); break;
     case Op::SumWide: out += std::format("sum.wide {}, %{}", target(i), i.a); break;
     case Op::Count: out += std::format("count{} {}", i.checked ? ".checked" : "", target(i)); break;

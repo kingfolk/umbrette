@@ -1,10 +1,12 @@
 #include "umb/result.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <format>
 
+#include "umb/dense_table.h"
 #include "umb/hash_table.h"
 
 namespace umb {
@@ -31,7 +33,7 @@ uint64_t readBytes(const std::byte* at, uint8_t bytes) {
 class Reader {
 public:
   Reader(const OutputStep& step, const std::byte* state, std::span<const TableData> tables)
-      : groups_(state + step.source.offset), stride_(step.source.stride), tables_(tables) {}
+      : groups_(step.source.begin(state)), stride_(step.source.stride), tables_(tables) {}
 
   /// What is kept for the value, which has the same order as the values unless it is Negated. Zero stands for null if
   /// the field is nullable. Not for Wide and Average.
@@ -151,10 +153,15 @@ constexpr uint64_t kGrain = 4096;
 
 } // namespace
 
+const std::byte* RowSource::begin(const std::byte* state) const {
+  return kind == Kind::Dense ? reinterpret_cast<const DenseTableBase*>(state + offset)->access.entries : state + offset;
+}
+
 uint64_t RowSource::positions(const std::byte* state) const {
   switch (kind) {
   case Kind::Single: return 1;
   case Kind::Groups: return count;
+  case Kind::Dense: return reinterpret_cast<const DenseTableBase*>(state + offset)->access.count;
   case Kind::Entries: return reinterpret_cast<const HashTableBase*>(state + offset)->size();
   case Kind::Rows: return reinterpret_cast<const RowStore*>(state + offset)->rows().size();
   }
@@ -169,7 +176,12 @@ void RowSource::forEach(const std::byte* state, uint64_t from, uint64_t to, F&& 
   };
   switch (kind) {
   case Kind::Single: f(state); break;
-  case Kind::Groups: offer(state + offset + from * stride, state + offset + to * stride, stride); break;
+  case Kind::Groups:
+  case Kind::Dense: {
+    const std::byte* const first = begin(state);
+    offer(first + from * stride, first + to * stride, stride);
+    break;
+  }
   case Kind::Entries: {
     const auto* table = reinterpret_cast<const HashTableBase*>(state + offset);
     table->forEachRange(from, to, [&](const std::byte* first, const std::byte* last) { offer(first, last, table->stride); });
@@ -180,6 +192,16 @@ void RowSource::forEach(const std::byte* state, uint64_t from, uint64_t to, F&& 
     for (; from < to; ++from) f(rows[from]);
   }
   }
+}
+
+uint64_t RowSource::largest(const std::byte* state, uint32_t field, WorkerPool& pool) const {
+  std::atomic<uint64_t> all = 0;
+  pool.parallelFor(positions(state), kGrain, [&](unsigned, uint64_t from, uint64_t to) {
+    uint64_t most = 0;
+    forEach(state, from, to, [&](const std::byte* row) { most = std::max(most, read<uint64_t>(row + field)); });
+    for (uint64_t known = all.load(std::memory_order_relaxed); known < most && !all.compare_exchange_weak(known, most, std::memory_order_relaxed);) {}
+  });
+  return all;
 }
 
 std::vector<const std::byte*> OutputStep::topRows(const std::byte* state, std::span<const TableData> tables, WorkerPool& pool) const {

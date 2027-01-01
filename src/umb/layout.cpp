@@ -88,6 +88,20 @@ RowsSlot StateLayout::addRows(Layout row) {
   return slots_.handle<RowsSlot>(static_cast<uint32_t>(rows_.size() - 1));
 }
 
+DenseSlot StateLayout::addDense(Layout entry, uint64_t count) {
+  if (!entry.frozen_) entry.freeze();
+  if (std::ranges::any_of(entry.fields_, [](const Layout::Entry& f) { return f.kind && (f.kind->initialize || f.kind->destroy); }))
+    throw CompileError("aggregates in a table have to start as zero and own nothing");
+  const uint32_t slot = slots_.append(sizeof(DenseTableBase), alignof(DenseTableBase));
+  dense_.push_back({slots_.fields_[slot].offset, count, std::move(entry)});
+  return slots_.handle<DenseSlot>(static_cast<uint32_t>(dense_.size() - 1));
+}
+
+const StateLayout::Dense& StateLayout::operator[](DenseSlot slot) const {
+  slots_.check(slot);
+  return dense_[slot.index_];
+}
+
 const StateLayout::Rows& StateLayout::operator[](RowsSlot slot) const {
   slots_.check(slot);
   return rows_[slot.index_];
@@ -127,11 +141,14 @@ QueryState::QueryState(const StateLayout& layout)
   }
   static_assert(std::is_nothrow_default_constructible_v<RowStore>);
   for (const StateLayout::Rows& r : layout.rows_) new (memory_ + r.offset) RowStore;
+  static_assert(std::is_nothrow_default_constructible_v<DenseTableBase>);
+  for (const StateLayout::Dense& d : layout.dense_) new (memory_ + d.offset) DenseTableBase;
 }
 
 QueryState::~QueryState() {
   for (const StateLayout::Table& t : layout_.tables_) std::destroy_at(reinterpret_cast<HashTableBase*>(memory_ + t.offset));
   for (const StateLayout::Rows& r : layout_.rows_) std::destroy_at(reinterpret_cast<RowStore*>(memory_ + r.offset));
+  for (const StateLayout::Dense& d : layout_.dense_) std::destroy_at(reinterpret_cast<DenseTableBase*>(memory_ + d.offset));
   forEachAggregate([](const Aggregation& kind, std::byte* at, const Cells& cells) {
     if (kind.destroy) kind.destroy(at, cells);
   });

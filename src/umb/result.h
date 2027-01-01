@@ -104,6 +104,7 @@ struct RowSource {
   enum class Kind : uint8_t {
     Single,  // the state itself is the only row
     Groups,  // an array of `count` groups of `stride` bytes at `offset` in the state
+    Dense,   // the dense table at `offset` in the state, with entries of `stride` bytes
     Entries, // the hash table at `offset` in the state
     Rows     // the row store at `offset` in the state
   };
@@ -111,6 +112,10 @@ struct RowSource {
   uint32_t offset = 0, stride = 0, count = 0;
   uint32_t rowsAt = UINT32_MAX; // offset in a group or entry of how many rows it stands for. Those without any are left out
 
+  /// Of Groups and Dense: where the first one is.
+  const std::byte* begin(const std::byte* state) const;
+  /// The largest of the numbers with 64 bits at `field` in all rows, or 0 if there are none.
+  uint64_t largest(const std::byte* state, uint32_t field, WorkerPool& pool) const;
   /// Positions, at some of which there can be a row.
   uint64_t positions(const std::byte* state) const;
   /// Calls f(row) for the rows at positions [from, to).

@@ -26,14 +26,15 @@ public:
         [&](const Project& n) { return line(depth, "project", id), std::array{n.input, NodeId{}}; },
         [&](const HashBuild& n) {
           constexpr std::array kDuplicates{"", ", with duplicates", ", without duplicates"};
-          return line(depth, "table by " + exprs(n.keys) + kDuplicates[static_cast<size_t>(n.duplicates)], id), std::array{n.input, NodeId{}};
+          return line(depth, (n.placement == Placement::Direct ? "direct table by " : "table by ") + exprs(n.keys) + kDuplicates[static_cast<size_t>(n.duplicates)], id), std::array{n.input, NodeId{}};
         },
         [&](const HashProbe& n) {
           constexpr std::array kJoins{"join", "semi join", "anti join", "outer join", "mark join"};
           return line(depth, std::format("{} on {}", kJoins[static_cast<size_t>(n.join)], exprs(n.keys)), id), std::array{n.build, n.input};
         },
         [&](const Aggregate& n) {
-          return line(depth, n.keys.count ? std::format("{} by {}", n.grouping == Grouping::Hash ? "hash group" : "group", exprs(n.keys)) : "aggregate", id), std::array{n.input, NodeId{}};
+          constexpr std::array kGroupings{"group", "hash group", "shared group", "local group"};
+          return line(depth, n.keys.count ? std::format("{} by {}", kGroupings[static_cast<size_t>(n.grouping)], exprs(n.keys)) : "aggregate", id), std::array{n.input, NodeId{}};
         },
         [&](const Collect& n) { return line(depth, "collect", id), std::array{n.input, NodeId{}}; },
         [&](const GroupJoin& n) { return line(depth, "group join on " + exprs(n.keys), id), std::array{n.build, n.input}; },

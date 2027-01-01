@@ -110,6 +110,11 @@ public:
       a_.mov(a64::w0, static_cast<uint32_t>(Status::Overflow));
       a_.b(exit);
     }
+    if (repeatedUsed_) {
+      a_.bind(repeated_);
+      a_.mov(a64::w0, static_cast<uint32_t>(Status::Repeated));
+      a_.b(exit);
+    }
     for (const Growth& g : growths_) emitGrowth(g, exit);
     asmjit::Label entry = body;
     if (saved || spilled) {
@@ -301,7 +306,7 @@ private:
         }
         break;
       case Op::At:
-        if (inst.bytes) break;
+        if (inst.bytes & ir::kOwn) break;
         s.fixed = allocFixed();
         a_.ldr(x(s.fixed), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
@@ -355,7 +360,7 @@ private:
   /// How many registers the instruction would like to have for the whole loop, apart from those that it gets anyway.
   int fixedFor(const Inst& i) const {
     switch (i.op) {
-    case Op::At: return !i.bytes;
+    case Op::At: return !(i.bytes & ir::kOwn);
     case Op::RowId: return selects();
     case Op::Byte: return 2;
     case Op::Load:
@@ -712,6 +717,8 @@ private:
       write(i.bytes, v, a64::ptr(x(get({i.b})), unsigned{i.offset}));
       done({i.a});
       done({i.b});
+    } else if (i.op == Op::Claim) {
+      emitClaim(i);
     } else if (i.op == Op::Filter) {
       if (strategy_ == Strategy::ShortCircuit) {
         for (ValueId p : fn_.operands(i)) a_.b(asmjit::arm::negate_cond(compare(test(p))), skip_);
@@ -936,15 +943,24 @@ private:
   }
 
   void emitAt(const Inst& i, Slot& s) {
+    const bool optional = i.bytes & ir::kOptional && !(i.bytes & ir::kInside);
     const uint8_t key = get({i.a});
     const uint8_t t = allocTemp();
-    a_.ldr(x(t), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
-    a_.cmp(x(key), x(t));
-    a_.b_hs(skip_);
+    if (!(i.bytes & ir::kInside)) {
+      a_.ldr(x(t), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
+      a_.cmp(x(key), x(t));
+      if (!optional) a_.b_hs(skip_);
+    }
     if (s.usesLeft) {
-      if (i.bytes) a_.mov(x(t), x(key));
+      if (i.bytes & ir::kOwn) a_.mov(x(t), x(key));
       else withFixed(s.fixed, [&](uint8_t to) { a_.ldr(x(to), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, entries)))); },
                      [&](uint8_t entries) { entryAddress(x(t), x(entries), x(key), i.offset); });
+      if (optional) { // the flags are still those of the comparison
+        const uint8_t none = allocTemp();
+        a_.mov(x(none), reinterpret_cast<uint64_t>(ir::kNoDenseEntry));
+        a_.csel(x(t), x(t), x(none), CondCode::kLO);
+        freeTemp(none);
+      }
       s.reg = t;
     } else {
       freeTemp(t);
@@ -991,6 +1007,25 @@ private:
     if (i.op == Op::Min) a_.stumin(value, a64::ptr(x(field)));
     else a_.stumax(value, a64::ptr(x(field)));
     freeTemp(field);
+    done({i.a});
+    done({i.b});
+  }
+
+  void emitClaim(const Inst& i) {
+    needAtomics();
+    const uint8_t v = get({i.a});
+    const uint8_t t = allocTemp();
+    a_.add(x(t), x(get({i.b})), unsigned{i.offset});
+    switch (i.bytes) {
+    case 1: a_.swpb(w(v), w(t), a64::ptr(x(t))); break;
+    case 2: a_.swph(w(v), w(t), a64::ptr(x(t))); break;
+    case 4: a_.swp(w(v), w(t), a64::ptr(x(t))); break;
+    default: a_.swp(x(v), x(t), a64::ptr(x(t)));
+    }
+    if (!repeatedUsed_) repeated_ = a_.new_label();
+    repeatedUsed_ = true;
+    a_.cbnz(i.bytes == 8 ? x(t) : w(t), repeated_);
+    freeTemp(t);
     done({i.a});
     done({i.b});
   }
@@ -1379,6 +1414,8 @@ private:
   asmjit::Label skip_ = nextRow_; // where a row goes that drops out: to the next match if there can be several
   asmjit::Label overflow_;
   bool overflowUsed_ = false;
+  asmjit::Label repeated_;
+  bool repeatedUsed_ = false;
   uint8_t mask_ = kNone; // Branchless: all ones if the current row passed the filters, else zero
   uint8_t selection_ = kNone;
   bool columns_ = false, bases_ = false;       // some column has no register for its address; or for the vector's first row

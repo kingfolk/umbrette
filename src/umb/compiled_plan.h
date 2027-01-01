@@ -66,22 +66,39 @@ private:
   };
   /// Cleanup: the table is not needed after this pipeline.
   struct Release {
+    enum class Kind : uint8_t { Hashed, Rows, Direct };
     uint32_t pipeline, table; // their numbers
-    HashTableSlot<void> slot;
-    bool isRows = false;
-    RowsSlot rows = {};
+    Kind kind;
+    HashTableSlot<void> hashed;
+    RowsSlot rows;
+    DenseSlot direct;
+  };
+  /// Setup: makes the entries of a dense table before the pipeline that fills it. How many is known while compiling, or
+  /// depends on the largest number in rows that an earlier pipeline has left.
+  struct Reserve {
+    uint32_t pipeline;
+    DenseSlot table;
+    uint32_t stride;
+    uint64_t count;       // at most
+    bool measured = false;
+    RowSource source = {}; // the rows with the number,
+    uint32_t field = 0;    // where it is there,
+    uint64_t atLeast = 0;  // if it is not less than this,
+    uint64_t more = 0;     // and how much larger the number of entries is
   };
   /// What is left to do for the rows of a pipeline when it has finished.
   struct Finish {
     enum class Kind : uint8_t {
-      Key,   // writes a key into each group of an array: group / below % width
-      Single // copies the only row of a row store to the state
+      Key,       // writes a key into each group of an array: group / below % width
+      DirectKey, // the same for a dense table
+      Single     // copies the only row of a row store to the state
     };
     uint32_t pipeline;
     Kind kind;
-    uint32_t rowsAt, stride, count; // of the array, or `rowsAt` is the row store and `stride` the size of a row
+    uint32_t rowsAt, stride, count; // of the array, or `rowsAt` is the dense table or the row store and `stride` the size of a row
     uint32_t to;                    // where the key goes in a group, or the row in the state
     uint64_t below = 1, width = 1;
+    uint8_t bytes = sizeof(uint64_t); // of the key
   };
   struct Input {
     uint32_t table;
@@ -89,7 +106,7 @@ private:
     uint64_t maxRows;
   };
   std::span<const TableUse> usesOf(const Pipeline& p) const;
-  void finish(const Finish& f, std::byte* state) const;
+  void finish(const Finish& f, std::byte* state, WorkerPool& pool) const;
 
   std::array<std::byte, 1536> buffer_; // what most plans need, apart from pipelines_
   std::pmr::monotonic_buffer_resource memory_{buffer_.data(), buffer_.size()};
@@ -98,6 +115,7 @@ private:
   std::pmr::vector<TableUse> uses_{&memory_};
   std::pmr::vector<Release> releases_{&memory_};
   std::pmr::vector<Finish> finishes_{&memory_};
+  std::pmr::vector<Reserve> reserves_{&memory_};
   std::pmr::vector<Input> inputs_{&memory_};
   std::pmr::vector<OutputStep> sources_{&memory_};
   OutputStep output_{&memory_};

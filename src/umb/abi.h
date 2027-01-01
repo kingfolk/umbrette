@@ -4,7 +4,12 @@
 
 namespace umb {
 
-enum class Status : uint32_t { Ok = 0, Overflow = 1, Full = 2 }; // Full: there is no room for more rows
+enum class Status : uint32_t {
+  Ok,
+  Overflow,
+  Full,     // there is no room for more rows
+  Repeated, // two rows have the same key where that must not be
+};
 
 /// One unit of work. New inputs are added as fields, so the function signature never changes.
 struct Morsel {

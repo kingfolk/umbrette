@@ -44,10 +44,13 @@ public:
   CompiledPlan(Compiler& compiler, const Plan& plan, std::span<const TableData> tables, Strategy strategy);
   CompiledPlan(const CompiledPlan&) = delete;
 
-  /// Runs the pipelines one after the other, each on all workers. Throws std::overflow_error if a number does not fit,
-  /// std::runtime_error if two rows of a HashBuild have the same key and it refuses that, if a Scalar has several rows or
-  /// if there is not enough memory, and std::invalid_argument if these are not tables like those it was compiled for.
-  Result run(std::span<const TableData> tables, WorkerPool& pool = WorkerPool::serial()) const;
+  /// Runs the pipelines one after the other, each on all workers. Can run several times at once, since each has a state of
+  /// its own, and `parameters` are only read before the first pipeline begins. Throws std::overflow_error if a number does
+  /// not fit, std::runtime_error if two rows of a HashBuild have the same key and it refuses that, if a Scalar has several
+  /// rows or if there is not enough memory, and std::invalid_argument if these are not tables like those it was compiled
+  /// for or if a parameter is missing or outside of its range.
+  Result run(std::span<const TableData> tables, std::span<const ParameterValue> parameters, WorkerPool& pool = WorkerPool::serial()) const;
+  Result run(std::span<const TableData> tables, WorkerPool& pool = WorkerPool::serial()) const { return run(tables, {}, pool); }
 
   /// In the order in which they run.
   std::vector<Stage> stages() const;
@@ -102,6 +105,13 @@ private:
     uint64_t below = 1, width = 1;
     uint8_t bytes = sizeof(uint64_t); // of the key
   };
+  /// Setup: where a parameter lies in the state, as its distance from `base`, and 0 for null.
+  struct Bound {
+    uint32_t expression; // while the plan is compiled
+    Parameter parameter;
+    Handle slot;
+    uint64_t base;
+  };
   struct Input {
     uint32_t table;
     const TableSchema* schema;
@@ -120,6 +130,7 @@ private:
   std::pmr::vector<Finish> finishes_{&memory_};
   std::pmr::vector<Reserve> reserves_{&memory_};
   std::pmr::vector<Input> inputs_{&memory_};
+  std::pmr::vector<Bound> bounds_{&memory_};
   std::pmr::vector<OutputStep> sources_{&memory_};
   OutputStep output_{&memory_};
 };

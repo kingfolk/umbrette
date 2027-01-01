@@ -85,6 +85,7 @@ public:
           constexpr std::array kTests{"like", "<", "<="};
           return std::format("({} {} pattern {})", name(t.column), kTests[static_cast<size_t>(plan_.patterns[t.pattern].test)], t.pattern);
         },
+        [&](const Parameter& p) { return std::format("${}", p.index + 1); },
         [&](const Scalar& s) { return std::format("scalar({})", name(s.column)); }}, plan_.exprs[id.index]);
   }
 

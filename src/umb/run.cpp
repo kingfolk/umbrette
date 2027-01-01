@@ -61,14 +61,51 @@ bool addUp(std::byte* into, const std::byte* from, const Cells& cells) noexcept 
 
 namespace {
 
+/// The filters of a pipeline in one execution.
+class Filters {
+public:
+  Filters(const PipelineCode& code, const std::byte* state) : all_(code.filters.data()), count_(code.filterCount) {
+    for (const Guard& g : code.guards) {
+      uint64_t v;
+      std::memcpy(&v, state + g.at, sizeof v);
+      none_ |= v < g.lo || v > g.hi;
+    }
+    if (!code.bounds.size()) return;
+    std::ranges::copy(std::span(all_, count_), own_.begin());
+    all_ = own_.data();
+    for (const BoundFilter& b : code.bounds) {
+      uint32_t lo, hi;
+      if (!b.resolve(state, lo, hi)) none_ = true;
+      if (none_) return;
+      const auto same = std::ranges::find(own_.begin(), own_.begin() + count_, b.column, &ColumnFilter::column);
+      if (same == own_.begin() + count_) {
+        own_[count_++] = {b.column, b.bytes, lo, hi - lo};
+        continue;
+      }
+      lo = std::max(lo, same->lo), hi = std::min(hi, same->lo + same->span);
+      if (lo > hi) none_ = true;
+      else same->lo = lo, same->span = hi - lo;
+    }
+  }
+  Filters(const Filters&) = delete;
+  std::span<const ColumnFilter> all() const { return {all_, count_}; }
+  /// No row passes.
+  bool none() const { return none_; }
+
+private:
+  const ColumnFilter* all_;
+  uint32_t count_;
+  bool none_ = false;
+  std::array<ColumnFilter, PipelineCode::kMaxFilters> own_; // if some of them depend on the state
+};
+
 /// Also makes columns with the results of text tests, a vector at a time.
-Status scanTexts(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame, void* const* own,
+Status scanTexts(const PipelineCode& code, std::span<const ColumnFilter> filters, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame, void* const* own,
                  const std::byte* state) noexcept {
   std::array<const void*, PipelineCode::kMaxColumns> all;
   for (size_t i = 0; i < code.columnCount; ++i) all[i] = code.columns[i / 64] >> i % 64 & 1 ? columns[i] : nullptr;
   const auto results = std::make_unique_for_overwrite<uint8_t[]>(code.texts.size() * kVectorRows);
-  const std::span filters(code.filters.data(), code.filterCount);
-  const bool selects = code.filterCount || std::ranges::any_of(code.texts, [](const TextFilter& t) { return t.into == TextFilter::kSelect; });
+  const bool selects = !filters.empty() || std::ranges::any_of(code.texts, [](const TextFilter& t) { return t.into == TextFilter::kSelect; });
   alignas(kCacheLine) SelectionBuffer selection;
   for (; begin < end; begin += kVectorRows) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
@@ -89,15 +126,14 @@ Status scanTexts(const PipelineCode& code, const void* const* columns, uint64_t 
   return Status::Ok;
 }
 
-Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame,
+Status scan(const PipelineCode& code, std::span<const ColumnFilter> filters, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame,
             void* const* own, const std::byte* state) noexcept {
-  if (code.columnCount) return scanTexts(code, columns, begin, end, frame, own, state);
-  if (code.filterCount == 0 && code.texts.empty()) {
+  if (code.columnCount) return scanTexts(code, filters, columns, begin, end, frame, own, state);
+  if (filters.empty() && code.texts.empty()) {
     const Morsel morsel{.columns = columns, .begin = begin, .end = end, .own = own, .state = state};
     return code.fn(&morsel, frame);
   }
   alignas(kCacheLine) SelectionBuffer selection; // else Q6 takes up to 2% longer, depending on where the stack is
-  const std::span filters(code.filters.data(), code.filterCount);
   for (; begin < end; begin += kVectorRows) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
     const uint32_t selected = selectRows(columns, begin, n, filters, code.texts, selection);
@@ -251,6 +287,8 @@ public:
   Status work(const void* const* columns, uint64_t rows) {
     for (const ir::Table& t : code_.tables)
       if (!t.rows) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
+    const Filters filters(code_, state_);
+    if (filters.none()) return Status::Ok;
     constexpr uint64_t kGrain = 8 * kVectorRows;
     std::atomic<Status> result = Status::Ok;
     pool_.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
@@ -258,7 +296,7 @@ public:
       void** const own = arrays_.data() + worker * owned_.size();
       std::ranges::transform(owned_, own, [&](OwnArrays& arrays) { return arrays.of(worker); });
       std::byte* const frame = frames_.of(worker, [&](std::byte* f) { bind(worker, f); });
-      if (const Status s = scan(code_, columns, begin, end, frame, own, state_); s != Status::Ok) result.store(s, std::memory_order_relaxed);
+      if (const Status s = scan(code_, filters.all(), columns, begin, end, frame, own, state_); s != Status::Ok) result.store(s, std::memory_order_relaxed);
       for (const ir::Table& t : code_.tables)
         if (t.rows) rowStore(t).publish(rowAccess(frame, t));
         else if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);

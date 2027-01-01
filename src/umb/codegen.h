@@ -461,6 +461,8 @@ struct PipelineCode {
   uint32_t columnCount = 0; // with those that the runtime makes for the results of text tests, or 0 if there are none
   std::array<uint64_t, kMaxColumns / 64> columns{}; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
+  Few<BoundFilter, 2> bounds; // also filters. There are at most kMaxFilters of both
+  Few<Guard, 2> guards;       // no row passes unless all of them hold
   Few<ir::Table, 6> tables;
   Few<ir::OwnSum, 2> ownSums;
   Few<ir::Merge, 8> merges; // neighboring aggregates count as one

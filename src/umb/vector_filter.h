@@ -2,6 +2,7 @@
 // Precompiled filter primitives for strategy C. Each one compares a whole vector of values against
 // constants with SIMD, so the query compiler only has to say which column and which interval.
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -17,6 +18,23 @@ struct ColumnFilter {
   uint32_t column;
   uint32_t bytes; // element size: 1, 2 or 4
   uint32_t lo, span;
+};
+
+/// The same with a number that is known only when the query runs: whether `column[row] + add` is less than the 8 bytes at `at` in
+/// the state plus `plus`, and so on. None of the sums exceeds 64 bits.
+struct BoundFilter {
+  enum class Test : uint8_t { Less, LessEqual, Equal, Greater, GreaterEqual };
+  uint32_t column, bytes;
+  Test test;
+  uint32_t at;
+  uint64_t add, plus;
+  /// The values of the column that pass. Returns whether there are any.
+  bool resolve(const std::byte* state, uint32_t& lo, uint32_t& hi) const;
+};
+/// What does not depend on the row: whether the 8 bytes at `at` in the state are in [lo, hi].
+struct Guard {
+  uint32_t at;
+  uint64_t lo, hi;
 };
 
 /// A test of the strings in a text column. All strategies leave this to the runtime.

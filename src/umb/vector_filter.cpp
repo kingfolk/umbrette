@@ -176,6 +176,32 @@ uint32_t compact(const uint8_t* mask, uint32_t rows, uint16_t* out) {
 
 } // namespace
 
+bool BoundFilter::resolve(const std::byte* state, uint32_t& lo, uint32_t& hi) const {
+  uint64_t k;
+  std::memcpy(&k, state + at, sizeof k);
+  k += plus;
+  const uint64_t largest = UINT64_MAX >> (64 - 8 * bytes), same = k - add; // where both sides are equal
+  uint64_t from = 0, to = largest;
+  if (k < add) { // then the left side is always larger
+    if (test < Test::Greater) return false;
+  } else switch (test) {
+    case Test::Less:
+      if (!same) return false;
+      to = same - 1;
+      break;
+    case Test::LessEqual: to = same; break;
+    case Test::Equal: from = to = same; break;
+    case Test::Greater:
+      if (same >= largest) return false;
+      from = same + 1;
+      break;
+    case Test::GreaterEqual: from = same; break;
+  }
+  if (from > largest) return false;
+  lo = static_cast<uint32_t>(from), hi = static_cast<uint32_t>(std::min(to, largest));
+  return true;
+}
+
 uint32_t selectRows(const void* const* columns, uint64_t begin, uint32_t rows, std::span<const ColumnFilter> filters,
                     std::span<const TextFilter> texts, SelectionBuffer& out) noexcept {
   alignas(16) uint8_t mask[kVectorRows];

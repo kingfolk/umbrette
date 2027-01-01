@@ -195,6 +195,66 @@ void testSumOfJoinedKey(WorkerPool& pool) {
   db.expect("select g, sum(id), sum(w), sum(v) from f, d where n = id group by g", want);
 }
 
+/// Subqueries with one value for each row around them, which have a value also if they read no rows: each says the same as its
+/// other form with the function around the subquery.
+void testEmptyInput(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table c (k bigint not null unique)", "1\n2\n3\n4\n5\n");
+  // 1 has a sum, 2 only nulls, 3 a sum of zero from a zero, 4 one from two values, and 5 has no rows.
+  db.create("create table o (k bigint not null, v bigint, w bigint not null)", "1,7,1\n1,,1\n2,,1\n2,,2\n3,0,1\n4,5,1\n4,-5,2\n");
+  struct Case {
+    std::string_view value, rest, want; // the rest of the condition after the value
+  };
+  constexpr Case cases[] = {
+      {"coalesce(sum(v), 0)", "= 0", "2\n3\n4\n5\n"},
+      {"coalesce(sum(v), 9)", "= 9", "2\n5\n"},
+      {"coalesce(sum(v), 0) + 1", "= 1", "2\n3\n4\n5\n"},
+      {"coalesce(max(v), min(v), 3)", "= 3", "2\n5\n"},
+      {"case when sum(v) is null then 1 else 2 end", "= 1", "2\n5\n"},
+      {"case when sum(v) = 0 then 1 else 2 end", "= 2", "1\n2\n5\n"},
+      {"case when sum(v) is null then null else 2 end", "= 2", "1\n3\n4\n"},
+      {"case when sum(v) is null then null else 2 end", "is null", "2\n5\n"},
+      {"sum(v) is null", "", "2\n5\n"},
+      {"sum(v) is not null", "", "1\n3\n4\n"},
+      {"sum(v)", "is null", "2\n5\n"},
+      {"sum(v)", "= 0", "3\n4\n"},
+      {"count(v)", "= 0", "2\n5\n"},
+      {"count(*)", "= 0", "5\n"},
+      {"coalesce(sum(v), count(*))", "= 0", "3\n4\n5\n"},
+      {"sum(v) + count(*)", "is null", "2\n5\n"},
+      {"coalesce(sum(v), 0)", "< 1", "2\n3\n4\n5\n"},
+      {"coalesce(sum(v), 0)", "> 0", "1\n"},
+  };
+  for (const Case& c : cases) db.expect(std::format("select k from c where (select {} from o where o.k = c.k) {} order by k", c.value, c.rest), c.want);
+  const std::pair<std::string_view, std::string_view> forms[] = {
+      {"(select coalesce(sum(v), 0) from o where o.k = c.k{})", "coalesce((select sum(v) from o where o.k = c.k{}), 0)"},
+      {"(select case when sum(v) is null then 1 else 2 end from o where o.k = c.k{})", "case when (select sum(v) from o where o.k = c.k{}) is null then 1 else 2 end"},
+  };
+  for (const auto& [inside, outside] : forms)
+    for (const std::string_view also : {"", " and w = 1", " and w = 2", " and w > 5"})
+      for (const int limit : {0, 1, 2, 7}) {
+        const auto put = [&](std::string_view form) {
+          const size_t at = form.find("{}");
+          return std::format("select k from c where {}{}{} = {} order by k", form.substr(0, at), also, form.substr(at + 2), limit);
+        };
+        std::string want;
+        for (const std::string& line : sql::runInAllWays(db.compiler(), db.catalog(), put(outside), pool)) want += line + "\n";
+        db.expect(put(inside), want);
+      }
+  // An aggregate makes one row of all, also if the value is the same without it.
+  for (const std::string_view value : {"case when count(*) > 1 then 3 else 3 end", "coalesce(3, sum(v))"})
+    for (const std::string_view where : {"", " where w = 1", " where w > 5"}) {
+      db.expect(std::format("select {} from o{}", value, where), "3\n");
+      db.expect(std::format("select x, count(*) from (select {} as x from o{}) t group by x", value, where), "3|1\n");
+      db.expect(std::format("select 3 from o{} order by {}", where, value), "3\n");
+      db.expect(std::format("select k from c where k < (select {} from o{}) order by k", value, where), "1\n2\n");
+      db.expect(std::format("select k from c where (select {} from o where o.k = c.k{}) = 3 order by k", value, where.empty() ? "" : std::format(" and {}", where.substr(7))), "1\n2\n3\n4\n5\n");
+    }
+  // Without an aggregate there is no row, and so no value.
+  db.expect("select k from c where (select coalesce(v, 0) from o where o.k = c.k and w = 2) = 0 order by k", "2\n");
+  db.expect("select k from c where (select coalesce(v, 0) from o where o.k = c.k and w = 2) is null order by k", "1\n3\n5\n");
+}
+
 /// A subquery with a join and groups of which a few are needed: it looks for these where it reads their keys.
 void testFewGroups(WorkerPool& pool) {
   struct Row {
@@ -478,6 +538,123 @@ void testWidePlans(WorkerPool& pool) {
   db.expect(query, sums + "\n");
 }
 
+/// Joins of many relations, which are connected in all kinds of ways and written in any order. The search for their order has a
+/// limit, and what it finds has to have the same result and cost little more than the best order.
+void testManyRelations(WorkerPool& pool) {
+  constexpr int kTables = 16, kRows = 30;
+  Database db(pool);
+  // Table i has the rows 0, 1, ... with a key for each other table.
+  const auto keyOf = [](int table, int row, int other) { return (row * (2 * other + 1) + table) % kRows; };
+  for (int i = 0; i < kTables; ++i) {
+    std::string definition = std::format("create table t{} (id bigint not null unique, v bigint not null, g bigint not null", i), csv;
+    for (int k = 0; k < kTables; ++k) definition += std::format(", k{} bigint not null", k);
+    for (int row = 0; row < kRows; ++row) {
+      csv += std::format("{},{},{}", row, row * 7 % kRows, row % 3);
+      for (int k = 0; k < kTables; ++k) csv += std::format(",{}", keyOf(i, row, k));
+      csv += "\n";
+    }
+    db.create(definition + ")", csv);
+  }
+  enum Graph { Chain, Star, Snowflake, Cycle, Same };
+  uint32_t random = 1;
+  const auto pick = [&](size_t n) { return (random = random * 1664525 + 1013904223) / 65536 % n; };
+  for (const Graph graph : {Chain, Star, Snowflake, Cycle, Same})
+    for (const int n : {3, 6, 9, 13, 16}) {
+      // Each table but the first one is found by a key of its parent, so that there is one row for each of table 0.
+      std::vector<int> parents(static_cast<size_t>(n), 0);
+      for (int i = 1; i < n; ++i) parents[static_cast<size_t>(i)] = graph == Chain || graph == Cycle ? i - 1 : graph == Snowflake && i > n / 2 ? i - n / 2 : 0;
+      std::vector<std::string> tables, conditions;
+      std::vector<int> limits(static_cast<size_t>(n), kRows);
+      for (int i = 0; i < n; ++i) {
+        tables.insert(tables.begin() + static_cast<std::ptrdiff_t>(pick(tables.size() + 1)), std::format("t{}", i));
+        if (i) conditions.push_back(graph == Same ? std::format("t{}.id = t{}.id", pick(static_cast<size_t>(i)), i) : std::format("t{}.k{} = t{}.id", parents[static_cast<size_t>(i)], i, i));
+        if (i % 4 == 2) conditions.push_back(std::format("t{}.v < {}", i, limits[static_cast<size_t>(i)] = 20 + static_cast<int>(pick(9))));
+      }
+      if (graph == Cycle) conditions.push_back(std::format("t{}.g = t0.g", n - 1));
+      int64_t count = 0, sum = 0;
+      for (int row = 0; row < kRows; ++row) {
+        std::vector<int> rows{row};
+        bool passes = true;
+        for (int i = 1; i < n; ++i) {
+          const int parent = parents[static_cast<size_t>(i)];
+          rows.push_back(graph == Same ? row : keyOf(parent, rows[static_cast<size_t>(parent)], i));
+          passes &= rows.back() * 7 % kRows < limits[static_cast<size_t>(i)];
+        }
+        if (graph == Cycle) passes &= rows.back() % 3 == row % 3;
+        if (passes) ++count, sum += rows.back() * 7 % kRows;
+      }
+      check(count > 0, "some rows are left");
+      std::string query = std::format("select count(*), sum(t{}.v) from ", n - 1);
+      for (size_t i = 0; i < tables.size(); ++i) query += (i ? ", " : "") + tables[i];
+      for (size_t i = 0; i < conditions.size(); ++i) query += (i ? " and " : " where ") + conditions[i];
+      db.expect(query, std::format("{}|{}\n", count, sum));
+
+      // "order of 9 relations: the best of a line, from 94 pairs instead of more than 500", and "joins: a x b, 12 us and ..."
+      const auto search = [&](uint32_t mostPairs) {
+        std::vector<std::string> notes;
+        const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.mostPairs = mostPairs, .notes = &notes}});
+        const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("order of"); });
+        check(note != notes.end(), "there is a note about the search");
+        if (note == notes.end()) return std::pair(false, 0);
+        return std::pair(note->contains("a line"), std::stoi(note->substr(note->find("from ") + 5)));
+      };
+      const auto [limited, pairs] = search(500);
+      // A line has at most this many, as one side of each of its joins may have only one relation.
+      check(limited ? pairs <= std::max(500, n * n) + 2 * n * n : pairs <= 500, std::format("{} pairs are not too many for {}", pairs, query));
+      if (n <= 6) check(!limited, std::format("there are not too many pairs to compare all for {}", query));
+      if (n > 12 || (graph == Star && n > 8)) check(limited, std::format("there are too many pairs to compare all for {}", query));
+      check(search(0).first, std::format("no pair is allowed for {}", query));
+    }
+
+  // Many rows that look into small tables, of which the later ones drop the most, or into tables with others behind them.
+  std::string csv, definition = "create table f (id bigint not null unique";
+  for (int k = 0; k < kTables; ++k) definition += std::format(", k{} bigint not null", k);
+  for (int row = 0; row < 20000; ++row) {
+    csv += std::to_string(row);
+    for (int k = 0; k < kTables; ++k) csv += std::format(",{}", (row / (k + 1) + row * k) % kRows);
+    csv += "\n";
+  }
+  db.create(definition + ")", csv);
+  for (const bool deep : {false, true}) {
+    constexpr int n = 10;
+    std::string from = "f", where;
+    for (int i = 0; i < n; ++i) {
+      from += std::format(", t{}", i);
+      where += std::format("{}{}.k{} = t{}.id", i ? " and " : "", deep && i >= n / 2 ? std::format("t{}", i - n / 2) : "f", i, i);
+      if (i % 2) where += std::format(" and t{}.v < {}", i, kRows - 2 * i);
+    }
+    const std::string query = std::format("select count(*) from {} where {}", from, where);
+    const auto cost = [&](const sql::PlannerOptions& options) { // in microseconds
+      std::vector<std::string> notes;
+      sql::PlannerOptions noted = options;
+      noted.notes = &notes;
+      const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = noted});
+      const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("joins: "); });
+      check(note != notes.end(), "there is a note about the order");
+      return note == notes.end() ? 0 : std::stod(note->substr(note->rfind(", ") + 2));
+    };
+    const double best = cost({.mostPairs = UINT32_MAX}), line = cost({.mostPairs = 0}), written = cost({.searchOrder = false});
+    check(best > 100 && written > best * 1.5, std::format("the order makes a difference: {} and {} us for {}", best, written, query));
+    check(line >= best * .99 && line <= best * 1.1, std::format("a line has a good order: {} instead of {} us for {}", line, best, query));
+  }
+
+  // A join that makes many rows of one costs at least a nanosecond for each of them, and comes after one that drops most.
+  std::string many;
+  for (int row = 0; row < 3000; ++row) many += std::format("{}\n", row % kRows);
+  db.create("create table many (g bigint not null)", many);
+  int64_t left = 0;
+  for (int row = 0; row < 20000; ++row) left += (row / 2 + row) % kRows * 7 % kRows < 3;
+  const auto expect = [&](const std::string& query, int64_t rows, std::string_view order) {
+    db.expect(query, std::format("{}\n", rows));
+    std::vector<std::string> notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.notes = &notes}});
+    const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("joins: "); });
+    check(note != notes.end() && note->contains(order) && std::stod(note->substr(note->rfind(", ") + 2)) * 1e3 >= static_cast<double>(rows), std::format("{} has the order {}: {}", query, order, note == notes.end() ? "" : *note));
+  };
+  expect("select count(*) from f, many where f.k0 = many.g", 2'000'000, "f x many");
+  expect("select count(*) from f, many, t1 where f.k0 = many.g and f.k1 = t1.id and t1.v < 3", left * 100, "f x t1");
+}
+
 void testErrors(WorkerPool& pool) {
   Database db(pool);
   db.create("create table t (a bigint, s varchar, day date, ok boolean)", "1,x,2000-01-01,true\n2,y,2001-01-01,false\n");
@@ -539,11 +716,13 @@ void testSql(WorkerPool& pool) {
   testQueries(pool);
   testManyMatches(pool);
   testSumOfJoinedKey(pool);
+  testEmptyInput(pool);
   testFewGroups(pool);
   testSharedReads(pool);
   testGroupsInJoin(pool);
   testManyGroups(pool);
   testWidePlans(pool);
+  testManyRelations(pool);
   testErrors(pool);
   testLifetime();
 }

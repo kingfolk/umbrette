@@ -115,6 +115,7 @@ std::span<const Way> allWays() {
       {"filters: no branch", {.strategy = Strategy::Branchless}},
       {"filters: vectors", {.strategy = Strategy::VectorFilter}},
       {"joins: as they are written", {.planner = {.searchOrder = false}}},
+      {"joins: neighbors in a line", {.planner = {.mostPairs = 0}}},
       {"joins: no derived equalities", {.planner = {.deriveEqualities = false}}},
       {"joins: only hash tables", {.planner = {.direct = Use::Never}}},
       {"joins: direct tables", {.planner = {.direct = Use::IfPossible}}},

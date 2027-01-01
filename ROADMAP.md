@@ -171,14 +171,14 @@ without a valid conversion. Verify that a second execution inherits no state fro
 
 ### M4 General joins and aggregation
 
-- [ ] Add scans over hash entries, dense tables and intermediate batches. Let setup steps size tables
+- [x] Add scans over hash entries, dense tables and intermediate batches. Let setup steps size tables
   from prior results. In Q13 the maximum order count determines the second table's capacity at runtime.
-- [ ] Support duplicate and composite keys, many-to-many, outer, semi and anti joins. Start with bounded
+- [x] Support duplicate and composite keys, many-to-many, outer, semi and anti joins. Start with bounded
   batches of matching row pairs and a resumable cursor. Preserve the direct unique-key probe. Introduce
   structured match loops where profiling justifies fusing the consumer.
-- [ ] Add hash aggregation, DISTINCT, MIN, MAX and AVG with explicit merge and NULL semantics. Share
+- [x] Add hash aggregation, DISTINCT, MIN, MAX and AVG with explicit merge and NULL semantics. Share
   COUNT state only when the inputs have the same validity and filter conditions.
-- [ ] Keep small inline metadata for common plans. Add overflow storage for wide plans, extended offsets,
+- [x] Keep small inline metadata for common plans. Add overflow storage for wide plans, extended offsets,
   register spill and reload, and indexed lookup when linear searches dominate compilation.
 
 **Exit.** Exercise Q8 and Q13 and the DISTINCT and existence patterns of Q16 and Q21. Test a join whose
@@ -186,6 +186,16 @@ output exceeds its input and spans many batches, including NULL keys and unmatch
 match exactly once. Stress more than 32 columns, six tables, four local sums and the register budget.
 Report peak memory and compilation time for increasing plan sizes. Check Q8 and Q13 against the
 [compilation targets](#compilation-targets).
+
+**Done.** `q8-plan`, `q13-plan`, `q16-plan` and `q21-plan` are data. Q8 and Q13 compile within the targets, and they run
+as fast as by hand, but for Q21, which is 6% slower at SF10, and Q16, which takes up to 2.2 times as long. The results are in [docs/measurements.md](docs/measurements.md). Left for later milestones:
+
+- A scan over hash entries, groups or batches goes through a list with the address of each row, which C++ makes before. It is a column
+  like any other for the generated code, but costs one pass over the rows.
+- A join passes on its matches in an inner loop of the generated code. There are no batches of pairs of rows, because no profile asked for them.
+- Plans say how to group and where to put tables. That SQL makes use of direct tables, shared groups and probes into
+  groups is part of M6. So is the choice that Q16 lacks, for groups that have hardly more than one row each.
+- Keys of a hashed join have at most 64 bits together, and those of groups in a hash table four words. Text and doubles cannot be keys.
 
 ### M5 SQL to native code
 

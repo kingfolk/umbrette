@@ -566,7 +566,7 @@ int usage() {
                        "       umbrette tpch <dir> [runs]             measure all queries\n"
                        "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows\n"
                        "q1-layout, q3-layout and q6-layout are the same plans with layouts that are computed instead of C++ structs,\n"
-                       "q1-plan, q3-plan and q6-plan the same as data");
+                       "q1-plan, q3-plan, q6-plan, q8-plan, q13-plan, q16-plan and q21-plan the same as data");
   return 2;
 }
 

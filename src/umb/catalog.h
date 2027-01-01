@@ -1,0 +1,149 @@
+#pragma once
+// Tables with schemas that the program reads when it starts, and where a query finds them by name.
+//
+// A Table never changes. Whoever wants another one makes a new one and puts it in the catalog in place of the old one,
+// which lives on for as long as some query uses it. Columns are mapped, checked and measured when somebody needs them
+// for the first time, and then stay for all later queries.
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "umb/type.h"
+
+namespace umb {
+
+/// A dictionary with strings of its own.
+class Strings {
+public:
+  /// Takes them in ascending order, without equal ones.
+  explicit Strings(std::vector<std::string> names);
+  Strings(const Strings&) = delete;
+  const Dictionary* dictionary() const { return &dictionary_; }
+
+private:
+  std::vector<std::string> names_;
+  std::vector<std::string_view> views_;
+  Dictionary dictionary_;
+};
+
+/// All strings of one character, in the order of their codes. So a character is its position here.
+const Dictionary* characters();
+
+/// What a column is when it is there.
+struct LoadedColumn {
+  const void* data = nullptr;
+  uint64_t min = 0, max = 0;         // of what is kept, apart from nulls, if there are any values
+  const Dictionary* names = nullptr; // if the type is a dictionary
+  std::vector<std::shared_ptr<const void>> owners; // of the data and the names
+};
+/// A column that is made or mapped when it is needed.
+struct ColumnSource {
+  std::string name;    // empty if it only belongs to another column
+  ColumnSchema schema; // without a name; min and max are filled in later, and so is the dictionary
+  std::function<LoadedColumn()> load;
+};
+
+class Table {
+public:
+  /// `uniques` are sets of columns that have different values in each row. They are promises: whoever builds on them has
+  /// to check them, as a HashBuild does.
+  Table(std::string name, uint64_t rows, std::vector<ColumnSource> columns, std::vector<std::vector<uint32_t>> uniques = {});
+  Table(const Table&) = delete;
+
+  const std::string& name() const { return name_; }
+  uint64_t rows() const { return rows_; }
+  /// Every table has another one.
+  uint64_t version() const { return version_; }
+  const TableSchema& schema() const { return schema_; }
+  /// Also those without a name, which belong to other columns.
+  uint32_t columns() const { return static_cast<uint32_t>(schemas_.size()); }
+  std::optional<uint32_t> find(std::string_view column) const;
+  std::span<const std::vector<uint32_t>> uniques() const { return uniques_; }
+
+  /// The column as it is in memory. Loads it if nobody has needed it before, also while other threads do so. Throws
+  /// std::runtime_error if its values are not what the schema says. The schema of a column is complete only afterwards.
+  const void* load(uint32_t column) const;
+  /// How many different values the column has, at most and probably not much less.
+  uint64_t distinct(uint32_t column) const;
+
+private:
+  struct Column {
+    ColumnSource source;
+    std::once_flag once;
+    LoadedColumn loaded;
+  };
+  static uint64_t nextVersion();
+
+  const std::string name_;
+  const uint64_t rows_;
+  const uint64_t version_ = nextVersion();
+  const std::unique_ptr<Column[]> columns_;
+  mutable std::vector<ColumnSchema> schemas_;
+  TableSchema schema_;
+  const std::vector<std::vector<uint32_t>> uniques_;
+};
+
+/// A table as a query sees it, with the columns that it needs. They stay where they are while this exists.
+class PinnedTable {
+public:
+  explicit PinnedTable(std::shared_ptr<const Table> table) : table_(std::move(table)), columns_(table_->columns()) {}
+  const std::shared_ptr<const Table>& table() const { return table_; }
+  const ColumnSchema& need(uint32_t column);
+  TableData data() const { return {columns_.data(), table_->rows(), &table_->schema()}; }
+
+private:
+  std::shared_ptr<const Table> table_;
+  std::vector<const void*> columns_;
+};
+
+/// Can be used by several threads.
+class Catalog {
+public:
+  Catalog() = default;
+  /// With all tables in the directory: those that `writeTable` has made, and those of TPC-H that `umbrette import` has made.
+  explicit Catalog(const std::filesystem::path& dir);
+
+  /// Takes the place of a table with the same name.
+  void add(std::shared_ptr<const Table> table);
+  /// Returns whether there was one.
+  bool remove(std::string_view name);
+  /// Null if there is none.
+  std::shared_ptr<const Table> find(std::string_view name) const;
+  std::vector<std::shared_ptr<const Table>> tables() const;
+
+private:
+  mutable std::shared_mutex mutex_;
+  std::map<std::string, std::shared_ptr<const Table>, std::less<>> tables_;
+};
+
+/// The columns of a table before they are encoded. All have the same number of rows.
+struct RawColumn {
+  std::string name;
+  Type type; // Decimal, Date, Bool, Double or Text
+  bool unique = false;
+  std::vector<int64_t> numbers;     // as the type has them; of a double its bits
+  std::vector<std::string> strings; // instead, for Text
+  std::vector<bool> nulls;          // empty if there are none
+};
+struct RawTable {
+  std::string name;
+  uint64_t rows = 0;
+  std::vector<RawColumn> columns;
+  std::vector<std::vector<uint32_t>> uniques; // of several columns each
+};
+/// Chooses encodings: as few bytes as the values need, and numbers in place of strings if there are few different ones.
+/// Throws std::invalid_argument if a column is not unique although it says so.
+std::shared_ptr<const Table> makeTable(RawTable raw);
+/// The same in files, in the directory <dir>/<name>, which must not exist.
+void writeTable(const RawTable& raw, const std::filesystem::path& dir);
+
+} // namespace umb

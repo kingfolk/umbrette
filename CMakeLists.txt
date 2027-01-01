@@ -23,6 +23,7 @@ FetchContent_Declare(asmjit
 FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
+  src/umb/catalog.cpp
   src/umb/compiled_plan.cpp
   src/umb/dense_table.cpp
   src/umb/hash_table.cpp
@@ -77,7 +78,7 @@ add_executable(umbrette tools/main.cpp)
 target_link_libraries(umbrette PRIVATE umb)
 
 enable_testing()
-add_executable(umb_tests tests/tests.cpp tests/emitter_tests.cpp tests/plan_tests.cpp tests/typed_plan_tests.cpp)
+add_executable(umb_tests tests/tests.cpp tests/catalog_tests.cpp tests/emitter_tests.cpp tests/plan_tests.cpp tests/typed_plan_tests.cpp)
 target_link_libraries(umb_tests PRIVATE umb asmjit::asmjit)
 foreach(part engine plans typed)
   add_test(NAME ${part} COMMAND umb_tests ${part})

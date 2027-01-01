@@ -1,0 +1,177 @@
+// Tables that are made while the program runs: what goes in has to come out, also from files, and broken files are found.
+#include <unistd.h>
+
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <thread>
+
+#include "check.h"
+#include "umb/catalog.h"
+
+using namespace umb;
+
+namespace {
+using Kind = Type::Kind;
+namespace fs = std::filesystem;
+
+/// A directory that goes away again.
+struct Directory {
+  fs::path path = fs::temp_directory_path() / std::format("umbrette-tests-{}", ::getpid());
+  Directory() { fs::create_directories(path); }
+  ~Directory() {
+    std::error_code ignored;
+    fs::remove_all(path, ignored);
+  }
+};
+
+/// The value that a row has according to the schema.
+std::string valueAt(PinnedTable& table, uint32_t column, uint64_t row) {
+  const ColumnSchema& s = table.need(column);
+  const TableData data = table.data();
+  const auto* bytes = static_cast<const std::byte*>(data.columns[column]);
+  if (s.type.kind == Kind::Text) {
+    if (s.nullable && !static_cast<const uint8_t*>(data.columns[s.validity])[row]) return "null";
+    uint32_t begin, end;
+    std::memcpy(&begin, bytes + row * 4, 4), std::memcpy(&end, bytes + row * 4 + 4, 4);
+    return "'" + std::string(reinterpret_cast<const char*>(bytes) + begin, end - begin) + "'";
+  }
+  uint64_t stored = 0;
+  std::memcpy(&stored, bytes + row * s.bytes, s.bytes);
+  if (s.nullable && !stored) return "null";
+  if (s.type.kind != Kind::Double) check(stored >= s.min && stored <= s.max, std::format("{} is in the range of {}", stored, s.name));
+  const auto value = static_cast<int64_t>(stored + static_cast<uint64_t>(s.base));
+  return s.type.kind == Kind::Enum ? "'" + std::string(s.type.names->at(static_cast<uint64_t>(value))) + "'" : std::to_string(value);
+}
+std::string valueOf(const RawColumn& c, uint64_t row) {
+  if (!c.nulls.empty() && c.nulls[row]) return "null";
+  return c.type.kind == Kind::Text ? "'" + c.strings[row] + "'" : std::to_string(c.numbers[row]);
+}
+
+RawTable randomTable(std::mt19937_64& rng, uint64_t rows) {
+  RawTable t{.name = "t", .rows = rows, .columns = {}, .uniques = {}};
+  const auto add = [&](const char* name, Type type, unsigned nulls, auto&& value) {
+    RawColumn c{.name = name, .type = type, .numbers = {}, .strings = {}, .nulls = {}};
+    for (uint64_t i = 0; i < rows; ++i) {
+      const bool null = nulls && rng() % nulls == 0;
+      if (nulls) c.nulls.push_back(null);
+      if constexpr (std::convertible_to<decltype(value()), std::string>) c.strings.push_back(null ? "" : value());
+      else c.numbers.push_back(null ? 0 : value());
+    }
+    t.columns.push_back(std::move(c));
+  };
+  const auto within = [&](int64_t lo, int64_t hi) { return [&rng, lo, hi] { return lo + static_cast<int64_t>(rng() % (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) + 1)); }; };
+  const Type decimal{.kind = Kind::Decimal, .scale = 2};
+  add("small", decimal, 0, within(0, 9));
+  add("negative", decimal, 3, within(-300, 300));
+  add("far", decimal, 0, within(1'000'000'000'000, 1'000'000'000'200));
+  add("wide", decimal, 2, within(-INT64_MAX, INT64_MAX));
+  add("day", typeOf<Date>(), 4, within(-9000, -8800));
+  add("flag", typeOf<bool>(), 2, within(0, 1));
+  add("real", typeOf<double>(), 5, [&] { return std::bit_cast<int64_t>(static_cast<double>(static_cast<int64_t>(rng() % 2001) - 1000) / 7); });
+  add("nothing", decimal, 1, within(0, 0));
+  add("few", typeOf<Text>(), 3, [&] { return std::string(rng() % 3, 'x'); });
+  add("many", typeOf<Text>(), 4, [&] { return std::to_string(rng()); });
+  add("all", typeOf<Text>(), 0, [&] { return std::to_string(rng()) + "ä"; });
+  return t;
+}
+} // namespace
+
+void testCatalog() {
+  const Directory directory;
+  std::mt19937_64 rng(1);
+  for (const uint64_t rows : {0, 1, 7, 300, 5000}) {
+    const RawTable raw = randomTable(rng, rows);
+    const fs::path dir = directory.path / std::to_string(rows);
+    writeTable(raw, dir);
+    const Catalog catalog(dir);
+    for (const auto& table : {makeTable(raw), catalog.find("t")}) {
+      check(table && table->rows() == rows && !table->find("") && !table->find("x"), "the table is there");
+      PinnedTable pinned(table);
+      for (const RawColumn& c : raw.columns) {
+        const auto number = table->find(c.name);
+        check(number.has_value(), c.name + " is there");
+        if (!number) continue;
+        bool same = true;
+        for (uint64_t row = 0; row < rows; ++row) same &= valueAt(pinned, *number, row) == valueOf(c, row);
+        check(same, std::format("{} of {} rows comes back", c.name, rows));
+        check(table->distinct(*number) >= 1, "there is some value");
+      }
+      if (rows == 5000) {
+        const auto schema = [&](const char* name) { return pinned.need(*table->find(name)); };
+        check(schema("small").bytes == 1 && schema("small").base == 0 && !schema("small").nullable, "small numbers take one byte");
+        check(schema("far").bytes == 1 && schema("day").bytes == 1, "so do large numbers that are close to each other");
+        check(schema("few").type.kind == Kind::Enum && schema("few").type.names->size == 3 && schema("many").type.kind == Kind::Text, "few strings have a dictionary");
+      }
+    }
+    checkThrows<std::invalid_argument>([&] { writeTable(raw, dir); }, "a table that exists already");
+  }
+
+  // Keys.
+  const Type number{.kind = Kind::Decimal};
+  RawTable keys{.name = "k", .rows = 4, .columns = {{.name = "a", .type = number, .numbers = {1, 1, 2, 2}}, {.name = "b", .type = number, .numbers = {1, 2, 1, 2}}, {.name = "c", .type = number, .unique = true, .numbers = {4, 3, 2, 1}}}, .uniques = {{0, 1}}};
+  check(makeTable(keys)->uniques().size() == 2, "two keys");
+  keys.uniques.push_back({0});
+  checkThrows<std::invalid_argument>([&] { makeTable(keys); }, "a key that is not one");
+  keys.uniques.pop_back();
+  keys.columns[2].numbers[0] = 1;
+  checkThrows<std::invalid_argument>([&] { makeTable(keys); }, "a column that is not unique");
+
+  // Each version is another table, and a query keeps the one that it has.
+  Catalog catalog;
+  catalog.add(makeTable(randomTable(rng, 10)));
+  const auto first = catalog.find("t");
+  PinnedTable pinned(first);
+  catalog.add(makeTable(randomTable(rng, 20)));
+  check(catalog.find("t")->version() != first->version() && catalog.find("t")->rows() == 20 && pinned.data().rows == 10, "a new version");
+  check(catalog.remove("t") && !catalog.remove("t") && !catalog.find("t"), "the table is gone");
+
+  // Many threads need a column for the first time.
+  for (int i = 0; i < 20; ++i) {
+    const auto table = makeTable(randomTable(rng, 1000));
+    std::atomic<uint64_t> sum = 0;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+      threads.emplace_back([&] {
+        PinnedTable mine(table);
+        for (uint32_t c = 0; c < table->columns(); ++c) sum += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
+      });
+    for (std::thread& t : threads) t.join();
+    PinnedTable mine(table);
+    uint64_t one = 0;
+    for (uint32_t c = 0; c < table->columns(); ++c) one += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
+    check(sum == 4 * one, "all threads see the same column");
+  }
+
+  // Files that somebody has changed.
+  const auto spoil = [&](const char* file, auto&& change) {
+    const fs::path dir = directory.path / "spoiled";
+    fs::remove_all(dir);
+    fs::copy(directory.path / "5000", dir, fs::copy_options::recursive);
+    std::string content;
+    {
+      std::ifstream in(dir / "t" / file, std::ios::binary);
+      content.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    change(content);
+    std::ofstream(dir / "t" / file, std::ios::binary) << content;
+    checkThrows<std::runtime_error>([&] {
+      const Catalog spoiled(dir);
+      PinnedTable t(spoiled.find("t"));
+      for (uint32_t c = 0; c < t.table()->columns(); ++c) t.need(c);
+    }, std::string("a changed ") + file);
+  };
+  for (const char* file : {"0.bin", "9.bin", "8.names.bin", "9.valid.bin", "3.bin"}) {
+    spoil(file, [](std::string& s) { s.pop_back(); });
+    spoil(file, [](std::string& s) { s.clear(); });
+  }
+  spoil("8.bin", [](std::string& s) { s[5] = 77; });
+  spoil("5.bin", [](std::string& s) { s[5] = 3; });
+  spoil("9.bin", [](std::string& s) { s[6] = 99; });
+  spoil("8.names.bin", [](std::string& s) { std::swap(s[s.size() - 17], s[s.size() - 18]), s[4] = s[8]; });
+  spoil("schema.txt", [](std::string& s) { s.insert(s.find("decimal"), "un"); });
+  spoil("schema.txt", [](std::string& s) { s += "key 50\n"; });
+  spoil("schema.txt", [](std::string& s) { s = ""; });
+}

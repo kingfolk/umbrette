@@ -14,7 +14,14 @@ struct Memory {
 /// usually comes with the next run of the query.
 Memory takeMemory(size_t bytes);
 void giveMemory(void* data, size_t bytes) noexcept;
-/// How many bytes were taken and not given back yet.
+/// The same for a block of addresses of which only some will be used. They do not count before `countMemory` says so.
+Memory reserveMemory(size_t bytes);
+void countMemory(size_t bytes) noexcept;
+void giveReserved(void* data, size_t bytes, size_t counted) noexcept;
+/// How many bytes were taken and not given back yet, and the most that were at the same time since the last reset.
 size_t memoryInUse();
+size_t memoryPeak(bool reset = false);
+/// How many bytes intermediate results may take before a query gives up: most of what the machine has.
+size_t memoryLimit();
 
 } // namespace umb

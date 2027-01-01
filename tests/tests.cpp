@@ -205,7 +205,7 @@ void testMorsels(Strategy strategy) {
     SelectionBuffer selection;
     if (const auto& code = pipeline.code(); code.filterCount) {
       const std::span filters(code.filters.data(), code.filterCount);
-      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, std::nullopt, selection),
+      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, {}, selection),
            selection.data(), begin};
     }
     check(pipeline.code().fn(&m, &state) == Status::Ok, "morsel status");
@@ -239,7 +239,7 @@ void testSelectRows() {
       if (std::ranges::all_of(filters, [&](const auto& f) { return value(f.column, begin + i) - f.lo <= f.span; }))
         want.push_back(static_cast<uint16_t>(i));
     SelectionBuffer got;
-    const uint32_t n = selectRows(columns, begin, rows, filters, std::nullopt, got);
+    const uint32_t n = selectRows(columns, begin, rows, filters, {}, got);
     check(std::ranges::equal(std::span(got).first(n), want), std::format("selection round {}", round));
   }
 }
@@ -724,7 +724,7 @@ void testReusedMemory(Strategy strategy) {
     HashTable<Entry> table;
   };
   std::mt19937_64 rng(89);
-  std::vector<uint32_t> keys = distinctKeys(3000, true, rng);
+  std::vector<uint32_t> keys = distinctKeys(6000, true, rng);
   const WideData build(keys, keys);
   Compiler compiler;
   const auto fill = compiler.compile<Wide, State>(keys.size(), strategy, [](auto s) {
@@ -735,7 +735,7 @@ void testReusedMemory(Strategy strategy) {
   bool reused = false;
   for (int i = 0; i < 3; ++i) {
     State state;
-    check(fill.run(build.view(), state) == Status::Ok && state.table.size() == 2990, "insert");
+    check(fill.run(build.view(), state) == Status::Ok && state.table.size() == 5990, "insert");
     reused |= std::exchange(memory, state.table.memory) == state.table.memory;
     bool zero = true;
     state.table.forEachSpan(0, state.table.size(), [&](std::span<const Entry> entries) {
@@ -1106,9 +1106,30 @@ void testLikePattern() {
   }
   check(matches > 10'000, "some strings match");
   check(LikePattern("%ab%c%").floating() == "ab" && LikePattern("ab%c%").floating().empty() && LikePattern("%ab").floating().empty(), "floating text");
-  checkThrows<std::invalid_argument>([] { LikePattern("a_c"); }, "single-character wildcard");
-  checkThrows<std::invalid_argument>([] { LikePattern("%a%b%c%d%"); }, "too many wildcards");
-  checkThrows<std::invalid_argument>([] { LikePattern(std::string(64, 'a')); }, "long pattern");
+}
+
+/// Prefixes are compared several characters at a time, and each of them has to count.
+void testPrefixes() {
+  const std::string letters = "abcdefghijklmnopqrst";
+  for (size_t n = 1; n <= letters.size(); ++n) {
+    const std::string prefix = letters.substr(0, n);
+    std::vector<std::string> texts{prefix + "z", "", prefix + "yz"};
+    for (size_t i = 0; i < n; ++i) {
+      texts.push_back(prefix + "z");
+      texts.back()[i] = '-';
+      texts.push_back(prefix.substr(0, i));
+    }
+    texts.push_back(prefix);
+    const auto column = textColumn(texts);
+    const void* const columns[] = {column.data()};
+    for (const std::string& pattern : {prefix + "%", prefix, prefix + "%z", prefix + "%y%", prefix + "_"})
+      for (const bool wanted : {true, false}) {
+        std::vector<uint8_t> got(texts.size());
+        const TextFilter filter{.column = 0, .wanted = wanted, .pattern = LikePattern(pattern)};
+        testRows(columns, 0, static_cast<uint32_t>(texts.size()), filter, got.data());
+        for (size_t i = 0; i < texts.size(); ++i) check(got[i] == filter.matches(texts[i]), std::format("'{}' {} '{}'", texts[i], wanted ? "like" : "not like", pattern));
+      }
+  }
 }
 
 void testText(Strategy strategy, WorkerPool& pool) {
@@ -2219,7 +2240,8 @@ void testMissingColumns() {
 
 } // namespace
 
-int main() {
+/// Everything about plans that are code, and what they are made of.
+void testEngine(WorkerPool& pool) {
   testTypes();
   testIr();
   testSelectRows();
@@ -2230,10 +2252,9 @@ int main() {
   testParallelBuild();
   testSqlTypes();
   testLikePattern();
+  testPrefixes();
   testMissingColumns();
   testLayout();
-  WorkerPool pool(6);
-  testPlans(pool);
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -2276,6 +2297,18 @@ int main() {
       break;
     }
   }
+}
+
+/// Without an argument, all tests run. With one of these names only some do, so that several can run at the same time.
+int main(int argc, char** argv) {
+  const std::string_view part = argc > 1 ? argv[1] : "";
+  constexpr std::string_view parts[] = {"", "engine", "plans", "sql", "typed"};
+  if (std::ranges::find(parts, part) == std::end(parts)) return std::println(stderr, "there are no tests with the name {}", part), 2;
+  WorkerPool pool(6);
+  if (part.empty() || part == "engine") testEmitter(), testCatalog(), testEngine(pool);
+  if (part.empty() || part == "plans") testPlans(pool);
+  if (part.empty() || part == "sql") testSql(pool);
+  if (part.empty() || part == "typed") testTypedPlans(pool, argc > 3 ? std::stoull(argv[2]) : 0, argc > 3 ? std::stoull(argv[3]) : 400);
   if (failures) std::println(stderr, "{} checks failed", failures);
   else std::println("all tests passed");
   return failures != 0;

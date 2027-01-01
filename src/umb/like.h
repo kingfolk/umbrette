@@ -1,32 +1,41 @@
 #pragma once
-// SQL LIKE with the wildcard '%'.
-#include <array>
-#include <cstddef>
+// SQL LIKE.
 #include <cstdint>
-#include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace umb {
 
-/// A pattern such as `PROMO%` or `%special%requests%`. Holds its text, so it can be copied into a pipeline.
+/// At most `length` characters of UTF-8 from position `from` on, counted from 0.
+std::string_view substring(std::string_view s, size_t from, size_t length);
+
+/// A pattern such as `PROMO%` or `%special%requests%`. '%' stands for any text and '_' for one character.
 class LikePattern {
 public:
-  /// Throws if the pattern is too long, or uses '_', which TPC-H does not need.
   explicit LikePattern(std::string_view pattern);
+  /// Only the text itself, even if it has characters that are wildcards elsewhere.
+  static LikePattern exactly(std::string_view text);
   bool matches(std::string_view s) const;
   /// What a match contains first, if it can begin anywhere, else empty.
-  std::string_view floating() const { return prefix_ == 0 && wildcards_ > 1 ? piece(1) : std::string_view(); }
+  std::string_view floating() const {
+    return ends_.size() > 2 && ends_[0] == 0 && !anyCharacter_ ? piece(1) : std::string_view();
+  }
+  /// What every match begins with, or empty, and whether nothing else matters.
+  std::string_view prefix() const { return anyCharacter_ ? std::string_view() : piece(0); }
+  bool isPrefix() const { return !anyCharacter_ && ends_.size() == 2 && ends_[0] + 1 == ends_[1]; }
+  const std::string& text() const { return text_; }
 
 private:
-  static constexpr size_t kMaxLength = 63, kMaxWildcards = 4;
+  LikePattern() = default;
   /// The text before wildcard i, or behind the last one.
   std::string_view piece(size_t i) const {
     const size_t begin = i ? ends_[i - 1] + 1u : 0;
-    return std::string_view(text_.data() + begin, ends_[i] - begin);
+    return std::string_view(text_).substr(begin, ends_[i] - begin);
   }
-  std::array<char, kMaxLength> text_{};
-  std::array<uint8_t, kMaxWildcards + 1> ends_{};
-  uint8_t wildcards_ = 0, prefix_ = 0;
+  std::string text_;
+  std::vector<uint32_t> ends_; // where there is a '%', and then the end of the text
+  bool anyCharacter_ = false;  // there is a '_'
 };
 
 } // namespace umb

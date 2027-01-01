@@ -144,10 +144,11 @@ public:
   HashTableAccess access; // without a cursor; every worker has its own copy in its frame
   std::vector<Run> runs;
   std::byte* memory = nullptr;
-  uint64_t reservedBytes = 0, slots = 0;
+  uint64_t reservedBytes = 0, usedBytes = 0, slots = 0;
   uint32_t stride = 1;
   bool wide = false;                                                // the keys have 64 bits
   void (*merge)(EntryHeader& into, const EntryHeader& from) = nullptr; // null if keys have to be unique
+  bool keepsAll = false;                                            // or if all entries with a key stay
   uint64_t sumBound = 0; // no sum in an entry is larger, as in a DenseTable
 
   static constexpr uint64_t kMerged = 1; // `next` of an entry that is no longer used; not an address

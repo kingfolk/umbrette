@@ -27,4 +27,20 @@ struct Aggregation {
 bool addUp(std::byte* into, const std::byte* from, const Cells& cells) noexcept;
 inline constexpr Aggregation kAddition{.merge = addUp};
 
+/// Sums of numbers with a sign, of which the plan knows that they fit.
+bool addUpWrapping(std::byte* into, const std::byte* from, const Cells& cells) noexcept;
+inline constexpr Aggregation kWrappingAddition{.merge = addUpWrapping};
+
+/// Sums of doubles.
+bool addUpFloats(std::byte* into, const std::byte* from, const Cells& cells) noexcept;
+inline constexpr Aggregation kFloatAddition{.merge = addUpFloats};
+
+/// The largest of 64-bit values.
+bool takeMaximum(std::byte* into, const std::byte* from, const Cells& cells) noexcept;
+inline constexpr Aggregation kMaximum{.merge = takeMaximum};
+
+/// Sums of 128 bits.
+bool addUpWide(std::byte* into, const std::byte* from, const Cells& cells) noexcept;
+inline constexpr Aggregation kWideAddition{.merge = addUpWide};
+
 } // namespace umb

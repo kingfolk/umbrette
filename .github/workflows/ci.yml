@@ -27,6 +27,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Install DuckDB
         run: brew install duckdb
+      - name: Compare random queries with DuckDB
+        run: scripts/check_random.py 0 100 60
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
@@ -51,6 +53,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Install DuckDB
         run: brew install duckdb
+      - name: Compare random queries with DuckDB
+        run: scripts/check_random.py 100 130 40
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB

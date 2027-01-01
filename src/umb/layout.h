@@ -20,6 +20,7 @@
 
 #include "umb/aggregate.h"
 #include "umb/hash_table.h"
+#include "umb/row_store.h"
 #include "umb/types.h"
 
 namespace umb {
@@ -54,6 +55,9 @@ class Handle {
   friend class StateLayout;
   uint64_t layout_ = 0; // the number of the layout that made it; none has this one
   uint32_t index_ = 0;
+
+public:
+  bool operator==(const Handle&) const = default;
 };
 /// A field that keeps an L as an N.
 template <class L, class N>
@@ -105,7 +109,9 @@ public:
 
   /// The same for types that are data.
   Handle addField(uint32_t bytes, uint32_t alignment) { return handle<Handle>(append(bytes, alignment)); }
-  Handle addAggregate(const Aggregation& kind) { return handle<Handle>(append(sizeof(uint64_t), alignof(uint64_t), &kind)); }
+  Handle addAggregate(const Aggregation& kind, uint32_t bytes = sizeof(uint64_t)) { return handle<Handle>(append(bytes, alignof(uint64_t), &kind)); }
+  /// Without what the alignment adds at the end.
+  uint32_t bytesSoFar() const { return bytes_; }
 
   /// Ends the list of fields. Entries then follow each other at a distance that is a multiple of their alignment,
   /// which is that of the fields or the given one if that is larger.
@@ -165,6 +171,11 @@ class GroupsSlot : public Handle {};
 template <class K>
 class HashTableSlot : public Handle {};
 
+/// Rows that a pipeline appends, or groups.
+class RowsSlot : public Handle {};
+/// What a hash table does with another entry that has the same key.
+enum class Repeated : uint8_t { Fails, Stays, IsDropped };
+
 class StateLayout {
 public:
   struct Groups {
@@ -175,9 +186,14 @@ public:
     uint32_t offset;
     uint8_t keyBytes;
     Layout entry;
+    Repeated repeated = Repeated::Fails;
+  };
+  struct Rows {
+    uint32_t offset;
+    Layout row;
   };
 
-  explicit StateLayout(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) : slots_(memory), groups_(memory), tables_(memory) {}
+  explicit StateLayout(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) : slots_(memory), groups_(memory), tables_(memory), rows_(memory) {}
 
   template <Aggregate A>
   AggregateField<A> aggregate() { return slots_.aggregate<A>(); }
@@ -187,10 +203,16 @@ public:
   HashTableSlot<K> hashTable(HashEntryLayout<K, N> entry) { return slots_.handle<HashTableSlot<K>>(addTable(std::move(entry), sizeof(N))); }
 
   /// The same for types that are data. The entry has to begin like an EntryHeader or a WideHeader.
-  Handle addAggregate(const Aggregation& kind) { return slots_.addAggregate(kind); }
-  HashTableSlot<void> addHashTable(Layout entry, uint8_t keyBytes) {
-    return slots_.handle<HashTableSlot<void>>(addTable(std::move(entry), keyBytes));
+  Handle addAggregate(const Aggregation& kind, uint32_t bytes = sizeof(uint64_t)) { return slots_.addAggregate(kind, bytes); }
+  /// Memory for the plan itself, which starts as zero.
+  Handle addBlock(uint32_t bytes) { return slots_.addField(bytes, alignof(uint64_t)); }
+  HashTableSlot<void> addHashTable(Layout entry, uint8_t keyBytes, Repeated repeated = Repeated::Fails) {
+    const uint32_t table = addTable(std::move(entry), keyBytes);
+    tables_[table].repeated = repeated;
+    return slots_.handle<HashTableSlot<void>>(table);
   }
+  /// A row with groups has to begin like kGroupKeysAt says.
+  RowsSlot addRows(Layout row);
 
   void freeze() { slots_.freeze(kCacheLine); }
 
@@ -201,6 +223,7 @@ public:
   const Groups& operator[](GroupsSlot slot) const;
   template <class K>
   const Table& operator[](HashTableSlot<K> slot) const { return table(slot); }
+  const Rows& operator[](RowsSlot slot) const;
 
 private:
   friend class QueryState;
@@ -210,6 +233,7 @@ private:
   Layout slots_;
   std::pmr::vector<Groups> groups_;
   std::pmr::vector<Table> tables_;
+  std::pmr::vector<Rows> rows_;
 };
 
 /// What one execution owns: the tables and the final aggregates. The layout has to outlive it.
@@ -231,6 +255,7 @@ public:
 
   /// Gives the memory of the table back when no pipeline needs it any more.
   void release(HashTableSlot<void> slot) { reinterpret_cast<HashTableBase*>(memory_ + layout_[slot].offset)->release(); }
+  RowStore& operator[](RowsSlot slot) { return *reinterpret_cast<RowStore*>(memory_ + layout_[slot].offset); }
 
   const StateLayout& layout() const { return layout_; }
   std::byte* memory() { return memory_; }

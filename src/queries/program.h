@@ -11,6 +11,7 @@
 #include "umb/codegen.h"
 #include "umb/compiled_plan.h"
 #include "umb/layout_scan.h"
+#include "umb/result.h"
 
 namespace umb {
 
@@ -69,10 +70,6 @@ private:
   MappedTable<Orders> orders_;
   MappedTable<Lineitem> lineitem_;
 };
-
-using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
-/// Averages have six digits behind the point.
-Lines printResult(const Result& result, WorkerPool& pool);
 
 /// The steps of a query. They are compiled when they are added and run in the same order.
 template <class State>
@@ -233,10 +230,11 @@ Query makePlanQuery() {
   class Compiled final : public CompiledQuery {
   public:
     Compiled(Compiler& compiler, const plan::Plan& plan, const Tpch& tables, Strategy strategy)
-        : plan_(compiler, plan, tableData(tables), strategy) {}
-    Lines run(WorkerPool& pool) const override { return printResult(plan_.run(pool), pool); }
+        : tables_(tableData(tables)), plan_(compiler, plan, tables_, strategy) {}
+    Lines run(WorkerPool& pool) const override { return printResult(plan_.run(tables_, pool), pool); }
 
   private:
+    const std::array<TableData, kTables.size()> tables_;
     plan::CompiledPlan plan_;
   };
   Query query{Q::kName, Q::kColumns, kSets.size(),

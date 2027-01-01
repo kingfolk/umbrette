@@ -14,6 +14,7 @@ public:
   ~TinyTpch();
   /// Must not outlive this object.
   const Tpch& view() const { return view_; }
+  std::array<TableData, kTables.size()> data() const { return tableData(view_); }
 
 private:
   struct Data;

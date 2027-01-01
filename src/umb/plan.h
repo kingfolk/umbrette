@@ -5,8 +5,9 @@
 // A plan consists of arrays of nodes, expressions and columns, which refer to each other by position. They may come in
 // any order, as long as no node needs its own result. There are three kinds of things because they live differently:
 //
-//   node        an operator. A HashBuild, an Aggregate or a GroupJoin takes all rows before it passes any on, so it ends
-//               a pipeline. All others just work on the row at hand.
+//   node        an operator. A HashBuild, an Aggregate, a GroupJoin or a Collect takes all rows before it passes any on, so
+//               it ends a pipeline. All others just work on the row at hand, except that a TopK puts the rows of one of
+//               these in order.
 //   column      a value that a node adds to the rows, under a name that is its own. It stays available in all later
 //               nodes of the pipeline, so nothing ever has to be passed on or dropped: what nobody uses is not computed,
 //               not stored and not read.
@@ -17,10 +18,12 @@
 #include <initializer_list>
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <variant>
 #include <vector>
 
 #include "umb/type.h"
+#include "umb/vector_filter.h"
 
 namespace umb::plan {
 
@@ -46,22 +49,64 @@ struct List {
 
 struct Constant {
   Type type;
-  std::array<uint64_t, 2> raw; // the second word is for strings only
+  std::array<uint64_t, 2> raw; // the second word is for strings only. Numbers have a sign
+  bool null = false;
   bool operator==(const Constant&) const = default;
 };
 struct ColumnRef {
   ColumnId column;
   bool operator==(const ColumnRef&) const = default;
 };
-enum class BinaryOp : uint8_t { Add, Sub, Mul, Less, LessEqual, Equal, NotEqual };
-/// Decimals can be added and subtracted if they have the same scale; in a product the scales add up. Comparisons need
-/// the same type on both sides. Strings can only be equal to a constant.
+enum class BinaryOp : uint8_t { Add, Sub, Mul, Div, Less, LessEqual, Equal, NotEqual, And, Or };
+/// Decimals can be added and subtracted if they have the same scale; in a product the scales add up. There are also
+/// doubles, and only those can be divided. Comparisons need the same type on both sides. Strings can only be equal to a
+/// constant. Null and three truth values work as in SQL; dividing by zero gives null.
 struct Binary {
   BinaryOp op;
   ExprId a, b;
   bool operator==(const Binary&) const = default;
 };
-using Expr = std::variant<Constant, ColumnRef, Binary>;
+enum class UnaryOp : uint8_t {
+  Not,
+  IsNull,
+  ToDouble, // of a decimal or a count
+  Rescale,  // a decimal with `amount` more digits behind the point, or a count as a decimal
+  Year,     // of a date, as a decimal
+};
+struct Unary {
+  UnaryOp op;
+  ExprId a;
+  uint32_t amount = 0;
+  bool operator==(const Unary&) const = default;
+};
+/// `then` if the condition holds, and `otherwise` if not or if it is null. Both have the same type.
+struct Case {
+  ExprId condition, then, otherwise;
+  bool operator==(const Case&) const = default;
+};
+/// bytes[value - first] in the plan, as a value of this type. Null if the value lies outside.
+struct Mapped {
+  ExprId value;
+  int64_t first;
+  List<uint8_t> bytes;
+  Type type;
+  bool operator==(const Mapped& o) const {
+    return value == o.value && first == o.first && bytes.first == o.bytes.first && bytes.count == o.bytes.count && type == o.type;
+  }
+};
+/// Whether the string matches. Only for a text column of the table that the pipeline scans.
+struct TextTest {
+  ColumnId column;
+  uint32_t pattern; // in the plan
+  bool operator==(const TextTest&) const = default;
+};
+/// The value of a column in the only row of an Aggregate without keys or of a Collect, or null if that has no row. If
+/// there are several rows, running the plan fails.
+struct Scalar {
+  ColumnId column;
+  bool operator==(const Scalar&) const = default;
+};
+using Expr = std::variant<Constant, ColumnRef, Binary, Unary, Case, Mapped, TextTest, Scalar>;
 
 // ---- Columns --------------------------------------------------------------------------------------
 
@@ -70,12 +115,13 @@ struct TableColumn {
   uint32_t index;
   bool operator==(const TableColumn&) const = default;
 };
-/// Of a Project: any value. Of a HashBuild: a value that the entries keep.
+/// Of a Project: any value. Of a HashBuild or Collect: a value that the entries or rows keep.
 struct Computed {
   ExprId value;
   bool operator==(const Computed&) const = default;
 };
-/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild.
+/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild. Null if
+/// there is no entry.
 struct FromEntry {
   ColumnId kept;
   bool operator==(const FromEntry&) const = default;
@@ -85,8 +131,14 @@ struct GroupKey {
   uint32_t index;
   bool operator==(const GroupKey&) const = default;
 };
-enum class Function : uint8_t { CountRows, Sum, Average };
-/// Of an Aggregate or GroupJoin. CountRows has no argument; the others take a decimal. An average is a double.
+/// Of a HashProbe of the kind Mark: whether there is an entry.
+struct Found {
+  bool operator==(const Found&) const = default;
+};
+enum class Function : uint8_t { CountRows, Count, Sum, Average, Min, Max, Any };
+/// Of an Aggregate or GroupJoin. CountRows has no argument; Sum and Average take a decimal or a double. An average is a
+/// double. Nulls do not count, and without other values all but the counts are null. Any is for an argument that is the
+/// same in all rows of the group.
 struct Aggregated {
   Function function;
   ExprId argument;
@@ -94,7 +146,7 @@ struct Aggregated {
 };
 struct Column {
   NodeId node; // that adds it
-  std::variant<TableColumn, Computed, FromEntry, GroupKey, Aggregated> value;
+  std::variant<TableColumn, Computed, FromEntry, GroupKey, Aggregated, Found> value;
   bool operator==(const Column&) const = default;
 };
 
@@ -113,45 +165,77 @@ struct Filter {
 struct Project {
   NodeId input;
 };
-/// Collects the rows in a hash table. No two may have the same key, else running the plan fails.
+enum class Duplicates : uint8_t {
+  Refuse, // running the plan fails
+  Keep,   // a probe finds all of them
+  Drop,   // only one of them stays
+};
+/// Collects the rows in a hash table, except those where a key is null.
 struct HashBuild {
   NodeId input;
-  ExprId key;
+  List<ExprId> keys;
+  Duplicates duplicates = Duplicates::Refuse;
 };
-/// Only rows for which `build`, a HashBuild, has an entry with this key.
+enum class Join : uint8_t {
+  Inner, // a row for each entry with these keys
+  Semi,  // only rows for which there is an entry
+  Anti,  // only rows for which there is none
+  Outer, // like Inner, but rows without an entry stay as well
+  Mark,  // all rows; the column Found tells whether there is an entry
+};
+/// Looks into `build`, a HashBuild. No entry has the keys of a row if one of them is null.
 struct HashProbe {
   NodeId input, build;
-  ExprId key;
+  List<ExprId> keys;
+  Join join = Join::Inner;
 };
-/// A row for each combination of keys that occurs, in the order of the keys, the first being the most significant.
-/// There is an array with a group for every possible combination, so only keys with few values are allowed. Without keys
-/// there is always one row; if it stands for no rows, its sums and averages are null.
+enum class Grouping : uint8_t {
+  Array, // with a group for every possible combination, so only keys with few values are allowed. Groups have the order of their keys
+  Hash,
+};
+/// A row for each combination of keys that occurs. Without keys there is always one row; if it stands for no rows, its
+/// sums and averages are null.
 struct Aggregate {
   NodeId input;
   List<ExprId> keys;
+  Grouping grouping = Grouping::Array;
+};
+/// Keeps its Computed columns of all rows.
+struct Collect {
+  NodeId input;
 };
 /// A join and a GROUP BY the key of the join at once: finds entries like a HashProbe and aggregates into them. Passes
 /// on a row for each entry that was found, in no order.
 struct GroupJoin {
   NodeId input, build;
-  ExprId key;
+  List<ExprId> keys;
 };
 struct SortKey {
   ColumnId column;
   bool descending = false;
+  bool nullsFirst = false;
 };
-/// The first `limit` rows in this order. Which of several equal rows come first is not defined.
+/// The first `limit` rows in this order after the first `skip`. Takes the rows of a node that ends a pipeline. Which of
+/// several equal rows come first is not defined.
 struct TopK {
+  static constexpr uint64_t kAll = UINT64_MAX;
   NodeId input;
   List<SortKey> order;
-  uint32_t limit;
+  uint64_t limit;
+  uint64_t skip = 0;
 };
-/// The result. Takes the rows of an Aggregate or GroupJoin, with or without a TopK in between.
+/// The result. Takes the rows of a node that ends a pipeline, with or without a TopK in between.
 struct Output {
   NodeId input;
   List<ColumnId> columns;
 };
-using Node = std::variant<Scan, Filter, Project, HashBuild, HashProbe, Aggregate, GroupJoin, TopK, Output>;
+using Node = std::variant<Scan, Filter, Project, HashBuild, HashProbe, Aggregate, GroupJoin, Collect, TopK, Output>;
+
+/// What a TextTest wants: LIKE a pattern, or less than a text, or at most that.
+struct TextPattern {
+  TextFilter::Test test;
+  LikePattern pattern;
+};
 
 /// Only needed until it is compiled. Everything lies in `memory`, which can be a small buffer on the stack.
 struct Plan {
@@ -164,6 +248,8 @@ struct Plan {
   List<ExprId> list(std::span<const ExprId> items);
   List<ColumnId> list(std::span<const ColumnId> items);
   List<SortKey> list(std::span<const SortKey> items);
+  List<uint8_t> list(std::span<const uint8_t> items);
+  uint32_t add(const TextPattern& pattern);
 
   std::pmr::vector<Node> nodes;
   std::pmr::vector<Expr> exprs;
@@ -171,8 +257,15 @@ struct Plan {
   std::pmr::vector<ExprId> exprLists;
   std::pmr::vector<ColumnId> columnLists;
   std::pmr::vector<SortKey> sortKeys;
+  std::pmr::vector<uint8_t> bytes;
+  std::pmr::vector<TextPattern> patterns;
   NodeId output; // an Output
+
+private:
+  std::pmr::vector<uint32_t> exprHashes_, columnHashes_;
 };
+/// For people to read. A column is a number after #, and each node names those that it adds.
+std::string toString(const Plan& plan);
 
 // ---- Writing plans in C++ -------------------------------------------------------------------------
 
@@ -189,6 +282,16 @@ public:
   friend Value operator+(Value a, Value b) { return a.with(BinaryOp::Add, b); }
   friend Value operator-(Value a, Value b) { return a.with(BinaryOp::Sub, b); }
   friend Value operator*(Value a, Value b) { return a.with(BinaryOp::Mul, b); }
+  friend Value operator/(Value a, Value b) { return a.with(BinaryOp::Div, b); }
+  friend Value operator&&(Value a, Value b) { return a.with(BinaryOp::And, b); }
+  friend Value operator||(Value a, Value b) { return a.with(BinaryOp::Or, b); }
+  friend Value operator!(Value a) { return a.with(UnaryOp::Not); }
+  Value with(BinaryOp op, Value b) const { return {plan_, plan_->add(Expr(Binary{op, id_, b.id_}))}; }
+  Value isNull() const { return with(UnaryOp::IsNull); }
+  Value toDouble() const { return with(UnaryOp::ToDouble); }
+  Value rescale(uint32_t digits) const { return with(UnaryOp::Rescale, digits); }
+  Value year() const { return with(UnaryOp::Year); }
+  Value choose(Value then, Value otherwise) const { return {plan_, plan_->add(Expr(Case{id_, then.id_, otherwise.id_}))}; }
   friend Value operator<(Value a, Value b) { return a.with(BinaryOp::Less, b); }
   friend Value operator<=(Value a, Value b) { return a.with(BinaryOp::LessEqual, b); }
   friend Value operator>(Value a, Value b) { return b < a; }
@@ -208,7 +311,7 @@ public:
   template <Literal L> friend Value operator!=(Value a, L b) { return a != a.constant(b); }
 
 private:
-  Value with(BinaryOp op, Value b) const { return {plan_, plan_->add(Expr(Binary{op, id_, b.id_}))}; }
+  Value with(UnaryOp op, uint32_t amount = 0) const { return {plan_, plan_->add(Expr(Unary{op, id_, amount}))}; }
   template <class L>
   Value constant(L v) const {
     Constant c{typeOf<L>(), {}};
@@ -245,24 +348,33 @@ public:
   NodeId filter(NodeId input, std::span<const Value> predicates) { return plan_->add(Filter{input, list(predicates)}); }
   NodeId filter(NodeId input, std::initializer_list<Value> predicates) { return filter(input, std::span(predicates)); }
   NodeId project(NodeId input) { return plan_->add(Project{input}); }
-  NodeId hashBuild(NodeId input, Value key) { return plan_->add(HashBuild{input, key.id()}); }
-  NodeId hashProbe(NodeId input, NodeId build, Value key) { return plan_->add(HashProbe{input, build, key.id()}); }
-  NodeId aggregate(NodeId input, std::span<const Value> keys) { return plan_->add(Aggregate{input, list(keys)}); }
-  NodeId aggregate(NodeId input, std::initializer_list<Value> keys = {}) { return aggregate(input, std::span(keys)); }
-  NodeId groupJoin(NodeId input, NodeId build, Value key) { return plan_->add(GroupJoin{input, build, key.id()}); }
+  NodeId hashBuild(NodeId input, std::span<const Value> keys, Duplicates duplicates = Duplicates::Refuse) {
+    return plan_->add(HashBuild{input, list(keys), duplicates});
+  }
+  NodeId hashBuild(NodeId input, Value key, Duplicates duplicates = Duplicates::Refuse) { return hashBuild(input, std::span(&key, 1), duplicates); }
+  NodeId hashProbe(NodeId input, NodeId build, std::span<const Value> keys, Join join = Join::Inner) {
+    return plan_->add(HashProbe{input, build, list(keys), join});
+  }
+  NodeId hashProbe(NodeId input, NodeId build, Value key, Join join = Join::Inner) { return hashProbe(input, build, std::span(&key, 1), join); }
+  NodeId aggregate(NodeId input, std::span<const Value> keys, Grouping grouping = Grouping::Array) { return plan_->add(Aggregate{input, list(keys), grouping}); }
+  NodeId aggregate(NodeId input, std::initializer_list<Value> keys = {}, Grouping grouping = Grouping::Array) { return aggregate(input, std::span(keys), grouping); }
+  NodeId groupJoin(NodeId input, NodeId build, Value key) { return plan_->add(GroupJoin{input, build, list(std::span(&key, 1))}); }
+  NodeId collect(NodeId input) { return plan_->add(Collect{input}); }
   NodeId topK(NodeId input, uint32_t limit, std::span<const SortKey> order) { return plan_->add(TopK{input, plan_->list(order), limit}); }
   NodeId topK(NodeId input, uint32_t limit, std::initializer_list<SortKey> order) { return topK(input, limit, std::span(order)); }
   void output(NodeId input, std::span<const ColumnId> columns) { plan_->output = plan_->add(Output{input, plan_->list(columns)}); }
   void output(NodeId input, std::initializer_list<ColumnId> columns) { output(input, std::span(columns)); }
 
-  /// A column of a Project, or one that the entries of a HashBuild keep.
+  /// A column of a Project, or one that a HashBuild or Collect keeps.
   ColumnId computed(NodeId node, Value value) { return plan_->add(Column{node, Computed{value.id()}}); }
   /// What the entry found by a HashProbe or GroupJoin keeps.
   ColumnId fromEntry(NodeId node, ColumnId kept) { return plan_->add(Column{node, FromEntry{kept}}); }
   ColumnId groupKey(NodeId node, uint32_t index) { return plan_->add(Column{node, GroupKey{index}}); }
   ColumnId countRows(NodeId node) { return plan_->add(Column{node, Aggregated{Function::CountRows, {}}}); }
   ColumnId sum(NodeId node, Value v) { return plan_->add(Column{node, Aggregated{Function::Sum, v.id()}}); }
-  ColumnId average(NodeId node, Value v) { return plan_->add(Column{node, Aggregated{Function::Average, v.id()}}); }
+  ColumnId average(NodeId node, Value v) { return aggregated(node, Function::Average, v); }
+  ColumnId aggregated(NodeId node, Function function, Value v) { return plan_->add(Column{node, Aggregated{function, v.id()}}); }
+  ColumnId found(NodeId node) { return plan_->add(Column{node, Found{}}); }
   /// The column in an expression.
   Value value(ColumnId column) { return {plan_, plan_->add(Expr(ColumnRef{column}))}; }
 

@@ -81,6 +81,18 @@ uint32_t StateLayout::addTable(Layout entry, uint8_t keyBytes) {
   return static_cast<uint32_t>(tables_.size() - 1);
 }
 
+RowsSlot StateLayout::addRows(Layout row) {
+  if (!row.frozen_) row.freeze(alignof(uint64_t));
+  const uint32_t slot = slots_.append(sizeof(RowStore), alignof(RowStore));
+  rows_.push_back({slots_.fields_[slot].offset, std::move(row)});
+  return slots_.handle<RowsSlot>(static_cast<uint32_t>(rows_.size() - 1));
+}
+
+const StateLayout::Rows& StateLayout::operator[](RowsSlot slot) const {
+  slots_.check(slot);
+  return rows_[slot.index_];
+}
+
 const StateLayout::Groups& StateLayout::operator[](GroupsSlot slot) const {
   slots_.check(slot);
   return groups_[slot.index_];
@@ -107,11 +119,19 @@ QueryState::QueryState(const StateLayout& layout)
   forEachAggregate([](const Aggregation& kind, std::byte* at, const Cells& cells) {
     if (kind.initialize) kind.initialize(at, cells);
   });
-  for (const StateLayout::Table& t : layout.tables_) (new (memory_ + t.offset) HashTableBase)->wide = t.keyBytes == sizeof(uint64_t);
+  for (const StateLayout::Table& t : layout.tables_) {
+    auto& table = *new (memory_ + t.offset) HashTableBase;
+    table.wide = t.keyBytes == sizeof(uint64_t);
+    table.keepsAll = t.repeated == Repeated::Stays;
+    if (t.repeated == Repeated::IsDropped) table.merge = [](EntryHeader&, const EntryHeader&) {};
+  }
+  static_assert(std::is_nothrow_default_constructible_v<RowStore>);
+  for (const StateLayout::Rows& r : layout.rows_) new (memory_ + r.offset) RowStore;
 }
 
 QueryState::~QueryState() {
   for (const StateLayout::Table& t : layout_.tables_) std::destroy_at(reinterpret_cast<HashTableBase*>(memory_ + t.offset));
+  for (const StateLayout::Rows& r : layout_.rows_) std::destroy_at(reinterpret_cast<RowStore*>(memory_ + r.offset));
   forEachAggregate([](const Aggregation& kind, std::byte* at, const Cells& cells) {
     if (kind.destroy) kind.destroy(at, cells);
   });

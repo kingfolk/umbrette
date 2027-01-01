@@ -145,20 +145,29 @@ handwritten plans, and run as fast. Random plans are compared with an interprete
 
 ### M3 Runtime schemas and typed expressions
 
-- [ ] Store schemas, column encodings, dictionary identities, validated bounds and constraints in a
+- [x] Store schemas, column encodings, dictionary identities, validated bounds and constraints in a
   catalog. Bind only required columns. Reuse checked mappings across queries and pin them for execution.
-- [ ] Represent a SQL expression during compilation with its logical type, physical representation,
+- [x] Represent a SQL expression during compilation with its logical type, physical representation,
   IR value and optional null predicate. Resolve precision, scale and casts once. Emit three-valued
   logic through typed `Val<T>`, `Field<T>` and `Slot<T>` interfaces. For example, multiplying two
   scale-2 decimals produces a scale-4 value. Proven bounds can allow a single integer multiply-add.
-- [ ] Support signed arithmetic, wider decimal accumulators, nullable columns and variable-length
+- [x] Support signed arithmetic, wider decimal accumulators, nullable columns and variable-length
   strings. Keep the existing `Dec<S>` API for handwritten plans. Share the primitive lowering rules.
-- [ ] Separate immutable `CompiledQuery` metadata and owned code from per-run `ExecutionState`.
+- [x] Separate immutable `CompiledQuery` metadata and owned code from per-run `ExecutionState`.
   Ensure generated code and result buffers remain alive for their consumers.
 
 **Exit.** Load a new schema with nullable decimals and strings, vary column order and scale, and match
 DuckDB for filters, projections and aggregates. Reject incompatible types and dictionary comparisons
 without a valid conversion. Verify that a second execution inherits no state from the first.
+
+**Done.** `umbrette create` makes a table from a schema and CSV, and random tables and queries match DuckDB. The results are in
+[docs/measurements.md](docs/measurements.md). Left for later milestones:
+
+- Expressions carry their type, range and null predicate in the plan, not in C++ types such as `Val<T>`: the compiler of
+  plans resolves them once. The typed API stays for the handwritten plans, and both share the IR.
+- Only sums have 128 bits. Products, and sums of other values, have to fit 64 bits, or the query ends with an overflow.
+- Strings of different dictionaries cannot be compared. They are rejected. Doubles cannot be keys and have no minimum or maximum.
+- A table is written once. Another version of it replaces the whole table, and running queries keep the old one.
 
 ### M4 General joins and aggregation
 
@@ -180,17 +189,25 @@ Report peak memory and compilation time for increasing plan sizes. Check Q8 and 
 
 ### M5 SQL to native code
 
-- [ ] Parse SELECT, FROM, WHERE, equijoins, GROUP BY, ORDER BY and LIMIT. Bind names, scopes, aliases,
+- [x] Parse SELECT, FROM, WHERE, equijoins, GROUP BY, ORDER BY and LIMIT. Bind names, scopes, aliases,
   parameter types and aggregate results against the catalog. Report unsupported forms explicitly.
-- [ ] Lower a small logical plan through column pruning, safe predicate pushdown and constant folding
+- [x] Lower a small logical plan through column pruning, safe predicate pushdown and constant folding
   into the same physical builder. Start with a deterministic join order. Require proven uniqueness
   and grouping dependencies for updates to a join entry. Expose the selected plan.
-- [ ] Add a SQL execution entry point and stage timings. Keep the existing reference SQL printer for
+- [x] Add a SQL execution entry point and stage timings. Keep the existing reference SQL printer for
   differential tests.
 
 **Exit.** Run Q6, Q1 and Q3 from SQL text and run an unseen query over the M3 schema. Compare typed
 results with DuckDB, including empty input and ordering ties. Report uncached SQL-to-publication P50
 and P99 separately from execution. No query-name dispatch is allowed on the SQL path.
+
+**Done.** All 22 queries run from SQL text, with a P50 of 4 to 43 us to published code. Q6, Q1 and Q3 run as fast as the
+handwritten plans. Left for later milestones:
+
+- Parameters are parsed and then rejected. They come with M7.
+- The join order is already searched with a cost model and not fixed, because that took no more work. Explaining and
+  comparing the choices is part of M6, and so are the queries that are much slower than by hand.
+- There are no outer joins to both sides, joins without an equal key, set operations or window functions.
 
 ### M6 Physical optimization
 

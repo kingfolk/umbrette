@@ -3,7 +3,8 @@
 //
 // Compiling takes three kinds of memory. The plan belongs to the caller and is not needed afterwards. What is worked out
 // about it, such as types, lies in a buffer that goes when the constructor returns, and the IR of each pipeline in the
-// arena of the Compiler, which the next pipeline takes over. Only what running needs stays, in the CompiledPlan.
+// arena of the Compiler, which the next pipeline takes over. Only what running needs stays, in the CompiledPlan. It never
+// changes, so it can run several times and in several threads at once: what belongs to one execution is made by `run`.
 #include <array>
 #include <cstdint>
 #include <memory_resource>
@@ -18,7 +19,7 @@
 
 namespace umb::plan {
 
-/// A hash table that a pipeline uses.
+/// A hash table or other rows that a pipeline uses.
 struct TableUse {
   uint32_t table;
   Access access;
@@ -34,26 +35,32 @@ struct Stage {
 /// are not a problem: Access::Update stands for atomic instructions.
 void checkSchedule(std::span<const Stage> stages);
 
-/// Must not outlive the Compiler that made it, nor the columns of the tables.
+/// Depends on the schemas of the tables, but not on the tables themselves.
 class CompiledPlan {
 public:
   /// `tables` has an element for each number of a table. Throws ir::CompileError if the plan makes no sense or needs
-  /// something that is not there yet. Plans that make no sense are found before there is any code.
+  /// something that is not there yet. Plans that make no sense are found before there is any code. The code works for
+  /// tables with the same schemas and at most as many rows.
   CompiledPlan(Compiler& compiler, const Plan& plan, std::span<const TableData> tables, Strategy strategy);
   CompiledPlan(const CompiledPlan&) = delete;
 
-  /// Runs the pipelines one after the other, each on all workers. Throws std::overflow_error if a sum does not fit, and
-  /// std::runtime_error if two rows of a HashBuild have the same key.
-  Result run(WorkerPool& pool = WorkerPool::serial()) const;
+  /// Runs the pipelines one after the other, each on all workers. Throws std::overflow_error if a number does not fit,
+  /// std::runtime_error if two rows of a HashBuild have the same key and it refuses that, if a Scalar has several rows or
+  /// if there is not enough memory, and std::invalid_argument if these are not tables like those it was compiled for.
+  Result run(std::span<const TableData> tables, WorkerPool& pool = WorkerPool::serial()) const;
 
   /// In the order in which they run.
   std::vector<Stage> stages() const;
+  /// Bytes of machine code.
+  size_t codeBytes() const;
 
 private:
   class Planner;
+  static constexpr uint32_t kNone = UINT32_MAX;
   struct Pipeline {
     std::optional<CompiledPipeline> code; // made last, when the whole plan has been checked
-    TableData table;
+    uint32_t table;                       // that it scans, or kNone
+    uint32_t source;                      // else the position in sources_ of the rows that it takes
     uint64_t after;
     uint32_t firstUse, useCount; // in uses_
   };
@@ -61,8 +68,28 @@ private:
   struct Release {
     uint32_t pipeline, table; // their numbers
     HashTableSlot<void> slot;
+    bool isRows = false;
+    RowsSlot rows = {};
+  };
+  /// What is left to do for the rows of a pipeline when it has finished.
+  struct Finish {
+    enum class Kind : uint8_t {
+      Key,   // writes a key into each group of an array: group / below % width
+      Single // copies the only row of a row store to the state
+    };
+    uint32_t pipeline;
+    Kind kind;
+    uint32_t rowsAt, stride, count; // of the array, or `rowsAt` is the row store and `stride` the size of a row
+    uint32_t to;                    // where the key goes in a group, or the row in the state
+    uint64_t below = 1, width = 1;
+  };
+  struct Input {
+    uint32_t table;
+    const TableSchema* schema;
+    uint64_t maxRows;
   };
   std::span<const TableUse> usesOf(const Pipeline& p) const;
+  void finish(const Finish& f, std::byte* state) const;
 
   std::array<std::byte, 1536> buffer_; // what most plans need, apart from pipelines_
   std::pmr::monotonic_buffer_resource memory_{buffer_.data(), buffer_.size()};
@@ -70,6 +97,9 @@ private:
   std::vector<Pipeline> pipelines_;
   std::pmr::vector<TableUse> uses_{&memory_};
   std::pmr::vector<Release> releases_{&memory_};
+  std::pmr::vector<Finish> finishes_{&memory_};
+  std::pmr::vector<Input> inputs_{&memory_};
+  std::pmr::vector<OutputStep> sources_{&memory_};
   OutputStep output_{&memory_};
 };
 

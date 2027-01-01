@@ -23,6 +23,14 @@ FetchContent_Declare(asmjit
 FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
+  src/sql/binder.cpp
+  src/sql/csv.cpp
+  src/sql/expressions.cpp
+  src/sql/keys.cpp
+  src/sql/parser.cpp
+  src/sql/planner.cpp
+  src/sql/sql.cpp
+  src/umb/catalog.cpp
   src/umb/compiled_plan.cpp
   src/umb/dense_table.cpp
   src/umb/hash_table.cpp
@@ -32,7 +40,9 @@ add_library(umb STATIC
   src/umb/lower_a64.cpp
   src/umb/memory.cpp
   src/umb/plan.cpp
+  src/umb/plan_text.cpp
   src/umb/result.cpp
+  src/umb/row_store.cpp
   src/umb/run.cpp
   src/umb/table.cpp
   src/umb/type.cpp
@@ -75,6 +85,8 @@ add_executable(umbrette tools/main.cpp)
 target_link_libraries(umbrette PRIVATE umb)
 
 enable_testing()
-add_executable(umb_tests tests/tests.cpp tests/plan_tests.cpp)
-target_link_libraries(umb_tests PRIVATE umb)
-add_test(NAME unit COMMAND umb_tests)
+add_executable(umb_tests tests/tests.cpp tests/catalog_tests.cpp tests/emitter_tests.cpp tests/plan_tests.cpp tests/sql_tests.cpp tests/typed_plan_tests.cpp)
+target_link_libraries(umb_tests PRIVATE umb asmjit::asmjit)
+foreach(part engine plans sql typed)
+  add_test(NAME ${part} COMMAND umb_tests ${part})
+endforeach()

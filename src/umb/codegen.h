@@ -327,7 +327,7 @@ public:
     requires(!std::same_as<T, Text>)
   Val<L> operator[](const Column<Table, L, T>& c) const {
     if constexpr (std::same_as<T, ShortString>)
-      return {fn_, {fn_->load(c.index, 8, {0, ~0ull}, 0), fn_->load(c.index, 8, {0, ~0ull}, 8)}};
+      return {fn_, {fn_->load(c.index, 16, {0, ~0ull}, 0), fn_->load(c.index, 16, {0, ~0ull}, 8)}};
     else
       return {fn_, fn_->load(c.index, sizeof(T), {c.min, c.max})};
   }
@@ -340,8 +340,8 @@ public:
   }
 
   /// Only rows whose text matches. The runtime applies this first, so a pipeline has to begin with it.
-  void like(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->like(c.index, LikePattern(pattern), true); }
-  void notLike(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->like(c.index, LikePattern(pattern), false); }
+  void like(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->filter(TextFilter{c.index, true, LikePattern(pattern)}); }
+  void notLike(const Column<Table, Text, Text>& c, std::string_view pattern) const { fn_->filter(TextFilter{c.index, false, LikePattern(pattern)}); }
 
   /// Rows that fail any predicate skip the rest of the pipeline.
   template <std::same_as<Pred>... P>
@@ -454,6 +454,7 @@ struct PipelineCode {
   static constexpr size_t kMaxTables = 6;
   static constexpr size_t kMaxOwnSums = 4;
   static constexpr size_t kMaxMerges = 16; // neighboring aggregates count as one
+  static constexpr size_t kMaxColumns = 256;
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
@@ -461,17 +462,21 @@ struct PipelineCode {
   uint32_t ownSumCount = 0;
   uint32_t mergeCount = 0;
   uint32_t frameBytes = 0;
-  uint32_t columns = 0; // one bit for each column that the pipeline reads
+  uint32_t codeBytes = 0;
+  uint32_t columnCount = 0; // with those that the runtime makes for the results of text tests, or 0 if there are none
+  std::array<uint64_t, kMaxColumns / 64> columns{}; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
   std::array<ir::Table, kMaxTables> tables{};
   std::array<ir::OwnSum, kMaxOwnSums> ownSums{};
   std::array<ir::Merge, kMaxMerges> merges{};
-  std::optional<TextFilter> text;
+  std::vector<TextFilter> texts;
+  std::vector<RowMerge> rowMerges; // of the groups that the pipeline makes
 };
 
 /// Runs the pipeline over rows [0, rows). `state` owns the tables and the aggregates. Each worker that gets rows
 /// has a frame with aggregates of its own, which are merged into the state at the end. Reserves the hash tables that
 /// the pipeline fills before and builds them after.
+/// `columns` is not used if there are no rows.
 Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool);
 
 /// Where the state of a query begins.
@@ -483,27 +488,38 @@ std::byte* memoryOf(State& state) {
 
 class Compiler;
 
-/// Executable code of one pipeline. Must not outlive the Compiler that made it.
+/// Where machine code lies. It stays as long as some of it is in use.
+class CodeMemory {
+public:
+  virtual ~CodeMemory() = default;
+  virtual void release(void* code) noexcept = 0;
+};
+
+/// Executable code of one pipeline.
 class CompiledPipeline {
 public:
-  CompiledPipeline(CompiledPipeline&& o) noexcept : owner_(o.owner_), code_(o.code_), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
+  CompiledPipeline(CompiledPipeline&& o) noexcept : owner_(std::move(o.owner_)), code_(std::move(o.code_)), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
   CompiledPipeline& operator=(CompiledPipeline&&) = delete;
-  inline ~CompiledPipeline();
+  ~CompiledPipeline() {
+    if (code_.fn) owner_->release(code_.memory);
+  }
 
   /// Runs over all rows of the table and adds to the state at `state`. Several pipelines may add to the same fields. If
   /// sums in the entries of a table could then exceed 64 bits without a check, this throws; see Compiler::compile.
   Status run(const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool) const {
-    for (uint32_t left = rows ? code_.columns : 0; left; left &= left - 1)
-      if (!columns[std::countr_zero(left)]) throw std::logic_error("a column that the pipeline reads is not loaded");
+    for (size_t word = 0; rows && word < code_.columns.size(); ++word)
+      for (uint64_t left = code_.columns[word]; left; left &= left - 1)
+        if (!columns[word * 64 + static_cast<size_t>(std::countr_zero(left))]) throw std::logic_error("a column that the pipeline reads is not loaded");
     if (rows > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
     return runPipeline(code_, columns, rows, state, pool);
   }
   const PipelineCode& code() const { return code_; }
+  uint64_t maxRows() const { return maxRows_; }
 
 private:
   friend class Compiler;
   inline CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy);
-  Compiler* owner_;
+  std::shared_ptr<CodeMemory> owner_;
   PipelineCode code_;
   uint64_t maxRows_;
 };
@@ -514,7 +530,7 @@ class Pipeline : public CompiledPipeline {
 public:
   explicit Pipeline(CompiledPipeline&& p) : CompiledPipeline(std::move(p)) {}
   Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
-    static_assert(columnCount<Table> <= 32);
+    static_assert(columnCount<Table> <= PipelineCode::kMaxColumns);
     return CompiledPipeline::run(table.pointers(), table.rows(), memoryOf(state), pool);
   }
 };
@@ -535,9 +551,10 @@ public:
   }
   /// The same for a pipeline over a table with any name, whose IR is made by build(ir::Function&).
   template <class Build>
-  CompiledPipeline build(const char* table, uint64_t maxRows, Strategy strategy, ir::SumBounds* bounds, Build&& build) {
+  CompiledPipeline build(const char* table, uint64_t maxRows, Strategy strategy, ir::SumBounds* bounds, Build&& build,
+                         uint32_t headBytes = ir::Function::kHeadBytes) {
     arena_.release();
-    ir::Function fn(&arena_, maxRows);
+    ir::Function fn(&arena_, maxRows, headBytes);
     build(fn);
     fn.boundSums(bounds ? *bounds : ir::SumBounds{});
     fn.countUses();
@@ -553,10 +570,10 @@ public:
   /// Machine code of the last compilation, for disassembly, and the index of its first instruction.
   std::span<const uint32_t> lastCode() const;
   size_t lastEntry() const;
-  void release(const PipelineCode& code) noexcept;
 
 private:
   friend class CompiledPipeline;
+  const std::shared_ptr<CodeMemory>& memory() const;
   PipelineCode publish(const ir::Function& fn, Strategy strategy);
   struct Backend;
   std::array<std::byte, 8192> buffer_;
@@ -565,9 +582,6 @@ private:
 };
 
 CompiledPipeline::CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy)
-    : owner_(owner), code_(owner->publish(fn, strategy)), maxRows_(fn.maxRows()) {}
-CompiledPipeline::~CompiledPipeline() {
-  if (code_.fn) owner_->release(code_);
-}
+    : owner_(owner->memory()), code_(owner->publish(fn, strategy)), maxRows_(fn.maxRows()) {}
 
 } // namespace umb

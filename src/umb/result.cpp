@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <compare>
 #include <cstring>
 #include <format>
 
@@ -58,34 +59,6 @@ public:
     return {reinterpret_cast<const char*>(begins) + begins[row], begins[row + 1] - begins[row]};
   }
 
-  /// Ascending in the order of the values, except that strings with the same beginning have the same key.
-  unsigned __int128 key(const OutputStep::Order& o, const std::byte* row) const {
-    using Key = unsigned __int128;
-    if (isNull(o.field, row)) return o.nullsFirst ? 0 : ~Key{0};
-    Key key;
-    const __int128 v = number(o.field, row);
-    if (o.field.type.kind == Type::Kind::Double) {
-      auto bits = static_cast<uint64_t>(v);
-      if (bits == uint64_t{1} << 63) bits = 0; // -0 equals 0
-      key = bits >> 63 ? ~bits : bits | uint64_t{1} << 63;
-    } else if (o.field.type.kind == Type::Kind::Text) {
-      std::array<unsigned char, 15> first{}; // leaves room for null at both ends
-      const std::string_view s = text(o.field.type, static_cast<uint64_t>(v));
-      std::memcpy(first.data(), s.data(), std::min(s.size(), first.size()));
-      key = 0;
-      for (unsigned char c : first) key = key << 8 | c;
-    } else {
-      key = static_cast<Key>(v) + (Key{1} << 126); // no value comes near the ends
-    }
-    return o.descending ? (Key{1} << 127) - key : key + 1;
-  }
-  /// The same for strings with the same key.
-  int compareText(const OutputStep::Order& o, const std::byte* a, const std::byte* b) const {
-    if (isNull(o.field, a) || isNull(o.field, b)) return 0; // both are
-    const int order = text(o.field.type, static_cast<uint64_t>(number(o.field, a))).compare(text(o.field.type, static_cast<uint64_t>(number(o.field, b))));
-    return o.descending ? -order : order;
-  }
-
 private:
   double average(const OutputStep::Field& f, const std::byte* row) const {
     const double sum = f.real          ? read<double>(row + f.offset)
@@ -98,14 +71,108 @@ private:
   const std::span<const TableData> tables_;
 };
 
+/// Compares rows as `order` says. Each row gets a number that has as many of the columns as fit, one after the other, so
+/// that the rows themselves are only needed to compare those with the same number.
+class Ranking {
+public:
+  using Key = unsigned __int128;
+  Ranking(const OutputStep& step, const Reader& reader) : order_(step.order), reader_(&reader) {
+    unsigned left = 128;
+    for (const OutputStep::Order& o : order_) {
+      const OutputStep::Field& f = o.field;
+      Part part{&o, 64, f.nullable || f.countAt != OutputStep::kNever, Form::Signed};
+      if (f.type.kind == Type::Kind::Text) {
+        if (left < 9) break;
+        part.bits = static_cast<uint8_t>((left - 1) / 8 * 8), part.nulls = true, part.form = Form::Text; // as many bytes as fit
+      } else if (f.type.kind == Type::Kind::Double) {
+        part.form = Form::Double;
+      } else if (f.kind == OutputStep::Field::Kind::Wide) {
+        part.bits = 127, part.form = Form::Wide; // no value comes near the ends
+      } else if (f.kind == OutputStep::Field::Kind::GroupKey) {
+        part.bits = static_cast<uint8_t>(std::max(std::bit_width(f.width - 1), 1)), part.form = Form::Stored;
+      } else if (f.bytes < sizeof(uint64_t)) {
+        part.bits = static_cast<uint8_t>(8 * f.bytes), part.form = f.kind == OutputStep::Field::Kind::Negated ? Form::Negated : Form::Stored;
+      }
+      if (part.bits + part.nulls > left) break;
+      left -= part.bits + part.nulls;
+      parts_.push_back(part);
+      if (part.form == Form::Text) break; // what follows matters only if the whole strings are equal
+      ++complete_;
+    }
+  }
+
+  Key key(const std::byte* row) const {
+    Key key = 0;
+    for (const Part& p : parts_) key = (p.bits + p.nulls == 128 ? 0 : key << (p.bits + p.nulls)) | keyOf(p, row);
+    return key;
+  }
+  /// For two rows with the same key.
+  bool isBefore(const std::byte* a, const std::byte* b) const {
+    for (size_t i = complete_; i < order_.size(); ++i) {
+      const OutputStep::Order& o = order_[i];
+      const bool x = reader_->isNull(o.field, a), y = reader_->isNull(o.field, b);
+      if (x != y) return x == o.nullsFirst;
+      if (x) continue;
+      if (const auto order = compare(o.field, a, b); order != 0) return (order < 0) != o.descending;
+    }
+    return false;
+  }
+
+private:
+  enum class Form : uint8_t { Stored, Negated, Signed, Wide, Double, Text };
+  struct Part {
+    const OutputStep::Order* order;
+    uint8_t bits; // of a value
+    bool nulls;   // and one more for null
+    Form form;
+  };
+
+  /// A double as a number with the same order.
+  static uint64_t rankOf(__int128 number) {
+    constexpr uint64_t kSign = uint64_t{1} << 63;
+    const auto bits = static_cast<uint64_t>(number);
+    return bits == kSign ? kSign : bits & kSign ? ~bits : bits | kSign; // -0 equals 0
+  }
+  Key keyOf(const Part& p, const std::byte* row) const {
+    const OutputStep::Field& f = p.order->field;
+    const Key most = (Key{1} << p.bits) - 1;
+    if (p.nulls && reader_->isNull(f, row)) return p.order->nullsFirst ? 0 : 2 * most + 1;
+    Key v = 0;
+    switch (p.form) {
+    case Form::Stored: v = reader_->stored(f, row); break;
+    case Form::Negated: v = most - reader_->stored(f, row); break;
+    case Form::Signed: v = static_cast<uint64_t>(reader_->number(f, row)) ^ uint64_t{1} << 63; break;
+    case Form::Wide: v = static_cast<Key>(reader_->number(f, row)) + (Key{1} << 126); break;
+    case Form::Double: v = rankOf(reader_->number(f, row)); break;
+    case Form::Text: {
+      const std::string_view s = textOf(f, row);
+      for (size_t i = 0; i < p.bits / 8u; ++i) v = v << 8 | (i < s.size() ? static_cast<unsigned char>(s[i]) : 0u);
+    }
+    }
+    return (p.order->descending ? most - v : v) + p.nulls;
+  }
+  std::string_view textOf(const OutputStep::Field& f, const std::byte* row) const { return reader_->text(f.type, static_cast<uint64_t>(reader_->number(f, row))); }
+  std::strong_ordering compare(const OutputStep::Field& f, const std::byte* a, const std::byte* b) const {
+    if (f.type.kind == Type::Kind::Text) return textOf(f, a) <=> textOf(f, b);
+    const __int128 x = reader_->number(f, a), y = reader_->number(f, b);
+    if (f.type.kind == Type::Kind::Double) return rankOf(x) <=> rankOf(y);
+    return x <=> y;
+  }
+
+  std::span<const OutputStep::Order> order_;
+  const Reader* reader_;
+  std::vector<Part> parts_;
+  size_t complete_ = 0; // so many columns are in the key as a whole
+};
+
 /// The best rows so far: a heap whose front is the worst of them.
 class TopRows {
 public:
-  TopRows(const OutputStep& step, const Reader& reader, uint64_t limit) : before_{&step, &reader}, limit_(limit) {}
+  TopRows(const Ranking& ranking, uint64_t limit) : before_{&ranking}, limit_(limit) {}
 
   void offer(const std::byte* row) {
     if (!limit_) return;
-    const Candidate c{row, before_.step->order.empty() ? 0 : before_.key(0, row)};
+    const Candidate c{row, before_.ranking->key(row)};
     if (rows_.size() == limit_) {
       if (!before_(c, rows_.front())) return; // nearly always
       std::ranges::pop_heap(rows_, before_);
@@ -127,22 +194,11 @@ public:
 private:
   struct Candidate {
     const std::byte* row;
-    unsigned __int128 first; // its first key, which is enough to turn down almost every row
+    Ranking::Key key; // nearly always enough to turn the row down
   };
   struct Before {
-    const OutputStep* step;
-    const Reader* reader;
-    unsigned __int128 key(size_t i, const std::byte* row) const { return reader->key(step->order[i], row); }
-    bool operator()(const Candidate& a, const Candidate& b) const {
-      if (a.first != b.first) return a.first < b.first;
-      for (size_t i = 0; i < step->order.size(); ++i) {
-        if (i)
-          if (const auto x = key(i, a.row), y = key(i, b.row); x != y) return x < y;
-        if (step->order[i].field.type.kind == Type::Kind::Text)
-          if (const int order = reader->compareText(step->order[i], a.row, b.row)) return order < 0;
-      }
-      return false;
-    }
+    const Ranking* ranking;
+    bool operator()(const Candidate& a, const Candidate& b) const { return a.key != b.key ? a.key < b.key : ranking->isBefore(a.row, b.row); }
   };
 
   Before before_;
@@ -207,6 +263,7 @@ uint64_t RowSource::largest(const std::byte* state, uint32_t field, WorkerPool& 
 
 std::vector<const std::byte*> OutputStep::topRows(const std::byte* state, std::span<const TableData> tables, WorkerPool& pool) const {
   const Reader reader(*this, state, tables);
+  const Ranking ranking(*this, reader);
   const uint64_t positions = source.positions(state);
   const uint64_t wanted = limit && *limit <= UINT64_MAX - skip ? *limit + skip : UINT64_MAX;
   if (wanted >= positions / 8 && positions > kGrain) { // most rows stay, so sort them all
@@ -214,21 +271,12 @@ std::vector<const std::byte*> OutputStep::topRows(const std::byte* state, std::s
     source.forEach(state, 0, positions, [&](const std::byte* row) { rows.push_back(row); });
     if (!order.empty()) {
       const uint64_t size = rows.size(), part = size / pool.size() + 1;
-      std::vector<std::pair<unsigned __int128, const std::byte*>> keyed(size);
-      const auto less = [&](const auto& a, const auto& b) {
-        if (a.first != b.first) return a.first < b.first;
-        for (size_t i = 0; i < order.size(); ++i) {
-          if (i)
-            if (const auto x = reader.key(order[i], a.second), y = reader.key(order[i], b.second); x != y) return x < y;
-          if (order[i].field.type.kind == Type::Kind::Text)
-            if (const int o = reader.compareText(order[i], a.second, b.second)) return o < 0;
-        }
-        return false;
-      };
+      std::vector<std::pair<Ranking::Key, const std::byte*>> keyed(size);
+      const auto less = [&](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : ranking.isBefore(a.second, b.second); };
       pool.parallelFor(size, part, [&](unsigned, uint64_t begin, uint64_t end) {
         for (; begin < end; begin += part) {
           const uint64_t last = std::min(begin + part, size);
-          for (uint64_t i = begin; i < last; ++i) keyed[i] = {reader.key(order[0], rows[i]), rows[i]};
+          for (uint64_t i = begin; i < last; ++i) keyed[i] = {ranking.key(rows[i]), rows[i]};
           std::sort(keyed.begin() + static_cast<ptrdiff_t>(begin), keyed.begin() + static_cast<ptrdiff_t>(last), less);
         }
       });
@@ -248,7 +296,7 @@ std::vector<const std::byte*> OutputStep::topRows(const std::byte* state, std::s
   struct alignas(kCacheLine) Local {
     TopRows rows;
   };
-  std::vector<Local> locals(pool.size(), Local{TopRows(*this, reader, wanted)});
+  std::vector<Local> locals(pool.size(), Local{TopRows(ranking, wanted)});
   pool.parallelFor(positions, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
     source.forEach(state, begin, end, [&top = locals[worker].rows](const std::byte* row) { top.offer(row); });
   });

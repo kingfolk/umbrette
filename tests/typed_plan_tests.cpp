@@ -822,13 +822,14 @@ private:
   }
 
   void aggregate(Stream& s) {
-    const Grouping grouping = std::array{Grouping::Hash, Grouping::Hash, Grouping::Shared, Grouping::Local}[pick(4)];
+    const Grouping grouping = std::array{Grouping::Hash, Grouping::Hash, Grouping::Shared, Grouping::Local, Grouping::Array}[pick(5)];
+    const bool few = grouping != Grouping::Hash; // there are not too many possible keys
     std::vector<Term> keys;
-    for (uint64_t n = pick(isDirect(grouping) ? 3 : 4); n; --n) {
-      const Type type = isDirect(grouping) ? std::array{decimal(0), kColor, kBool}[pick(3)] : std::array{decimal(0), decimal(0), decimal(2), kColor, kDate, kBool}[pick(6)];
+    for (uint64_t n = pick(few ? 3 : 4); n; --n) {
+      const Type type = few ? std::array{decimal(0), kColor, kBool}[pick(3)] : std::array{decimal(0), decimal(0), decimal(2), kColor, kDate, kBool}[pick(6)];
       const auto counted = column(s, {.kind = Kind::Count});
       if (counted && chance(3)) keys.push_back({*counted, {.kind = Kind::Count}});
-      else if (isDirect(grouping)) keys.push_back({leaf(s, type), type});
+      else if (few) keys.push_back({leaf(s, type), type});
       else keys.push_back({chance(3) ? value(s, type, 1) : leaf(s, type), type});
     }
     aggregate(s, keys, keys.empty() ? Grouping::Hash : grouping);
@@ -1045,7 +1046,7 @@ void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
         for (WorkerPool* p : {&WorkerPool::serial(), &pool}) compare(compiled, data, types, want, ordered, *p, std::format("{}, {} workers", title, p->size()));
       } catch (const ir::CompileError& e) {
         const std::string_view what = e.what();
-        if (what.contains("the keys take more than 64 bits") || what.contains("too many values for a direct table")) ++refused; // counts strategies; there is no way around this limit yet
+        if (what.contains("the keys take more than 64 bits") || what.contains("too many values for a")) ++refused; // counts strategies; there is no way around this limit yet
         else check(false, std::format("{}: {}", title, e.what()));
       }
     }

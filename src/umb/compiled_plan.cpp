@@ -132,10 +132,15 @@ public:
     checkSchedule(result_.stages());
 
     ir::SumBounds bounds;
+    std::optional<Compiler::Batch> batch;
+    if (pipes_.size() > 1) batch.emplace(compiler);
     for (uint32_t i = 0; i < pipes_.size(); ++i) {
       const char* name = pipes_[i].table == kNone ? "rows" : tables_[pipes_[i].table].schema->name;
       result_.pipelines_[i].code.emplace(compiler.build(name, pipes_[i].rows, strategy, &bounds, [&](ir::Function& fn) { translate(i, fn); }, headBytes(i)));
     }
+    if (!batch) return;
+    result_.code_ = batch->publish();
+    for (Pipeline& p : result_.pipelines_) p.code->place(result_.code_);
   }
 
 private:

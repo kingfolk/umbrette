@@ -74,8 +74,8 @@ ValueId Function::inRange(ValueId v, Range interval) {
   const Range clipped{std::max(interval.lo, r.lo), std::min(interval.hi, r.hi)};
   if (interval.isEmpty() || clipped.isEmpty()) return constant(0);
   if (clipped == r) return constant(1);
-  intervals_.push_back(clipped);
-  return append({.op = Op::InRange, .a = v.index, .b = static_cast<uint32_t>(intervals_.size() - 1)}, {0, 1});
+  intervals_.push_back(clipped), intervals_.push_back(r);
+  return append({.op = Op::InRange, .a = v.index, .b = static_cast<uint32_t>(intervals_.size() - 2)}, {0, 1});
 }
 
 ValueId Function::compare(Relation relation, ValueId a, ValueId b) {
@@ -176,9 +176,9 @@ ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
   table = table.first(r.hi - r.lo + 1);
   const auto [lo, hi] = std::ranges::minmax(table);
   if (lo == hi) return constant(lo);
-  const auto position = static_cast<uint32_t>(mapBytes_.size());
+  intervals_.push_back({mapBytes_.size(), r.lo}); // see mapOrigin
   mapBytes_.insert(mapBytes_.end(), table.begin(), table.end());
-  return append({.op = Op::Map, .a = v.index, .b = position}, {lo, hi});
+  return append({.op = Op::Map, .a = v.index, .b = static_cast<uint32_t>(intervals_.size() - 1)}, {lo, hi});
 }
 
 ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count, uint64_t first) {
@@ -573,7 +573,7 @@ std::string Function::dump() const {
       out += std::format("%{} = %{} {} %{}", n, i.a, kSymbols[i.bytes], i.b);
       break;
     }
-    case Op::Map: out += std::format("%{} = map+{}[%{} - {}]  ; [{}, {}]", n, i.b, i.a, range({i.a}).lo, r.lo, r.hi); break;
+    case Op::Map: out += std::format("%{} = map+{}[%{} - {}]  ; [{}, {}]", n, intervals_[i.b].lo, i.a, intervals_[i.b].hi, r.lo, r.hi); break;
     case Op::InRange: out += std::format("%{} = inrange %{}, {}, {}", n, i.a, interval(i).lo, interval(i).hi); break;
     case Op::Add: out += std::format("%{} = add %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
     case Op::Sub: out += std::format("%{} = sub %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;

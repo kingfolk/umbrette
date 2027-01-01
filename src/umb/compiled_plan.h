@@ -113,6 +113,7 @@ private:
   std::array<std::byte, 1536> buffer_; // what most plans need, apart from pipelines_
   std::pmr::monotonic_buffer_resource memory_{buffer_.data(), buffer_.size()};
   StateLayout layout_{&memory_};
+  CodeBlock code_; // of all pipelines
   std::vector<Pipeline> pipelines_;
   std::pmr::vector<TableUse> uses_{&memory_};
   std::pmr::vector<Release> releases_{&memory_};

@@ -380,7 +380,7 @@ private:
   /// Where the entry for zero would be.
   void mapAddress(const Inst& i, uint8_t to) {
     a_.adr(x(to), maps_);
-    const auto bias = static_cast<int64_t>(i.b) - static_cast<int64_t>(fn_.range({i.a}).lo);
+    const int64_t bias = fn_.mapOrigin(i);
     if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
       if (bias > 0) a_.add(x(to), x(to), by.x);
       else a_.sub(x(to), x(to), by.x);
@@ -1164,7 +1164,7 @@ private:
       return {get(v), is32(fn_.range(v)) && is32(fn_.range(other)), kPasses[p.bytes], 0, v, other};
     }
     if (p.op != Op::InRange) throw CompileError("filter operand is not a predicate");
-    const Range known = fn_.range(v), want = fn_.interval(p);
+    const Range known = fn_.known(p), want = fn_.interval(p);
     const bool narrow = is32(known);
     --slots_[predicate.index].usesLeft;
     const uint8_t r = get(v);
@@ -1255,7 +1255,7 @@ private:
   uint64_t immediateOf(ValueId predicate) const {
     const Inst& p = fn_[predicate];
     if (p.op != Op::InRange) return 0;
-    const Range known = fn_.range({p.a}), want = fn_.interval(p);
+    const Range known = fn_.known(p), want = fn_.interval(p);
     return want.isPoint() ? want.lo : want.lo == known.lo ? want.hi : want.hi == known.hi ? want.lo : want.hi - want.lo;
   }
 
@@ -1446,6 +1446,12 @@ struct Compiler::Backend {
   size_t entry = 0, codeBytes = 0; // of the last function
 };
 
+namespace {
+void check(asmjit::Error err) {
+  if (err != asmjit::Error::kOk) throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
+}
+} // namespace
+
 Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
   Backend& b = *backend_;
   b.code.init(b.runtime.environment(), b.runtime.cpu_features());
@@ -1455,7 +1461,7 @@ Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
 
 Compiler::~Compiler() = default;
 
-PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
+PipelineCode Compiler::generate(const ir::Function& fn, Strategy strategy, CodeBlock& block) {
   Backend& b = *backend_;
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
@@ -1484,16 +1490,37 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   result.merges.assign(fn.merges());
   result.frameBytes = fn.frameBytes();
   result.codeBytes = static_cast<uint32_t>(b.code.code_size());
-  // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
-  if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
-    throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));
   b.entry = b.code.label_offset(entry);
   b.codeBytes = lowering.codeBytes() ? lowering.codeBytes() : b.code.text_section()->buffer().size();
-  result.fn = reinterpret_cast<PipelineFn>(static_cast<std::byte*>(result.memory) + b.entry);
+  if (batching_) {
+    // The code does not depend on where it lies, and everything is in one section. So it can just be copied.
+    if (b.code.has_unresolved_fixups() || b.code.has_reloc_entries()) throw CompileError("asmjit: the code cannot be moved");
+    const auto& text = b.code.text_section()->buffer();
+    const auto* begin = reinterpret_cast<const std::byte*>(text.data());
+    constexpr size_t kAlign = 64; // of a block
+    batch_.resize((batch_.size() + kAlign - 1) / kAlign * kAlign);
+    result.entry = batch_.size() + b.entry;
+    batch_.insert(batch_.end(), begin, begin + text.size());
+    return result;
+  }
+  // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
+  void* memory;
+  check(b.runtime.add(&memory, &b.code));
+  block = CodeBlock(b.shared, memory);
+  result.entry = b.entry;
+  result.fn = reinterpret_cast<PipelineFn>(block.begin() + b.entry);
   return result;
 }
 
-const std::shared_ptr<CodeMemory>& Compiler::memory() const { return backend_->shared; }
+CodeBlock Compiler::publishBatch() {
+  Backend& b = *backend_;
+  asmjit::JitAllocator& allocator = b.runtime.allocator();
+  asmjit::JitAllocator::Span span;
+  check(allocator.alloc(asmjit::Out(span), batch_.size()));
+  CodeBlock block(b.shared, span.rx());
+  check(allocator.write(span, 0, batch_.data(), batch_.size()));
+  return block;
+}
 
 size_t Compiler::lastEntry() const { return backend_->entry / sizeof(uint32_t); }
 

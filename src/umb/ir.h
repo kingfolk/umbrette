@@ -49,7 +49,7 @@ enum class Op : uint8_t {
   Load,    // a = column index; 16 bytes: a string, of which the value is the word at `offset`
   Byte,    // the character at position `offset` of the text in column a
   RowId,   // number of the current row
-  InRange, // a = value, b = index into intervals()
+  InRange, // a = value, b = index into intervals_, see interval and known
   Compare, // a, b = values, bytes = Relation
   Add,     // a, b = values; a constant is always b
   Sub,     // a, b = values
@@ -60,7 +60,7 @@ enum class Op : uint8_t {
   Narrow,  // a = lower and b = upper half of a number with a sign, which is then a. Ends the query if that does not fit
   Float,   // a, b = the bits of doubles; bytes = FloatOp. Comparisons give a bit
   Param,   // the 8 bytes at b in the state, which are the same for all rows
-  Map,     // entry a of a table of bytes that is part of the code; b = its position in mapBytes()
+  Map,     // entry a of a table of bytes that is part of the code; b = index into intervals_, see mapOrigin
   Bit,     // 1 if predicate a holds, else 0
   And,     // a, b = bits
   Or,      // a, b = bits
@@ -191,7 +191,7 @@ public:
         arrays_(arena), merges_(arena), rowMerges_(arena), mapBytes_(arena), texts_(arena) {
     insts_.reserve(64); // enough for most pipelines
     ranges_.reserve(64);
-    intervals_.reserve(8);
+    intervals_.reserve(16);
     operands_.reserve(8);
   }
 
@@ -276,6 +276,11 @@ public:
   const Inst& operator[](ValueId v) const { return insts_[v.index]; }
   Range range(ValueId v) const { return ranges_[v.index]; }
   Range interval(const Inst& inRange) const { return intervals_[inRange.b]; }
+  /// Of an InRange: the range that the value had when this was added. What has been assumed since may be true only for
+  /// rows that pass, so the test must not rely on it.
+  Range known(const Inst& inRange) const { return intervals_[inRange.b + 1]; }
+  /// Of a Map: how far the entry for the value 0 lies from the first map, which may be before it.
+  int64_t mapOrigin(const Inst& map) const { return static_cast<int64_t>(intervals_[map.b].lo - intervals_[map.b].hi); }
   std::span<const ValueId> operands(const Inst& filter) const { return std::span(operands_).subspan(filter.a, filter.b); }
   /// Includes tables whose lookups and inserts are unreachable: an empty table still has to be built.
   std::span<const Table> tables() const { return tables_; }
@@ -324,7 +329,7 @@ private:
   std::pmr::vector<Inst> insts_;
   std::pmr::vector<Range> ranges_; // parallel to insts_
   std::array<uint64_t, 4> loaded_{}; // one bit for each column that has been loaded before
-  std::pmr::vector<Range> intervals_;
+  std::pmr::vector<Range> intervals_; // of InRange: that and what was known; of Map: the position of its bytes and the smallest value
   std::pmr::vector<ValueId> operands_;
   std::pmr::vector<Table> tables_;
   std::pmr::vector<OwnSum> ownSums_;

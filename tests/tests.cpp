@@ -974,7 +974,68 @@ void testSavedRegisters(Strategy strategy) {
   std::array<uint64_t, 10> registers{};
   callWithKnownRegisters(pipeline.code().fn, &m, frame.data(), registers.data());
   check(registers == std::array<uint64_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, "x19 to x28 are restored");
-  check(pipeline.code().fn != pipeline.code().memory, "Q1 needs callee-saved registers, else this tests nothing");
+  check(pipeline.code().entry != 0, "Q1 needs callee-saved registers, else this tests nothing");
+}
+
+/// What is known about a value behind a filter must not change the filter, nor a map that was made before.
+void testAssumptions(Strategy strategy) {
+  struct State {
+    Count rows;
+    Dec<0> mapped;
+  };
+  std::vector<uint32_t> a, b;
+  for (uint32_t i = 0; i < 1000; ++i) a.push_back(i % 10), b.push_back(i);
+  const WideData data(a, b);
+  Compiler compiler;
+  for (const auto& [lo, hi] : {std::pair<uint64_t, uint64_t>{1, 9}, {1, 8}, {3, 5}, {4, 4}, {0, 6}}) {
+    const auto pipeline = compiler.compile<Wide, State>(a.size(), strategy, [&](auto s) {
+      ir::Function& fn = *s[Wide::a].function();
+      const ir::ValueId v = fn.inRange(s[Wide::a].id(), {0, 9});
+      fn.filter(std::span(&v, 1));
+      const ir::ValueId position = fn.wrap(ir::Op::Add, s[Wide::a].id(), fn.constant(0), {0, 9}), map = fn.map(position, std::array<uint8_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+      const ir::ValueId fits = fn.inRange(position, {lo, hi});
+      fn.filter(std::span(&fits, 1));
+      fn.assume(position, {lo, hi});
+      fn.sum({ir::kFrame}, static_cast<uint32_t>(offsetOf(&State::mapped)), map);
+      ++s.state(&State::rows);
+    });
+    State state{};
+    check(pipeline.run(data.view(), state) == Status::Ok && state.rows.raw == 100 * (hi - lo + 1) && state.mapped.raw == 100 * (hi * (hi + 1) - (lo - 1) * lo) / 2 + state.rows.raw,
+          std::format("rows from {} to {}: {}, {}", lo, hi, state.rows.raw, state.mapped.raw));
+  }
+}
+
+/// Pipelines that are published together run only then, and give their memory back together.
+void testBatch(Strategy strategy) {
+  struct State {
+    Dec<0> sum;
+    Count rows;
+  };
+  const WideData data({1, 2, 3}, {4, 5, 6});
+  Compiler compiler;
+  const auto plan = [](auto column) {
+    return [column](auto s) { s.filter(s[column] >= 2_dec), s.state(&State::sum) += s[column], ++s.state(&State::rows); };
+  };
+  const auto sumOf = [&](const CompiledPipeline& p) {
+    State state{};
+    check(p.run(data.view().pointers(), 3, memoryOf(state), WorkerPool::serial()) == Status::Ok, "a pipeline of a batch");
+    return std::pair(state.sum.raw, state.rows.raw);
+  };
+  for (int round = 0; round < 3; ++round) {
+    CodeBlock block;
+    std::vector<Pipeline<Wide, State>> pipelines;
+    {
+      const Compiler::Batch batch(compiler);
+      for (const auto& column : {Wide::a, Wide::b}) pipelines.push_back(compiler.compile<Wide, State>(3, strategy, plan(column)));
+      checkThrows<std::logic_error>([&] { sumOf(pipelines[0]); }, "a pipeline that has not been published");
+      if (round == 0) checkThrows<ir::CompileError>([&] { compiler.compile<Wide, State>(3, strategy, [](auto) { throw ir::CompileError("no"); }); }, "no");
+      block = batch.publish();
+    }
+    for (auto& p : pipelines) p.place(block);
+    const auto alone = compiler.compile<Wide, State>(3, strategy, plan(Wide::b)); // not in the batch any more
+    check(sumOf(pipelines[0]) == std::pair<uint64_t, uint64_t>(5, 2) && sumOf(pipelines[1]) == std::pair<uint64_t, uint64_t>(15, 3), "both pipelines of a batch");
+    check(sumOf(alone) == std::pair<uint64_t, uint64_t>(15, 3), "a pipeline after a batch");
+  }
 }
 
 void testSchema(Strategy strategy) {
@@ -2317,6 +2378,8 @@ void testEngine(WorkerPool& pool) {
     testLayoutCode(s);
     testLayoutErrors(s);
     testMerges(s, pool);
+    testBatch(s);
+    testAssumptions(s);
     testAbortedExecution(s, pool);
     testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);

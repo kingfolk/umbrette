@@ -25,6 +25,7 @@ struct Q10 {
     Dec<4> revenue;
     Stored<Row, uint32_t> row;
     Stored<Maybe<NationName>, uint8_t> nation;
+    Stored<Flag, uint8_t> returned; // anything at all, even if it was for free
   };
   struct State {
     DenseTable<InNation<Nation>> nations;
@@ -48,7 +49,9 @@ struct Q10 {
     p.scan(t.lineitem, [](auto s) {
       s.filter(s[Lineitem::returnflag] == Char{'R'});
       const auto custkey = s.lookup(&State::orders, s[Lineitem::orderkey]).get(&OrderEntry::custkey);
-      s.at(&State::customers, custkey)[&CustomerEntry::revenue] += discountedPrice(s);
+      const auto customer = s.at(&State::customers, custkey);
+      customer[&CustomerEntry::revenue] += discountedPrice(s);
+      customer.mark(&CustomerEntry::returned);
     });
   }
 
@@ -60,9 +63,8 @@ struct Q10 {
     using Customers = std::vector<const CustomerEntry*>;
     const auto customers = state.customers.entries();
     auto best = collect<const CustomerEntry*>(pool, customers.size(), [&](uint64_t begin, uint64_t end, Customers& found) {
-      // Every sum is positive: a price is, and no discount is 100%.
       for (const CustomerEntry& c : customers.subspan(begin, end - begin))
-        if (c.revenue.raw && c.nation.raw) found.push_back(&c);
+        if (c.returned.raw && c.nation.raw) found.push_back(&c);
       sortAndLimit(found, kLimit, before);
     });
     sortAndLimit(best, kLimit, before);

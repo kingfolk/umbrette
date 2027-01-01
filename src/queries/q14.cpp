@@ -23,6 +23,7 @@ struct Q14 {
   struct State {
     DenseTable<PartEntry> parts;
     std::array<Group, kGroups<Maybe<Flag>>> groups;
+    Count rows;
   };
 
   static void plan(Program<State>& p, const Tpch& t, const Params& q) {
@@ -36,13 +37,15 @@ struct Q14 {
       const auto promoted = s.at(&State::parts, s[Lineitem::partkey]).get(&PartEntry::promoted);
       s.filter(has(promoted));
       s.groupBy(&State::groups, promoted)[&Group::revenue] += discountedPrice(s);
+      ++s.state(&State::rows);
     });
   }
 
   static Lines result(const State& state, const Tpch&, const Params&) {
+    if (!state.rows.raw) return {"NULL"};
     const auto promoted = static_cast<double>(state.groups[Maybe<Flag>::of({true}).raw].revenue.raw);
     const auto other = static_cast<double>(state.groups[Maybe<Flag>::of({false}).raw].revenue.raw);
-    return {promoted + other > 0 ? std::format("{:.6f}", 100 * promoted / (promoted + other)) : "NULL"};
+    return {std::format("{:.6f}", 100 * promoted / (promoted + other))}; // nan if nothing had a price, as in DuckDB
   }
 
   static std::vector<Params> parameterSets() {

@@ -78,7 +78,7 @@ public:
   }
   template <class Table, class Plan>
   void scan(const TableView<Table>& table, Plan&& plan) {
-    then([table, pipeline = compiler_.compile<Table, State>(table.rows(), strategy_, plan)](State& state, WorkerPool& pool) {
+    then([table, pipeline = compiler_.compile<Table, State>(table.rows(), strategy_, plan, &bounds_)](State& state, WorkerPool& pool) {
       if (pipeline.run(table, state, pool) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
     });
   }
@@ -106,6 +106,7 @@ private:
   };
   Compiler& compiler_;
   Strategy strategy_;
+  ir::SumBounds bounds_; // after all steps so far
   std::vector<std::unique_ptr<Step>> steps_;
 };
 

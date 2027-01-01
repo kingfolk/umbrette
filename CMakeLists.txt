@@ -34,6 +34,7 @@ add_library(umb STATIC
   src/umb/vector_filter.cpp
   src/umb/worker_pool.cpp
   src/queries/program.cpp
+  src/queries/tiny.cpp
   src/queries/q1.cpp
   src/queries/q2.cpp
   src/queries/q3.cpp

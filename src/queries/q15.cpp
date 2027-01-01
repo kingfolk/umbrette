@@ -17,6 +17,9 @@ struct Q15 {
     using Key = umb::Key<Supplier>;
     Dec<4> revenue;
     Stored<Maybe<Row>, uint32_t> row;
+    Stored<Flag, uint8_t> free; // supplied something without a price
+    /// Whether there is a sum. It can be zero.
+    bool supplied() const { return revenue.raw || free.raw; }
   };
   struct State {
     DenseTable<SupplierEntry> suppliers;
@@ -27,7 +30,11 @@ struct Q15 {
     p.scan(t.supplier, [](auto s) { s.at(&State::suppliers, s[Supplier::suppkey]).set(&SupplierEntry::row, just(s.row())); });
     p.scan(t.lineitem, [&](auto s) {
       s.filter(s[Lineitem::shipdate] >= date(q.year, q.month, 1), s[Lineitem::shipdate] < addMonths(q.year, q.month, 3));
-      s.own(&State::suppliers, s[Lineitem::suppkey])[&SupplierEntry::revenue] += discountedPrice(s);
+      const auto revenue = discountedPrice(s);
+      s.own(&State::suppliers, s[Lineitem::suppkey])[&SupplierEntry::revenue] += revenue;
+      // Counting the rows of each supplier would take a quarter longer at SF10. But only these matter:
+      s.filter(revenue == 0.0000_dec);
+      s.at(&State::suppliers, s[Lineitem::suppkey]).mark(&SupplierEntry::free);
     });
   }
 
@@ -35,9 +42,8 @@ struct Q15 {
     Dec<4> most;
     for (const SupplierEntry& s : state.suppliers.entries()) most = std::max(most, s.revenue);
     Lines lines;
-    if (!most.raw) return lines;
     for (const SupplierEntry& s : state.suppliers.entries()) { // in the order of their keys
-      if (s.revenue != most || !s.row.raw) continue;
+      if (s.revenue != most || !s.supplied() || !s.row.raw) continue;
       const Row row = *s.row.value();
       lines.push_back(std::format("{}|{}|{}|{}|{}", t.supplier.get(Supplier::suppkey, row).raw, t.supplier.get(Supplier::name, row),
                                   t.supplier.get(Supplier::address, row), t.supplier.get(Supplier::phone, row), toString(most)));

@@ -1,5 +1,7 @@
 # umbrette
 
+[Roadmap](ROADMAP.md) · Dynamic plans, typed state layouts and SQL compilation milestones.
+
 A minimal query compiler in the spirit of [Umbra](https://umbra-db.com): a typed C++ plan becomes a
 small SSA expression IR, and the IR becomes AArch64 machine code in about a microsecond per pipeline. No
 LLVM, no MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
@@ -76,7 +78,12 @@ scripts/check.sh q3 1           # all parameter sets of a query against DuckDB
 build/umbrette tpch data/sf1    # compile and execution times of all queries
 build/umbrette bench q1 data/sf1 # compile latency and execution time on one thread
 build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
+scripts/bench_cold.py           # first compilation and execution of a process
+scripts/gen_zero.sh 0.01        # the same data, but nearly everything is for free
+scripts/check.sh q10 0.01-zero  # groups whose sum is zero
 ```
+
+[docs/measurements.md](docs/measurements.md) has the reference measurements.
 
 To read the generated code:
 
@@ -208,6 +215,19 @@ each other.
 The memory of the last sixteen arrays and directories is kept for the next query. New pages are slow to touch
 first, and eight workers are no faster at it than one. Q3 at SF10 uses 100 MB in total.
 
+## Sums
+
+A sum has 64 bits. The compiler knows the largest value of each column and the number of rows, and where this proves
+that a sum fits, it emits no overflow check. The proof takes in everything that changes the same field: several sums
+and counts of a pipeline, also if they reach an entry in different ways, and the pipelines that ran before. If it
+fails, all of them check, and the query reports an overflow instead of a wrong result. Of the 22 queries only Q21
+needs such a check. Each table also remembers how large its sums can be, and a pipeline that was compiled for smaller
+ones refuses to run.
+
+A sum of zero is not the same as no sum. So a query has to know which groups exist: most count the rows of a group,
+and Q10 sets a flag. For Q15, counting would take a quarter longer on one thread at SF10. There a sum above zero proves that
+the supplier is in the result, and only rows without revenue set a flag.
+
 ## The other queries
 
 Each query is one file in `src/queries/`: its pipelines, a few lines of C++ that sort and print the result, its
@@ -256,5 +276,6 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/worker_pool.*` | threads that share the work of a loop |
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
 | `src/queries/program.h` | a query as a sequence of pipelines, and the list of all queries |
+| `src/queries/tiny.*` | a database with 17 lineitems in which every query finds something |
 | `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6 |
 | `tools/main.cpp` | the command line |

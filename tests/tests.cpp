@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <print>
@@ -16,6 +17,7 @@
 #include "queries/q1.h"
 #include "queries/q3.h"
 #include "queries/q6.h"
+#include "queries/tiny.h"
 
 using namespace umb;
 
@@ -148,6 +150,7 @@ void testIr() {
   {
     ir::Function fn(arena, 100);
     planQ6(Scan<Lineitem, Q6State>(&fn), {});
+    fn.boundSums();
     fn.countUses();
     const auto filter = std::ranges::find(fn.insts(), Op::Filter, &ir::Inst::op);
     check(filter->b == 3, "both date predicates merge into one");
@@ -1517,6 +1520,279 @@ void testMergedEntries(Strategy strategy, WorkerPool& pool) {
   }
 }
 
+/// Several instructions that change the same field. Each of them would fit 64 bits, but not all together.
+void testSumBounds(Strategy strategy, WorkerPool& pool) {
+  struct Entry {
+    using Key = Dec<0>;
+    Dec<0> sum;
+    Count rows;
+  };
+  struct Joined {
+    using Key = Dec<0>;
+    EntryHeader header;
+    Dec<0> sum;
+    Count rows;
+  };
+  struct Group {
+    Dec<0> sum;
+    Count rows;
+  };
+  struct State {
+    Dec<0> sum;
+    Count rows;
+    std::array<Group, 2> groups;
+    DenseTable<Entry> dense;
+    HashTable<Joined> joined, added;
+  };
+  constexpr uint32_t m = UINT32_MAX;
+  Compiler compiler;
+  const auto prepare = [](State& state, WorkerPool& p) {
+    state.dense.reserve(1, p);
+    state.joined.reserve(1, sizeof(Joined));
+    state.joined.append(0);
+    state.joined.build();
+  };
+  // One row, so that the largest product is within the bound of a single sum. The column c is always 7.
+  const auto product = [](auto s) { return s[Wide::a] * s[Wide::b]; };
+  const auto zero = [](auto s) { return Val<Dec<0>>(s[Wide::a].function(), s[Wide::a].function()->constant(0)); };
+  const auto twice = [&](const char* what, auto add, auto sumOf) {
+    const auto pipeline = compiler.compile<Wide, State>(1, strategy, [&](auto s) {
+      s.filter(s[Wide::a] > 0_dec);
+      add(s, product(s));
+    });
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      State fits, overflows;
+      prepare(fits, *p), prepare(overflows, *p);
+      check(pipeline.run(WideData({1u << 31}, {m}).view(), fits, *p) == Status::Ok && sumOf(fits) == (uint64_t{m} << 32), std::format("{}: fits", what));
+      check(pipeline.run(WideData({m}, {m}).view(), overflows, *p) == Status::Overflow, std::format("{}: overflow", what));
+    }
+  };
+  twice("two sums in the state", [](auto s, auto x) { s.state(&State::sum) += x, s.state(&State::sum) += x; }, [](const State& s) { return s.sum.raw; });
+  twice("two sums of a group, which is found in two ways", [&](auto s, auto x) {
+    s.groupBy(&State::groups, s[Wide::c])[&Group::sum] += x; // the smallest key is 7
+    s.groupBy(&State::groups, zero(s))[&Group::sum] += x;    // and here 0
+  }, [](const State& s) { return s.groups[0].sum.raw; });
+  twice("two handles of an entry", [&](auto s, auto x) {
+    s.at(&State::dense, zero(s))[&Entry::sum] += x;
+    s.at(&State::dense, Dec<0>{0})[&Entry::sum] += x;
+  }, [](const State& s) { return s.dense[0].sum.raw; });
+  twice("a shared sum and one of the worker", [&](auto s, auto x) {
+    s.at(&State::dense, zero(s))[&Entry::sum] += x;
+    s.own(&State::dense, zero(s))[&Entry::sum] += x;
+  }, [](const State& s) { return s.dense[0].sum.raw; });
+  twice("two lookups of an entry", [&](auto s, auto x) {
+    s.lookup(&State::joined, zero(s))[&Joined::sum] += x;
+    s.lookup(&State::joined, zero(s))[&Joined::sum] += x;
+  }, [](const State& s) { return const_cast<State&>(s).joined.find(0)->sum.raw; });
+  twice("a new entry", [&](auto s, auto x) {
+    const auto e = s.insert(&State::added, zero(s));
+    e[&Joined::sum] += x, e[&Joined::sum] += x;
+  }, [](const State& s) { return const_cast<State&>(s).added.find(0)->sum.raw; });
+
+  // A count is what makes the sum too large: a * b + 2 * a = 2^64 - 1, and 1 more.
+  const auto counts = [&](const char* what, auto place, auto rowsOf) {
+    for (const bool counted : {false, true}) {
+      const auto pipeline = compiler.compile<Wide, State>(1, strategy, [&](auto s) {
+        s.filter(s[Wide::a] > 0_dec);
+        const auto as = [](auto v) { return Val<Count>(v.function(), v.id()); };
+        place(s) += as(product(s));
+        place(s) += as(s[Wide::a] * 2_dec);
+        if (counted) ++place(s);
+      });
+      for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+        State state;
+        prepare(state, *p);
+        const Status status = pipeline.run(WideData({m}, {m}).view(), state, *p);
+        check(counted ? status == Status::Overflow : status == Status::Ok && rowsOf(state) == ~0ull, std::format("{}: {}", what, counted ? "one too many" : "fits"));
+      }
+    }
+  };
+  counts("count in the state", [](auto s) { return s.state(&State::rows); }, [](const State& s) { return s.rows.raw; });
+  counts("count of a group", [&](auto s) { return s.groupBy(&State::groups, zero(s))[&Group::rows]; }, [](const State& s) { return s.groups[0].rows.raw; });
+  counts("count of an entry", [&](auto s) { return s.at(&State::dense, zero(s))[&Entry::rows]; }, [](const State& s) { return s.dense[0].rows.raw; });
+
+  // The counts of a worker have one byte and go to the entry each time this is full: for 600 rows twice, before the end.
+  for (const size_t rows : {300, 600}) {
+    WideData data(std::vector<uint32_t>(rows, 0), std::vector<uint32_t>(rows, 0));
+    data.a[0] = data.a[1] = m, data.b[0] = m, data.b[1] = 1;
+    data.a[2] = m - 300, data.b[2] = 1; // altogether 2^64 - 1 - 300
+    const auto pipeline = compiler.compile<Wide, State>(rows, strategy, [&](auto s) {
+      s.at(&State::dense, zero(s))[&Entry::rows] += Val<Count>(product(s).function(), product(s).id());
+      ++s.own(&State::dense, zero(s))[&Entry::rows];
+    });
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      State state;
+      prepare(state, *p);
+      const Status status = pipeline.run(data.view(), state, *p);
+      check(rows == 300 ? status == Status::Ok && state.dense[0].rows.raw == ~0ull : status == Status::Overflow, std::format("{} counts of a worker", rows));
+    }
+  }
+
+  // Two pipelines that add to the same entry.
+  const auto add = [&](auto s) { s.at(&State::dense, zero(s))[&Entry::sum] += product(s); };
+  const auto lookupAndAdd = [&](auto s) { s.lookup(&State::joined, zero(s))[&Joined::sum] += product(s); };
+  const WideData most({m}, {m}), half({1u << 31}, {m});
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    const auto alone = compiler.compile<Wide, State>(1, strategy, add);
+    const auto aloneJoined = compiler.compile<Wide, State>(1, strategy, lookupAndAdd);
+    State state;
+    prepare(state, *p);
+    check(alone.run(half.view(), state, *p) == Status::Ok && aloneJoined.run(half.view(), state, *p) == Status::Ok, "the first pipeline");
+    checkThrows<std::logic_error>([&] { (void)alone.run(half.view(), state, *p); }, "a pipeline that was compiled for an empty table");
+    checkThrows<std::logic_error>([&] { (void)aloneJoined.run(half.view(), state, *p); }, "the same for a hash table");
+
+    const auto both = [&](const WideData& data) -> std::optional<uint64_t> {
+      Program<State> program(compiler, strategy);
+      program.then(prepare);
+      program.scan(data.view(), add);
+      program.scan(data.view(), add); // knows about the other one
+      try {
+        return program.run(*p)->dense[0].sum.raw;
+      } catch (const std::overflow_error&) {
+        return {};
+      }
+    };
+    check(both(half) == uint64_t{m} << 32 && !both(most), "two pipelines of a program");
+  }
+  // Small sums leave enough room, so the same pipeline may run again and again.
+  const auto small = compiler.compile<Wide, State>(1, strategy, [&](auto s) { ++s.at(&State::dense, zero(s))[&Entry::rows]; });
+  State state;
+  prepare(state, pool);
+  for (int i = 0; i < 100; ++i) check(small.run(most.view(), state) == Status::Ok, "a small sum");
+  check(state.dense[0].rows.raw == 100, "a hundred times");
+
+  // The runtime adds up merged entries without a check.
+  struct Merged {
+    using Key = Dec<0>;
+    EntryHeader header;
+    Dec<0> sum;
+    static void merge(Merged& into, const Merged& from) { into.sum.raw += from.sum.raw; }
+  };
+  struct MergedState {
+    HashTable<Merged> table;
+  };
+  const auto merging = [&](uint64_t rows) {
+    return compiler.compile<Wide, MergedState>(rows, strategy, [&](auto s) { s.insert(&MergedState::table, zero(s))[&Merged::sum] += product(s); });
+  };
+  (void)merging(1);
+  checkThrows<ir::CompileError>([&] { (void)merging(2); }, "merged entries whose sums may be too large");
+}
+
+struct Cents {
+  static constexpr uint64_t kMax = 99;
+  uint64_t raw = 0;
+};
+/// A table with a column that can be NULL.
+struct Payment {
+  static constexpr const char* kName = "payment";
+  static constexpr Column<Payment, Dec<0>, uint8_t> account{0, "account", 0, 4};
+  static constexpr Column<Payment, Maybe<Cents>, uint8_t> cents{1, "cents", 0, 100};
+  static constexpr auto columns() { return std::tuple{account, cents}; }
+};
+
+/// Which groups exist and whether a sum has a value are two questions: SUM over nothing but NULL is NULL.
+void testNullAndZero(Strategy strategy, WorkerPool& pool) {
+  struct Group {
+    Dec<2> sum;
+    Count rows, values;
+  };
+  struct State {
+    std::array<Group, 5> accounts;
+    Dec<2> sum; // of all accounts
+    Count rows, values;
+  };
+  const auto plan = [](auto s) {
+    const auto cents = s[Payment::cents];
+    const auto sum = map<Dec<2>>(cents, [](Maybe<Cents> c) { return Dec<2>{c ? (*c).raw : 0}; });
+    const auto values = map<Count>(cents, [](Maybe<Cents> c) { return Count{bool(c)}; });
+    const auto account = s.groupBy(&State::accounts, s[Payment::account]);
+    account[&Group::sum] += sum;
+    account[&Group::values] += values;
+    ++account[&Group::rows];
+    s.state(&State::sum) += sum;
+    s.state(&State::values) += values;
+    ++s.state(&State::rows);
+  };
+  constexpr uint8_t null = 0, free = 1; // as Maybe keeps them
+  std::vector<uint8_t> accounts, amounts;
+  for (int i = 0; i < 20'000; ++i) // account 0 has no rows, and the one that has nothing but NULL comes first and last
+    for (const auto& [a, c] : {std::pair<uint8_t, uint8_t>{1, null}, {2, free}, {3, null}, {3, free}, {4, 100}, {4, null}, {1, null}}) accounts.push_back(a), amounts.push_back(c);
+  Compiler compiler;
+  const auto pipeline = compiler.compile<Payment, State>(accounts.size(), strategy, plan);
+  const auto text = [](const Group& g) { return !g.rows.raw ? "no group" : !g.values.raw ? "NULL" : toString(g.sum); };
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    State state{}, empty{};
+    check(pipeline.run(TableView<Payment>::check({accounts.data(), amounts.data()}, accounts.size()), state, *p) == Status::Ok, "payments");
+    std::vector<std::string> got;
+    for (const Group& g : state.accounts) got.push_back(text(g));
+    check(got == std::vector<std::string>{"no group", "NULL", "0.00", "0.00", "19800.00"}, "groups without rows, without values, with a sum of zero");
+    check(text({state.sum, state.rows, state.values}) == "19800.00", "sum over all groups");
+    check(pipeline.run(TableView<Payment>{}, empty, *p) == Status::Ok && std::ranges::all_of(empty.accounts, [&](const Group& g) { return text(g) == "no group"; }), "no input");
+  }
+}
+
+/// All queries on a database that fits the screen. The results come from DuckDB.
+void testTinyTpch(Strategy strategy, WorkerPool& pool) {
+  const std::map<std::string_view, Lines> want{
+      {"q1", {"A|F|23|2300.00|2140.0000|2182.800000|5.750000|575.000000|0.020000|4", "N|F|15|1500.00|1420.0000|1448.400000|7.500000|750.000000|0.055000|2", "N|O|364|36400.00|36320.0000|37046.400000|36.400000|3640.000000|0.010000|10", "R|F|3|300.00|297.0000|302.940000|3.000000|300.000000|0.010000|1"}},
+      {"q2", {"1000.00|Supplier#1|GERMANY|1|Manufacturer#1|1 Main Street|11-555|quick"}},
+      {"q3", {"1|950.0000|1995-01-10|0"}},
+      {"q4", {"3-MEDIUM|1"}},
+      {"q5", {"JAPAN|470.0000"}},
+      {"q6", {"30.0000"}},
+      {"q7", {"GERMANY|FRANCE|1995|950.0000"}},
+      {"q8", {"1995|0.782609"}},
+      {"q9", {"BRAZIL|1995|672.0000", "CANADA|1995|190.0000", "CANADA|1994|1740.0000"}},
+      {"q10", {"1|Customer#1|297.0000|100.00|FRANCE|1 Side Street|16-1|"}},
+      {"q11", {"1|1000.00"}},
+      {"q12", {"MAIL|1|0"}},
+      {"q13", {"2|2", "1|2", "0|1"}},
+      {"q14", {"35.714286"}},
+      {"q15", {"5|Supplier#5|5 Main Street|14-555|20000.0000"}},
+      {"q16", {"Brand#12|ECONOMY ANODIZED STEEL|3|2"}},
+      {"q17", {"85.714286"}},
+      {"q18", {"Customer#5|5|6|1996-01-05|35000.00|350"}},
+      {"q19", {"720.0000"}},
+      {"q20", {"Supplier#4|4 Main Street"}},
+      {"q21", {"Supplier#6|1"}},
+      {"q22", {"13|1|1000.00"}},
+  };
+  // The same if everything is for free: an empty sum is not the same as a sum of zero.
+  const std::map<std::string_view, Lines> wantFree{
+      {"q1", {"A|F|23|0.00|0.0000|0.000000|5.750000|0.000000|0.020000|4", "N|F|15|0.00|0.0000|0.000000|7.500000|0.000000|0.055000|2", "N|O|364|0.00|0.0000|0.000000|36.400000|0.000000|0.010000|10", "R|F|3|0.00|0.0000|0.000000|3.000000|0.000000|0.010000|1"}},
+      {"q2", {"1000.00|Supplier#1|GERMANY|1|Manufacturer#1|1 Main Street|11-555|quick"}},
+      {"q3", {"1|0.0000|1995-01-10|0"}},
+      {"q4", {"3-MEDIUM|1"}},
+      {"q5", {"JAPAN|0.0000"}},
+      {"q6", {"0.0000"}},
+      {"q7", {"GERMANY|FRANCE|1995|0.0000"}},
+      {"q8", {"1995|nan"}},
+      {"q9", {"BRAZIL|1995|-48.0000", "CANADA|1995|-10.0000", "CANADA|1994|-100.0000"}},
+      {"q10", {"1|Customer#1|0.0000|100.00|FRANCE|1 Side Street|16-1|"}},
+      {"q11", {"1|1000.00"}},
+      {"q12", {"MAIL|1|0"}},
+      {"q13", {"2|2", "1|2", "0|1"}},
+      {"q14", {"nan"}},
+      {"q15", {"5|Supplier#5|5 Main Street|14-555|0.0000", "6|Supplier#6|6 Main Street|15-555|0.0000"}},
+      {"q16", {"Brand#12|ECONOMY ANODIZED STEEL|3|2"}},
+      {"q17", {"0.000000"}},
+      {"q18", {"Customer#5|5|6|1996-01-05|35000.00|350"}},
+      {"q19", {"0.0000"}},
+      {"q20", {"Supplier#4|4 Main Street"}},
+      {"q21", {"Supplier#6|1"}},
+      {"q22", {"13|1|1000.00"}},
+  };
+  Compiler compiler;
+  for (const auto& [prices, results] : {std::pair{TinyTpch::Prices::Usual, &want}, {TinyTpch::Prices::Zero, &wantFree}}) {
+    const TinyTpch tiny(prices);
+    for (const Query& query : tpchQueries()) {
+      const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
+      for (WorkerPool* p : {&WorkerPool::serial(), &pool})
+        check(compiled->run(*p) == results->at(query.name), std::format("{} on the tiny database{}", query.name, results == &want ? "" : " without prices"));
+    }
+  }
+}
+
 /// More constants than registers. Those that got none are computed for each row.
 void testManyConstants(Strategy strategy) {
   constexpr size_t kConstants = 24;
@@ -1618,6 +1894,9 @@ int main() {
     testDenseTable(s, pool);
     testOwnSums(s, pool);
     testMergedEntries(s, pool);
+    testSumBounds(s, pool);
+    testNullAndZero(s, pool);
+    testTinyTpch(s, pool);
     testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);
     testReusedMemory<EntryWith<uint32_t, 2>>(s);

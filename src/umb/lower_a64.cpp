@@ -682,8 +682,18 @@ private:
 
   void accumulate(const Inst& i, const Gp& acc) {
     if (i.op == Op::Count) {
-      if (mask_ == kNone) a_.add(acc, acc, 1);
-      else a_.sub(acc, acc, x(mask_)); // the mask of a matching row is -1
+      // The register of a field of the state starts at zero, so a count fits. `flush` checks the field.
+      const bool checked = i.checked && !inRegister(i);
+      if (mask_ == kNone) {
+        add(acc, acc, 1, checked);
+      } else if (!checked) {
+        a_.sub(acc, acc, x(mask_)); // the mask of a matching row is -1
+      } else {
+        const uint8_t one = allocTemp();
+        a_.neg(x(one), x(mask_));
+        add(acc, acc, x(one), true);
+        freeTemp(one);
+      }
     } else if (fusesProduct(i)) {
       const Inst& product = fn_[{i.a}];
       const uint8_t l = get({product.a}), r = get({product.b});
@@ -720,7 +730,7 @@ private:
       a_.ldr(x(entries), a64::ptr(state_, static_cast<int32_t>(at.b + offsetof(DenseAccess, entries))));
       entryAddress(x(field), x(entries), x(key), at.offset);
       a_.add(x(field), x(field), unsigned{i.offset});
-      a_.stadd(x(t), a64::ptr(x(field)));
+      addAtomic(x(field), x(t), i.checked);
       freeTemp(field);
       freeTemp(entries);
       a_.bind(counted);
@@ -736,18 +746,22 @@ private:
     if (i.op == Op::Count) a_.mov(x(v), 1);
     const uint8_t field = allocTemp();
     a_.add(x(field), x(get({i.b})), unsigned{i.offset});
-    if (i.checked) {
-      const uint8_t old = allocTemp();
-      a_.ldadd(x(v), x(old), a64::ptr(x(field)));
-      add(x(old), x(old), x(v), true);
-      freeTemp(old);
-    } else {
-      a_.stadd(x(v), a64::ptr(x(field)));
-    }
+    addAtomic(x(field), x(v), i.checked);
     freeTemp(field);
     if (i.op == Op::Sum) done({i.a});
     else freeTemp(v);
     done({i.b});
+  }
+
+  void addAtomic(const Gp& field, const Gp& v, bool checked) {
+    if (!checked) {
+      a_.stadd(v, a64::ptr(field));
+      return;
+    }
+    const uint8_t old = allocTemp();
+    a_.ldadd(v, x(old), a64::ptr(field));
+    add(x(old), x(old), v, true);
+    freeTemp(old);
   }
 
   /// Passes on a register with the value of `r`, or zero if a branchless filter rejected the row.
@@ -767,7 +781,7 @@ private:
     a_.str(morsel_, field);
   }
 
-  void add(const Gp& d, const Gp& l, const Gp& r, bool checked) {
+  void add(const Gp& d, const Gp& l, const auto& r, bool checked) { // `r` is a register or a small constant
     if (!checked) {
       a_.add(d, l, r);
       return;

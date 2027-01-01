@@ -30,6 +30,8 @@ public:
   // Public like all data of a state, whose layout has to be standard.
   DenseAccess access;
   uint64_t bytes = 0;
+  /// No sum in an entry is larger. Pipelines rely on it and raise it; C++ code that writes larger values has to, too.
+  uint64_t sumBound = 0;
 
 protected:
   void reserve(uint64_t count, uint32_t entryBytes, WorkerPool& pool);

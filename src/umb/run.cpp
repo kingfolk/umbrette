@@ -126,6 +126,9 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
   const auto table = [&](const ir::Table& t) -> HashTableBase& {
     return *reinterpret_cast<HashTableBase*>(static_cast<std::byte*>(state) + t.stateOffset);
   };
+  const auto sumBound = [&](const ir::Table& t) -> uint64_t& {
+    return t.dense ? reinterpret_cast<DenseTableBase*>(static_cast<std::byte*>(state) + t.stateOffset)->sumBound : table(t).sumBound;
+  };
   const LocalStates locals(stateBytes, pool.size());
   const auto access = [&](unsigned worker, const ir::Table& t) -> HashTableAccess& {
     return *reinterpret_cast<HashTableAccess*>(locals[worker] + t.stateOffset);
@@ -134,6 +137,7 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     return *reinterpret_cast<DenseAccess*>(s + t.stateOffset);
   };
   for (const ir::Table& t : tables) {
+    if (sumBound(t) > t.room) throw std::logic_error("sums in a table may be larger than the pipeline was compiled for");
     if (t.dense) {
       const DenseAccess& shared = denseAccess(static_cast<std::byte*>(state), t);
       if (!shared.entries) throw std::logic_error("a dense table has to be reserved before it is used");
@@ -155,6 +159,7 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     ownSums[i].emplace(sum, *reinterpret_cast<const DenseAccess*>(static_cast<std::byte*>(state) + sum.stateOffset), pool.size());
   }
 
+  for (const ir::Table& t : tables) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
   constexpr uint64_t kGrain = 8 * kVectorRows;
   std::atomic<bool> overflow = false;
   pool.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {

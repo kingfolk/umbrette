@@ -2,6 +2,57 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M2, 2026-12-31
+
+The same machine as for M0. "Handwritten" is the plan in C++ and "data" the one that is built as `plan::Plan`, such as
+`q6-plan`. Q6 becomes the same machine code, byte for byte. In Q1 and Q3 there are as many instructions, in another order.
+
+### Compilation
+
+With a warm compiler in us, strategy C, 40,000 runs. The time to compile begins with a finished plan and ends when the code is
+published and the compiled plan has been destroyed again. Nothing is reused.
+
+| Query | Make the plan, P50 / P99 | Compile it, P50 / P99 | Target for P50 | Pipelines | Code (bytes) |
+|---|---|---|---|---|---|
+| Q6 | 0.21 / 0.25 | 1.50 / 1.62 | 1.5 | 1 | 108 |
+| Q1 | 0.38 / 0.42 | 2.33 / 2.54 | 2.5 | 1 | 248 |
+| Q3 | 0.42 / 0.46 | 4.17 / 4.50 | 5.0 | 3 | 568 |
+
+Q6 has next to nothing to spare. `build/umbrette bench q6-plan data/sf1` repeats one plan only, and its branches are
+predicted better: 1.37 us for Q6, 2.24 for Q1 and 3.96 for Q3. The handwritten plans take 0.88, 1.42 and 3.00 us there.
+
+### Execution
+
+Median in ms, both plans taking turns in one process, with the result. SF1: 41 runs, SF10: 9 runs.
+
+| Query | Strategy | SF1, 1 worker, handwritten | data | SF1, 8 workers, handwritten | data | SF10, 1 worker, handwritten | data | SF10, 8 workers, handwritten | data |
+|---|---|---|---|---|---|---|---|---|---|
+| Q6 | A | 9.73 | 9.75 | 1.70 | 1.71 | | | | |
+| | C | 1.32 | 1.31 | 0.69 | 0.69 | 12.6 | 12.7 | 7.21 | 7.19 |
+| Q1 | A | 15.81 | 15.80 | 3.10 | 3.10 | | | | |
+| | C | 17.73 | 17.74 | 3.56 | 3.56 | 178.2 | 178.3 | 35.2 | 35.1 |
+| Q3 | A | 19.60 | 19.70 | 4.13 | 4.14 | | | | |
+| | C | 9.73 | 9.85 | 2.67 | 2.69 | 178.2 | 179.4 | 47.4 | 47.5 |
+
+The largest difference is 1.2%. The limit was 5%.
+
+### What M2 cost the handwritten plans
+
+The instructions of all 22 queries with all strategies are those of M0, apart from offsets. The medians of Q1, Q3, Q5, Q6, Q9,
+Q10, Q13, Q15, Q18 and Q21 at SF1 are between 1.8% faster and 3.5% slower than those of M0.
+
+### Correctness
+
+- All 772 parameter sets of the handwritten plans, 302 of those with computed layouts and 302 of those that are data give the
+  results of DuckDB 2.0.1, at SF1, at SF0.01 and at SF0.01 with prices of zero. At SF0.01 this was repeated with the
+  sanitizers.
+- 150 random plans, with every strategy, serial and parallel, give the results of an interpreter that follows the plan row by
+  row. They vary filters, projections, joins, keys, aggregates, order and limit.
+- The tests were tested: of 48 changes that break the planner or the output step, they find 45. Two make no
+  difference: expressions that are too deep are found twice, and the planner makes no schedule that the check would
+  refuse. The last one, tables that are not given back early, shows only in the memory: with `q3-plan` at SF1, that of the
+  customers goes after 11 ms of 25.
+
 ## M1, 2026-12-31
 
 The same machine as for M0. "Struct" is the handwritten plan and "layout" the one that computes its layouts, such as

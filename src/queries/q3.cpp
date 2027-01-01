@@ -237,4 +237,30 @@ struct Q3Layout : Q3 {
 
 Query q3Layout() { return makeQuery<Q3Layout>(); }
 
+namespace {
+struct Q3Plan : Q3 {
+  static constexpr std::string_view kName = "q3-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto customer = b.scan<Customer>();
+    const auto customers = b.hashBuild(b.filter(customer, {customer[Customer::mktsegment] == q.segment}), customer[Customer::custkey]);
+
+    const auto order = b.scan<Orders>();
+    const auto early = b.filter(order, {order[Orders::orderdate] < q.date});
+    const auto orders = b.hashBuild(b.hashProbe(early, customers, order[Orders::custkey]), order[Orders::orderkey]);
+
+    const auto lineitem = b.scan<Lineitem>();
+    const auto late = b.filter(lineitem, {lineitem[Lineitem::shipdate] > q.date});
+    const auto sales = b.groupJoin(late, orders, lineitem[Lineitem::orderkey]);
+
+    const auto kept = [&](plan::Value v) { return b.fromEntry(sales, b.computed(orders, v)); };
+    const auto orderkey = kept(order[Orders::orderkey]), orderdate = kept(order[Orders::orderdate]);
+    const auto revenue = b.sum(sales, lineitem[Lineitem::extendedprice] * (1.00_dec - lineitem[Lineitem::discount]));
+    const auto best = b.topK(sales, 10, {{.column = revenue, .descending = true}, {orderdate}, {orderkey}});
+    b.output(best, {orderkey, revenue, orderdate, kept(order[Orders::shippriority])});
+  }
+};
+} // namespace
+
+Query q3Plan() { return makePlanQuery<Q3Plan>(); }
+
 } // namespace umb

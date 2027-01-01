@@ -12,7 +12,7 @@ handwritten plan before adding a SQL front end.
 
 P0 establishes that dynamic plans can preserve the JIT's speed. P1 makes the engine usable on new
 schemas and SQL queries. P2 improves plan selection and reuse once the first SQL path works.
-M0 and M1 are done, the others are proposed. Check off each deliverable when its exit criteria are met.
+M0, M1 and M2 are done, the others are proposed. Check off each deliverable when its exit criteria are met.
 
 | Priority | Milestone | Depends on | Evidence of completion |
 |---|---|---|---|
@@ -114,21 +114,34 @@ Left for later milestones:
 
 ### M2 Dynamic physical plans
 
-- [ ] Represent physical operators and expressions in contiguous arrays with distinct node, expression
+- [x] Represent physical operators and expressions in contiguous arrays with distinct node, expression
   and column IDs. Use typed payloads for scan, filter, project, hash build and probe, scalar and dense
   aggregation, grouped updates to unique join entries, TopK and output. Derive AVG from SUM and COUNT
   for non-null inputs. Start with a C++ builder over the existing TPC-H schema.
-- [ ] Propagate required columns, freeze the relevant layouts and translate operators directly into
+- [x] Propagate required columns, freeze the relevant layouts and translate operators directly into
   pipeline SSA. Share repeated expressions such as Q1's discounted price. Keep temporary plan data,
   per-pipeline scratch and durable compiled metadata in separate storage.
-- [ ] Compile a dependency graph with setup, worker execution, merge, finalize and cleanup steps.
+- [x] Compile a dependency graph with setup, worker execution, merge, finalize and cleanup steps.
   Schedule ready pipelines in topological order using the existing worker pool within each step.
   Verify that each table is built before it is read and that shared updates have a safe write mode.
-- [ ] Return typed batches from a generic output step. Keep formatting at the CLI boundary.
+- [x] Return typed batches from a generic output step. Keep formatting at the CLI boundary.
 
 **Exit.** Build Q6, Q1 and Q3 as plan data without per-query compile or result callbacks. Change a
 projection, predicate and aggregate list at runtime. Reject a cyclic dependency and an invalid probe
 before publishing code. Meet the applicable [compilation targets](#compilation-targets).
+
+**Done.** `q6-plan`, `q1-plan` and `q3-plan` are data. They compile within the targets, to as many instructions as the
+handwritten plans, and run as fast. Random plans are compared with an interpreter. The results are in
+[docs/measurements.md](docs/measurements.md). Left for later milestones:
+
+- Pipelines run one after the other in topological order, each on all workers. Those that do not need each other could
+  overlap, and the schedule already says which. M4 brings the first plans that could gain from it, such as Q8.
+- The result consists of the rows of an aggregate or a group join, with or without TopK. HAVING, arithmetic on aggregates
+  and another join need the scans over entries and batches of M4; rows without an aggregate need an output buffer.
+- Strings can only be compared with a constant, and text not at all. Nothing is null but aggregates of no rows. Both belong
+  to M3. The schema is still that of TPC-H, as data made from the C++ types.
+- A plan has at most 1,024 nodes, expressions and columns each, 64 pipelines and 65,536 groups in an array.
+- Compiling Q6 takes as long as its target allows. What M3 adds to the verifier has to be paid for elsewhere.
 
 ### M3 Runtime schemas and typed expressions
 

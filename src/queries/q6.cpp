@@ -174,4 +174,20 @@ struct Q6Layout : Q6 {
 
 Query q6Layout() { return makeQuery<Q6Layout>(); }
 
+namespace {
+struct Q6Plan : Q6 {
+  static constexpr std::string_view kName = "q6-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto lineitem = b.scan<Lineitem>();
+    const auto shipdate = lineitem[Lineitem::shipdate], discount = lineitem[Lineitem::discount];
+    const auto rows = b.filter(lineitem, {shipdate >= q.from, shipdate < q.to, discount >= q.discountLo, discount <= q.discountHi,
+                                          lineitem[Lineitem::quantity] < q.quantity});
+    const auto total = b.aggregate(rows);
+    b.output(total, {b.sum(total, lineitem[Lineitem::extendedprice] * discount)});
+  }
+};
+} // namespace
+
+Query q6Plan() { return makePlanQuery<Q6Plan>(); }
+
 } // namespace umb

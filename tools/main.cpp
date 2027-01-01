@@ -259,6 +259,20 @@ std::vector<uint64_t> compileTimes(const Query& query, Compiler& compiler, const
   return times;
 }
 
+/// Makes a plan that is data again and again and returns the times in ns. They are part of those that compileTimes returns.
+std::vector<uint64_t> planTimes(const Query& query, int repeats) {
+  std::vector<uint64_t> times;
+  for (int i = 0; i < repeats; ++i) {
+    std::array<std::byte, 8192> buffer;
+    const uint64_t start = nowNs();
+    std::pmr::monotonic_buffer_resource memory(buffer.data(), buffer.size());
+    plan::Plan plan(&memory);
+    query.plan(plan, 0);
+    times.push_back(nowNs() - start);
+  }
+  return times;
+}
+
 /// `loading` is how long it took to map the columns and to check their values.
 void bench(const Query& query, const Tpch& tables, uint64_t loading, int repeats) {
   const FirstTimes first = firstTimes(query, tables); // before anything else warms up
@@ -269,6 +283,10 @@ void bench(const Query& query, const Tpch& tables, uint64_t loading, int repeats
 
   Compiler compiler;
   std::println("\ncompile with a warm context, 10000 runs (us)   P50     P99   pipelines   bytes");
+  if (query.plan) {
+    auto times = planTimes(query, 10'000);
+    std::println("  {:42} {:5.2f}   {:5.2f}", "of this, make the plan", percentile(times, .5) / 1e3, percentile(times, .99) / 1e3);
+  }
   for (Strategy s : kStrategies) {
     auto times = compileTimes(query, compiler, tables, s, 10'000);
     size_t pipelines = 0, bytes = 0;
@@ -430,7 +448,8 @@ int usage() {
                        "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
                        "       umbrette tpch <dir> [runs]             measure all queries\n"
                        "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows\n"
-                       "q1-layout, q3-layout and q6-layout are the same plans with layouts that are computed instead of C++ structs");
+                       "q1-layout, q3-layout and q6-layout are the same plans with layouts that are computed instead of C++ structs,\n"
+                       "q1-plan, q3-plan and q6-plan the same as data");
   return 2;
 }
 
@@ -465,7 +484,7 @@ int main(int argc, char** argv) try {
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
-  for (const auto queries : {tpchQueries(), layoutQueries()})
+  for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()})
     for (const Query& query : queries)
       if (query.name == args[1]) return command(args[0], query, args);
   return usage();

@@ -23,6 +23,7 @@ FetchContent_Declare(asmjit
 FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
+  src/umb/compiled_plan.cpp
   src/umb/dense_table.cpp
   src/umb/hash_table.cpp
   src/umb/ir.cpp
@@ -30,8 +31,11 @@ add_library(umb STATIC
   src/umb/like.cpp
   src/umb/lower_a64.cpp
   src/umb/memory.cpp
+  src/umb/plan.cpp
+  src/umb/result.cpp
   src/umb/run.cpp
   src/umb/table.cpp
+  src/umb/type.cpp
   src/umb/vector_filter.cpp
   src/umb/worker_pool.cpp
   src/queries/program.cpp
@@ -71,6 +75,6 @@ add_executable(umbrette tools/main.cpp)
 target_link_libraries(umbrette PRIVATE umb)
 
 enable_testing()
-add_executable(umb_tests tests/tests.cpp)
+add_executable(umb_tests tests/tests.cpp tests/plan_tests.cpp)
 target_link_libraries(umb_tests PRIVATE umb)
 add_test(NAME unit COMMAND umb_tests)

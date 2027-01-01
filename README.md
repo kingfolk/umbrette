@@ -7,7 +7,8 @@ small SSA expression IR, and the IR becomes AArch64 machine code in about a micr
 LLVM, no MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
 
 Status: all 22 queries of TPC-H, on one or several cores, with four ways to lower a filter from the same
-plan and IR.
+plan and IR. Q1, Q3 and Q6 also exist as [plans that are data](#plans-that-are-data), which a program can put together
+while it runs.
 
 | Strategy | Lowering | Q6 | Q1 | Q3 |
 |---|---|---|---|---|
@@ -262,6 +263,49 @@ and computing them takes 0.1 to 0.3 us for each query.
 - **Aggregates have five steps**: initialize, update, merge, finalize and destroy. Update is generated code, the
   others are C++. An execution that ends early still destroys what it has made.
 
+## Plans that are data
+
+The plans above are C++ code: a new query needs a C++ compiler. `plan::Plan` is the same as data, a handful of arrays with
+nodes, expressions and columns that refer to each other by number. Whoever fills them decides at run time what to
+filter, join and add up. There is a builder for it:
+
+```cpp
+plan::Plan plan;
+plan::Builder b(plan);
+const auto order = b.scan<Orders>();
+const auto orders = b.hashBuild(b.filter(order, {order[Orders::orderdate] < date(1995, 3, 15)}), order[Orders::orderkey]);
+
+const auto lineitem = b.scan<Lineitem>();
+const auto sales = b.groupJoin(lineitem, orders, lineitem[Lineitem::orderkey]);
+const auto revenue = b.sum(sales, lineitem[Lineitem::extendedprice] * (1.00_dec - lineitem[Lineitem::discount]));
+const auto orderdate = b.fromEntry(sales, b.computed(orders, order[Orders::orderdate]));
+b.output(b.topK(sales, 10, {{.column = revenue, .descending = true}}), {orderdate, revenue});
+
+const plan::CompiledPlan compiled(compiler, plan, tableData(tables), Strategy::VectorFilter);
+const Result result = compiled.run(pool); // columns with types, in batches
+```
+
+`q1-plan`, `q3-plan` and `q6-plan` are written like this. They have no state struct, no code of their own that is called while
+compiling, and none that makes the result. Their machine code has as many instructions as that of the handwritten plans,
+and for Q6 it is the same, byte for byte.
+
+- **Only what is needed.** A column that nobody uses is neither read nor stored nor computed. Equal expressions are one
+  expression, and an average shares the sum and the count of its group.
+- **Pipelines come from the plan.** A hash build, an aggregate and a group join end one. The compiler sorts them by what
+  they need and then checks the schedule by itself: every table is filled before it is used, nobody reads one that
+  changes, and nobody needs one that was given back. They run one after the other, each on all workers.
+- **Plans can be wrong.** Cycles, keys of another table, columns that are not available where they are used and types that
+  do not fit are `ir::CompileError`s that name the node, before there is any code.
+- **Nothing refers to the plan.** It can go as soon as it is compiled. What only the compiler needs lies on the stack.
+- **Formatting comes last.** The result has batches of raw values and the type of each column; the command line prints
+  them.
+
+Compiling takes 1.5 us for Q6, 2.3 for Q1 and 4.2 for Q3, which is 0.5 to 1 us more than for the handwritten plans. Putting
+the plan together adds 0.2 to 0.4 us.
+
+What is not there yet: conditions and arithmetic on results (`HAVING`), results without an aggregate, text, strings other
+than in a comparison with a constant, and group keys with more than 65,536 combinations.
+
 ## The other queries
 
 Each query is one file in `src/queries/`: its pipelines, a few lines of C++ that sort and print the result, its
@@ -301,6 +345,10 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/codegen.h` | typed plan API (`Scan`, `Val`, `Pred`, `Place`, `Ref`), `Compiler`, `Pipeline` |
 | `src/umb/layout.*` | layouts computed for a query, and the state that one execution owns |
 | `src/umb/layout_scan.h` | the plan API for them |
+| `src/umb/type.*` | the types and the schema of TPC-H once more, as data |
+| `src/umb/plan.*` | plans that are data, and their builder |
+| `src/umb/compiled_plan.*` | checks such a plan, turns it into pipelines and runs them |
+| `src/umb/result.*` | the output step: finds the rows of the result, sorts them and makes typed batches |
 | `src/umb/aggregate.h` | what the runtime does with aggregates: initialize, merge, destroy |
 | `src/umb/ir.h` | the IR; value ranges drive folding and decide which sums need overflow checks. Lays out the frame |
 | `src/umb/lower_a64.cpp` | IR to AArch64: fixed registers for columns and sums, a small pool for the rest |
@@ -314,5 +362,5 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
 | `src/queries/program.h` | a query as a sequence of pipelines, and the list of all queries |
 | `src/queries/tiny.*` | a database with 17 lineitems in which every query finds something |
-| `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6, which also have a plan with computed layouts |
+| `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6, which also have a plan with computed layouts and one that is data |
 | `tools/main.cpp` | the command line |

@@ -184,15 +184,17 @@ inline std::string toString(Date d) {
                      static_cast<unsigned>(ymd.day()));
 }
 
-template <unsigned Scale>
-std::string toString(Dec<Scale> v) {
-  std::string s = std::to_string(v.raw);
-  if constexpr (Scale > 0) {
-    if (s.size() <= Scale) s.insert(0, Scale + 1 - s.size(), '0');
-    s.insert(s.size() - Scale, ".");
+/// raw / 10^scale
+inline std::string toString(uint64_t raw, unsigned scale) {
+  std::string s = std::to_string(raw);
+  if (scale > 0) {
+    if (s.size() <= scale) s.insert(0, scale + 1 - s.size(), '0');
+    s.insert(s.size() - scale, ".");
   }
   return s;
 }
+template <unsigned Scale>
+std::string toString(Dec<Scale> v) { return toString(v.raw, Scale); }
 
 /// A decimal that can be negative: raw / 10^Scale.
 template <unsigned Scale>

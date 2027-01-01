@@ -1,4 +1,4 @@
-// Unit and differential tests. No framework: CHECK counts failures, main reports them.
+// Unit and differential tests. Those for plans that are data are in plan_tests.cpp.
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -7,12 +7,12 @@
 #include <optional>
 #include <print>
 #include <random>
-#include <source_location>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "check.h"
 #include "queries/common.h"
 #include "queries/q1.h"
 #include "queries/q3.h"
@@ -23,23 +23,6 @@
 using namespace umb;
 
 namespace {
-
-int failures = 0;
-void check(bool ok, const std::string& what, std::source_location at = std::source_location::current()) {
-  if (ok) return;
-  ++failures;
-  std::println(stderr, "{}:{}: FAILED {}", at.file_name(), at.line(), what);
-}
-
-template <class E, class F>
-void checkThrows(F&& f, const std::string& what, std::source_location at = std::source_location::current()) {
-  try {
-    f();
-  } catch (const E&) {
-    return;
-  }
-  check(false, what + " did not throw", at);
-}
 
 // ---- What the type system must reject -------------------------------------------------------------
 
@@ -1804,7 +1787,7 @@ void testTinyTpch(Strategy strategy, WorkerPool& pool) {
   Compiler compiler;
   for (const auto& [prices, results] : {std::pair{TinyTpch::Prices::Usual, &want}, {TinyTpch::Prices::Zero, &wantFree}}) {
     const TinyTpch tiny(prices);
-    for (const auto queries : {tpchQueries(), layoutQueries()}) {
+    for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()}) {
       for (const Query& query : queries) {
         const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
         for (WorkerPool* p : {&WorkerPool::serial(), &pool})
@@ -2250,6 +2233,7 @@ int main() {
   testMissingColumns();
   testLayout();
   WorkerPool pool(6);
+  testPlans(pool);
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "umb/codegen.h"
+#include "umb/compiled_plan.h"
 #include "umb/layout_scan.h"
 
 namespace umb {
@@ -49,6 +50,8 @@ struct Tpch {
   TableView<Orders> orders;
   TableView<Lineitem> lineitem;
 };
+/// The same for plans that are data. Refers to `tables`.
+std::array<TableData, kTables.size()> tableData(const Tpch& tables);
 
 /// The tables in `<dir>`. Those without a requested column stay empty.
 class TpchFiles {
@@ -68,6 +71,8 @@ private:
 };
 
 using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
+/// Averages have six digits behind the point.
+Lines printResult(const Result& result, WorkerPool& pool);
 
 /// The steps of a query. They are compiled when they are added and run in the same order.
 template <class State>
@@ -183,6 +188,8 @@ struct Query {
   /// An independent C++ version, or null.
   Lines (*reference)(const Tpch&, size_t parameterSet) = nullptr;
   std::span<const Baseline> baselines = {};
+  /// Makes the plan, if it is data. `compile` begins with that.
+  void (*plan)(plan::Plan& plan, size_t parameterSet) = nullptr;
 };
 
 /// Q has kName, kColumns, Params, State, parameterSets(), plan(program, tables, params),
@@ -219,14 +226,45 @@ Query makeQuery() {
   return query;
 }
 
+/// The same for a plan that is data: Q has plan(builder, params) in place of State, plan and result.
+template <class Q>
+Query makePlanQuery() {
+  static const std::vector<typename Q::Params> kSets = Q::parameterSets();
+  class Compiled final : public CompiledQuery {
+  public:
+    Compiled(Compiler& compiler, const plan::Plan& plan, const Tpch& tables, Strategy strategy)
+        : plan_(compiler, plan, tableData(tables), strategy) {}
+    Lines run(WorkerPool& pool) const override { return printResult(plan_.run(pool), pool); }
+
+  private:
+    plan::CompiledPlan plan_;
+  };
+  Query query{Q::kName, Q::kColumns, kSets.size(),
+              [](Compiler& compiler, const Tpch& tables, Strategy strategy, size_t set) -> std::unique_ptr<CompiledQuery> {
+                std::array<std::byte, 8192> buffer;
+                std::pmr::monotonic_buffer_resource memory(buffer.data(), buffer.size());
+                plan::Plan plan(&memory);
+                Q::plan(plan::Builder(plan), kSets.at(set));
+                return std::make_unique<Compiled>(compiler, plan, tables, strategy);
+              },
+              [](size_t set) { return Q::sql(kSets.at(set)); }};
+  query.plan = [](plan::Plan& plan, size_t set) { Q::plan(plan::Builder(plan), kSets.at(set)); };
+  query.reference = [](const Tpch& t, size_t set) { return Q::reference(t, kSets.at(set)); };
+  query.baselines = Q::kBaselines;
+  return query;
+}
+
 /// All 22, in their order.
 std::span<const Query> tpchQueries();
 /// Plans that compute their layouts, for queries that are also among the 22.
 std::span<const Query> layoutQueries();
+/// Plans that are data, for the same queries.
+std::span<const Query> planQueries();
 
 // Defined next to each query.
 Query q1(), q2(), q3(), q4(), q5(), q6(), q7(), q8(), q9(), q10(), q11(), q12(), q13(), q14(), q15(), q16(), q17(), q18(), q19(),
     q20(), q21(), q22();
 Query q1Layout(), q3Layout(), q6Layout();
+Query q1Plan(), q3Plan(), q6Plan();
 
 } // namespace umb

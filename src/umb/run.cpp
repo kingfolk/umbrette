@@ -161,30 +161,69 @@ private:
   const Memory memory_;
 };
 
-} // namespace
-
-Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool) {
-  const auto tables = std::span(code.tables).first(code.tableCount);
-  const auto hashTable = [&](const ir::Table& t) -> HashTableBase& { return *reinterpret_cast<HashTableBase*>(state + t.stateOffset); };
-  const auto denseTable = [&](const ir::Table& t) -> DenseTableBase& { return *reinterpret_cast<DenseTableBase*>(state + t.stateOffset); };
-  const auto sumBound = [&](const ir::Table& t) -> uint64_t& { return t.dense ? denseTable(t).sumBound : hashTable(t).sumBound; };
-  const auto fills = [](const ir::Table& t) { return t.entryBytes && !t.dense; };
-  const auto access = [](std::byte* frame, const ir::Table& t) -> HashTableAccess& {
-    return *reinterpret_cast<HashTableAccess*>(frame + t.frameOffset);
-  };
-  for (const ir::Table& t : tables) {
-    if (sumBound(t) > t.room) throw std::logic_error("sums in a table may be larger than the pipeline was compiled for");
-    if (t.dense) {
-      if (!denseTable(t).access.entries) throw std::logic_error("a dense table has to be reserved before it is used");
-    } else if (t.entryBytes) {
-      hashTable(t).reserve(rows, t.entryBytes, pool.size());
-    } else if (!hashTable(t).access.directory) {
-      throw std::logic_error("lookup in a hash table that is not built yet");
+/// One pipeline at work. Its steps have to come in this order, and after one that returns Overflow there is no next.
+/// What it has allocated goes with it, however far it got.
+class PipelineRun {
+public:
+  /// Setup: makes room in the tables that the pipeline fills and checks those that it uses.
+  PipelineRun(const PipelineCode& code, uint64_t rows, std::byte* state, WorkerPool& pool)
+      : code_(code), state_(state), pool_(pool), frames_(code, pool.size()) {
+    for (const ir::Table& t : tables()) {
+      if (sumBound(t) > t.room) throw std::logic_error("sums in a table may be larger than the pipeline was compiled for");
+      if (t.dense) {
+        if (!denseTable(t).access.entries) throw std::logic_error("a dense table has to be reserved before it is used");
+      } else if (t.entryBytes) {
+        hashTable(t).reserve(rows, t.entryBytes, pool.size());
+      } else if (!hashTable(t).access.directory) {
+        throw std::logic_error("lookup in a hash table that is not built yet");
+      }
+    }
+    for (size_t i = 0; i < ownSums().size(); ++i) {
+      const ir::OwnSum& sum = code.ownSums[i];
+      ownSums()[i].emplace(sum, reinterpret_cast<const DenseTableBase*>(state + sum.stateOffset)->access, pool.size());
     }
   }
-  Frames frames(code, pool.size());
-  const auto bind = [&](unsigned worker, std::byte* frame) {
-    for (const ir::Table& t : tables) {
+
+  /// All workers run the generated code.
+  Status work(const void* const* columns, uint64_t rows) {
+    for (const ir::Table& t : tables()) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
+    constexpr uint64_t kGrain = 8 * kVectorRows;
+    std::atomic<bool> overflow = false;
+    pool_.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
+      if (overflow.load(std::memory_order_relaxed)) return;
+      std::array<void*, PipelineCode::kMaxOwnSums> own;
+      std::ranges::transform(ownSums(), own.begin(), [&](auto& arrays) { return arrays->of(worker); });
+      std::byte* const frame = frames_.of(worker, [&](std::byte* f) { bind(worker, f); });
+      if (scan(code_, columns, begin, end, frame, own.data()) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
+      for (const ir::Table& t : tables())
+        if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);
+    });
+    return overflow.load(std::memory_order_relaxed) ? Status::Overflow : Status::Ok;
+  }
+
+  /// Adds what each worker has to the state.
+  Status merge() {
+    bool fits = frames_.mergeInto(state_);
+    for (const auto& arrays : ownSums()) fits &= arrays->addUp(pool_);
+    return fits ? Status::Ok : Status::Overflow;
+  }
+
+  /// Makes the filled tables ready for lookups.
+  void finalize() {
+    for (const ir::Table& t : tables())
+      if (fills(t)) hashTable(t).build(pool_);
+  }
+
+private:
+  std::span<const ir::Table> tables() const { return std::span(code_.tables).first(code_.tableCount); }
+  std::span<std::optional<OwnArrays>> ownSums() { return std::span(owned_).first(code_.ownSumCount); }
+  HashTableBase& hashTable(const ir::Table& t) const { return *reinterpret_cast<HashTableBase*>(state_ + t.stateOffset); }
+  DenseTableBase& denseTable(const ir::Table& t) const { return *reinterpret_cast<DenseTableBase*>(state_ + t.stateOffset); }
+  uint64_t& sumBound(const ir::Table& t) const { return t.dense ? denseTable(t).sumBound : hashTable(t).sumBound; }
+  static bool fills(const ir::Table& t) { return t.entryBytes && !t.dense; }
+  static HashTableAccess& access(std::byte* frame, const ir::Table& t) { return *reinterpret_cast<HashTableAccess*>(frame + t.frameOffset); }
+  void bind(unsigned worker, std::byte* frame) const {
+    for (const ir::Table& t : tables()) {
       if (t.dense) {
         *reinterpret_cast<DenseAccess*>(frame + t.frameOffset) = denseTable(t).access;
         continue;
@@ -192,34 +231,22 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
       access(frame, t) = hashTable(t).access;
       if (fills(t)) access(frame, t).cursor = hashTable(t).runs[worker].begin;
     }
-  };
-
-  std::array<std::optional<OwnArrays>, PipelineCode::kMaxOwnSums> owned;
-  const auto ownSums = std::span(owned).first(code.ownSumCount);
-  for (size_t i = 0; i < ownSums.size(); ++i) {
-    const ir::OwnSum& sum = code.ownSums[i];
-    ownSums[i].emplace(sum, reinterpret_cast<const DenseTableBase*>(state + sum.stateOffset)->access, pool.size());
   }
 
-  for (const ir::Table& t : tables) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
-  constexpr uint64_t kGrain = 8 * kVectorRows;
-  std::atomic<bool> overflow = false;
-  pool.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
-    if (overflow.load(std::memory_order_relaxed)) return;
-    std::array<void*, PipelineCode::kMaxOwnSums> own;
-    std::ranges::transform(ownSums, own.begin(), [&](auto& arrays) { return arrays->of(worker); });
-    std::byte* const frame = frames.of(worker, [&](std::byte* f) { bind(worker, f); });
-    if (scan(code, columns, begin, end, frame, own.data()) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
-    for (const ir::Table& t : tables)
-      if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);
-  });
-  if (overflow.load(std::memory_order_relaxed)) return Status::Overflow;
+  const PipelineCode& code_;
+  std::byte* const state_;
+  WorkerPool& pool_;
+  Frames frames_;
+  std::array<std::optional<OwnArrays>, PipelineCode::kMaxOwnSums> owned_;
+};
 
-  bool fits = frames.mergeInto(state);
-  for (const auto& arrays : ownSums) fits &= arrays->addUp(pool);
-  if (!fits) return Status::Overflow;
-  for (const ir::Table& t : tables)
-    if (fills(t)) hashTable(t).build(pool);
+} // namespace
+
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool) {
+  PipelineRun run(code, rows, state, pool);
+  if (const Status s = run.work(columns, rows); s != Status::Ok) return s;
+  if (const Status s = run.merge(); s != Status::Ok) return s;
+  run.finalize();
   return Status::Ok;
 }
 

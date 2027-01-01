@@ -35,6 +35,10 @@ struct Range {
   bool isEmpty() const { return lo > hi; }
   bool operator==(const Range&) const = default;
 };
+/// The range of a result. These throw if it might not fit 64 bits or be negative.
+Range sumOf(Range x, Range y);
+Range differenceOf(Range x, Range y);
+Range productOf(Range x, Range y);
 
 enum class Op : uint8_t {
   Const,   // value is range.lo
@@ -139,7 +143,10 @@ public:
   /// `maxRows` bounds how many rows one state will ever see, over all morsels.
   Function(std::pmr::memory_resource* arena, uint64_t maxRows)
       : maxRows_(maxRows), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena), ownSums_(arena),
-        arrays_(arena), merges_(arena), mapBytes_(arena) {}
+        arrays_(arena), merges_(arena), mapBytes_(arena) {
+    insts_.reserve(32); // enough for most pipelines
+    ranges_.reserve(32);
+  }
 
   ValueId constant(uint64_t v);
   ValueId load(uint32_t column, uint8_t bytes, Range range, uint32_t offset = 0);

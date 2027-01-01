@@ -12,7 +12,7 @@ namespace umb {
 
 using ir::CompileError;
 
-Layout::Layout() {
+Layout::Layout(std::pmr::memory_resource* memory) : fields_(memory) {
   static std::atomic<uint64_t> last = 0;
   number_ = last.fetch_add(1, std::memory_order_relaxed) + 1;
   fields_.reserve(8);

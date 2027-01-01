@@ -26,6 +26,7 @@ add_library(umb STATIC
   src/umb/dense_table.cpp
   src/umb/hash_table.cpp
   src/umb/ir.cpp
+  src/umb/layout.cpp
   src/umb/like.cpp
   src/umb/lower_a64.cpp
   src/umb/memory.cpp

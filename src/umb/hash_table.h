@@ -12,6 +12,7 @@
 //
 // A directory slot holds the address of a chain's first entry in its upper 48 bits and a small Bloom
 // filter over the chain in its lower 16. Most probes that find nothing stop there.
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -105,6 +106,17 @@ public:
     while (entry && keyOf(*entry) != key) entry = reinterpret_cast<const EntryHeader*>(entry->next);
     return entry;
   }
+  /// Calls f(first, last) for ranges of memory that together hold the entries at positions [from, to).
+  template <class F>
+  void forEachRange(uint64_t from, uint64_t to, F&& f) const {
+    for (const Run& run : runs) {
+      const uint64_t count = run.bytes() / stride;
+      const std::byte* const begin = run.begin;
+      if (from < count && from < to) f(begin + from * stride, begin + std::min(to, count) * stride);
+      from -= std::min(from, count);
+      to -= std::min(to, count);
+    }
+  }
   uint64_t keyOf(const EntryHeader& entry) const {
     const auto* p = reinterpret_cast<const std::byte*>(&entry) + offsetof(EntryHeader, key);
     uint64_t key = 0;
@@ -122,7 +134,7 @@ public:
   };
 
   // All data is public: that keeps the layout standard. The access comes first, where generated code looks.
-  HashTableAccess access; // without a cursor; every worker has its own copy in its state
+  HashTableAccess access; // without a cursor; every worker has its own copy in its frame
   std::vector<Run> runs;
   std::byte* memory = nullptr;
   uint64_t reservedBytes = 0, slots = 0;
@@ -163,12 +175,9 @@ public:
   /// Calls f(entries) for spans that together hold the entries at positions [from, to).
   template <class F>
   void forEachSpan(uint64_t from, uint64_t to, F&& f) const {
-    for (const Run& run : runs) {
-      const uint64_t count = run.bytes() / sizeof(Entry);
-      if (from < count && from < to) f(std::span(reinterpret_cast<const Entry*>(run.begin), count).subspan(from, std::min(to, count) - from));
-      from -= std::min(from, count);
-      to -= std::min(to, count);
-    }
+    forEachRange(from, to, [&](const std::byte* first, const std::byte* last) {
+      f(std::span(reinterpret_cast<const Entry*>(first), reinterpret_cast<const Entry*>(last)));
+    });
   }
   Entry* find(uint64_t key) { return const_cast<Entry*>(reinterpret_cast<const Entry*>(HashTableBase::find(key))); }
   /// Appends an entry from C++.

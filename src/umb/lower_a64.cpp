@@ -2,7 +2,7 @@
 //
 // Register plan. Generated code is a leaf function.
 //   x0       morsel, then scratch once its fields are loaded
-//   x1       state
+//   x1       frame
 //   x2, x3   current row, end row; positions in the selection vector if there is one
 //   x4-x11   fixed for the whole loop: column addresses, accumulators, array addresses, constants
 //   x12-x17  temporaries, each freed at the last use of its value
@@ -148,11 +148,11 @@ private:
   static a64::Mem cursorField(const Inst& insert) {
     return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableAccess, cursor)));
   }
-  static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kState; }
+  static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kFrame; }
   /// Whether other workers may add to the same field, if the worker has no array for it. A new entry belongs to
   /// the worker that inserts it, but one that a lookup finds is shared.
   bool isShared(const Inst& i) const {
-    return isAccumulator(i) && i.b != ir::kState && (fn_[{i.b}].op == Op::Lookup || fn_[{i.b}].op == Op::At);
+    return isAccumulator(i) && i.b != ir::kFrame && (fn_[{i.b}].op == Op::Lookup || fn_[{i.b}].op == Op::At);
   }
   bool selects() const { return !filters_.empty() || fn_.text(); }
 
@@ -223,14 +223,14 @@ private:
         s.fixed = allocFixed();
         s.extra = allocFixed();
         static_assert(offsetof(HashTableAccess, shift) == offsetof(HashTableAccess, directory) + 8);
-        a_.ldp(x(s.fixed), x(s.extra), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(HashTableAccess, directory))));
+        a_.ldp(x(s.fixed), x(s.extra), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(HashTableAccess, directory))));
       }
       if (!s.usesLeft) continue;
       switch (inst.op) {
       case Op::At:
         if (inst.bytes) break;
         s.fixed = allocFixed();
-        a_.ldr(x(s.fixed), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
+        a_.ldr(x(s.fixed), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
       case Op::Map: {
         mapsUsed_ = true;
@@ -264,7 +264,7 @@ private:
         s.fixed = allocFixed();
         const auto offset = static_cast<int64_t>(static_cast<int32_t>(inst.b));
         a_.mov(x(s.fixed), offset);
-        a_.add(x(s.fixed), x(s.fixed), state_);
+        a_.add(x(s.fixed), x(s.fixed), frame_);
         break;
       }
       default: break;
@@ -458,7 +458,7 @@ private:
   void emitAt(const Inst& i, Slot& s) {
     const uint8_t key = get({i.a});
     const uint8_t t = allocTemp();
-    a_.ldr(x(t), a64::ptr(state_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
+    a_.ldr(x(t), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(DenseAccess, count))));
     a_.cmp(x(key), x(t));
     a_.b_hs(nextRow_);
     if (s.usesLeft) {
@@ -682,7 +682,7 @@ private:
 
   void accumulate(const Inst& i, const Gp& acc) {
     if (i.op == Op::Count) {
-      // The register of a field of the state starts at zero, so a count fits. `flush` checks the field.
+      // The register of a field of the frame starts at zero, so a count fits. `flush` checks the field.
       const bool checked = i.checked && !inRegister(i);
       if (mask_ == kNone) {
         add(acc, acc, 1, checked);
@@ -727,7 +727,7 @@ private:
       // The byte is zero again, and t holds what has to be added to the entry instead.
       const Inst& at = fn_[{i.b}];
       const uint8_t entries = allocTemp(), field = allocTemp();
-      a_.ldr(x(entries), a64::ptr(state_, static_cast<int32_t>(at.b + offsetof(DenseAccess, entries))));
+      a_.ldr(x(entries), a64::ptr(frame_, static_cast<int32_t>(at.b + offsetof(DenseAccess, entries))));
       entryAddress(x(field), x(entries), x(key), at.offset);
       a_.add(x(field), x(field), unsigned{i.offset});
       addAtomic(x(field), x(t), i.checked);
@@ -775,7 +775,7 @@ private:
   }
 
   void flush(const Inst& i, const Gp& acc) {
-    const auto field = a64::ptr(state_, unsigned{i.offset});
+    const auto field = a64::ptr(frame_, unsigned{i.offset});
     a_.ldr(morsel_, field);
     add(morsel_, morsel_, acc, i.checked);
     a_.str(morsel_, field);
@@ -812,7 +812,7 @@ private:
   a64::Assembler& a_;
   std::pmr::vector<Slot> slots_;
   std::pmr::vector<ColumnFilter> filters_;
-  const Gp morsel_ = a64::x0, state_ = a64::x1, cursor_ = a64::x2, end_ = a64::x3;
+  const Gp morsel_ = a64::x0, frame_ = a64::x1, cursor_ = a64::x2, end_ = a64::x3;
   Gp row_ = cursor_; // VectorFilter: a temporary with the selected row
   const asmjit::Label nextRow_ = a_.new_label();
   asmjit::Label overflow_;
@@ -865,6 +865,10 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   if (fn.ownSums().size() > PipelineCode::kMaxOwnSums) throw CompileError("pipeline has too many sums of its own");
   result.ownSumCount = static_cast<uint32_t>(fn.ownSums().size());
   std::ranges::copy(fn.ownSums(), result.ownSums.begin());
+  if (fn.merges().size() > PipelineCode::kMaxMerges) throw CompileError("aggregates of the pipeline are too scattered");
+  result.mergeCount = static_cast<uint32_t>(fn.merges().size());
+  std::ranges::copy(fn.merges(), result.merges.begin());
+  result.frameBytes = fn.frameBytes();
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
   if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
     throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));

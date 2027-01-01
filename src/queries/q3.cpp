@@ -44,29 +44,33 @@ void offer(Q3Result& top, const Q3Row& row) {
     top.pop_back();
   }
 }
-} // namespace
 
-Q3Result topQ3(const Q3State& state, WorkerPool& pool) {
+/// The best rows of a table with `entries` entries. f(top, from, to) has to offer those at positions [from, to).
+template <class F>
+Q3Result topOf(uint64_t entries, WorkerPool& pool, F&& f) {
   struct alignas(kCacheLine) Local {
     Q3Result top;
   };
   std::vector<Local> locals(pool.size());
   constexpr uint64_t kGrain = 4096;
-  pool.parallelFor(state.orders.size(), kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
-    Q3Result& top = locals[worker].top;
-    state.orders.forEachSpan(begin, end, [&](std::span<const OrderEntry> orders) {
-      for (const OrderEntry& e : orders) {
-        if (!e.rows.raw) continue;
-        if (top.size() == kLimit && e.revenue < top.front().revenue) continue; // almost every order
-        offer(top, {{e.header.key}, e.revenue, e.orderdate.value(), e.shippriority.value()});
-      }
-    });
-  });
+  pool.parallelFor(entries, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) { f(locals[worker].top, begin, end); });
   Q3Result top;
   for (const Local& local : locals)
     for (const Q3Row& row : local.top) offer(top, row);
   std::ranges::sort_heap(top, ranksBefore);
   return top;
+}
+/// Almost no order does.
+bool mayRank(const Q3Result& top, Dec<4> revenue) { return top.size() < kLimit || revenue >= top.front().revenue; }
+} // namespace
+
+Q3Result topQ3(const Q3State& state, WorkerPool& pool) {
+  return topOf(state.orders.size(), pool, [&](Q3Result& top, uint64_t from, uint64_t to) {
+    state.orders.forEachSpan(from, to, [&](std::span<const OrderEntry> orders) {
+      for (const OrderEntry& e : orders)
+        if (e.rows.raw && mayRank(top, e.revenue)) offer(top, {{e.header.key}, e.revenue, e.orderdate.value(), e.shippriority.value()});
+    });
+  });
 }
 
 Q3Result q3Reference(const Tpch& t, const Q3Params& q) {
@@ -177,5 +181,60 @@ GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderd
 } // namespace
 
 Query q3() { return makeQuery<Q3>(); }
+
+namespace {
+struct Q3Layout : Q3 {
+  static constexpr std::string_view kName = "q3-layout";
+  using State = QueryState;
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) {
+    const auto customers = p.slots().hashTable(HashEntryLayout<Key<Customer>>());
+    HashEntryLayout<Key<Orders>> order;
+    const auto orderkey = order.key;
+    const auto orderdate = order.field<Date, uint16_t>();
+    const auto shippriority = order.field<Dec<0>, uint8_t>();
+    const auto revenue = order.aggregate<Sum<Dec<4>>>();
+    const auto rows = order.aggregate<CountRows>();
+    const auto orders = p.slots().hashTable(std::move(order));
+
+    p.scan(t.customer, [&](auto s) {
+      s.filter(s[Customer::mktsegment] == q.segment);
+      s.insert(customers, s[Customer::custkey]);
+    });
+    p.scan(t.orders, [&](auto s) {
+      const auto date = s[Orders::orderdate];
+      s.filter(date < q.date);
+      s.lookup(customers, s[Orders::custkey]);
+      const auto entry = s.insert(orders, s[Orders::orderkey]);
+      entry.set(orderdate, date);
+      entry.set(shippriority, s[Orders::shippriority]);
+    });
+    p.scan(t.lineitem, [&](auto s) {
+      s.filter(s[Lineitem::shipdate] > q.date);
+      const auto entry = s.update(orders, s[Lineitem::orderkey]);
+      entry[revenue] += s[Lineitem::extendedprice] * (1.00_dec - s[Lineitem::discount]);
+      ++entry[rows];
+    });
+
+    p.output([=](const State& state, WorkerPool& pool) {
+      const HashTableBase& table = state[orders];
+      const Layout& layout = state.layout()[orders].entry;
+      const auto key = layout.reader(orderkey);
+      const auto date = layout.reader(orderdate);
+      const auto priority = layout.reader(shippriority);
+      const auto sum = layout.reader(revenue);
+      const auto count = layout.reader(rows);
+      const uint32_t stride = layout.stride();
+      return lines(topOf(table.size(), pool, [&](Q3Result& top, uint64_t from, uint64_t to) {
+        table.forEachRange(from, to, [&](const std::byte* e, const std::byte* last) {
+          for (; e != last; e += stride)
+            if (count(e).raw && mayRank(top, sum(e))) offer(top, {key(e), sum(e), date(e), priority(e)});
+        });
+      }));
+    });
+  }
+};
+} // namespace
+
+Query q3Layout() { return makeQuery<Q3Layout>(); }
 
 } // namespace umb

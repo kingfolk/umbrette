@@ -429,7 +429,8 @@ int usage() {
                        "                                              the compiler, compile, execute (see scripts/bench_cold.py)\n"
                        "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
                        "       umbrette tpch <dir> [runs]             measure all queries\n"
-                       "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows");
+                       "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows\n"
+                       "q1-layout, q3-layout and q6-layout are the same plans with layouts that are computed instead of C++ structs");
   return 2;
 }
 
@@ -464,8 +465,9 @@ int main(int argc, char** argv) try {
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
-  for (const Query& query : tpchQueries())
-    if (query.name == args[1]) return command(args[0], query, args);
+  for (const auto queries : {tpchQueries(), layoutQueries()})
+    for (const Query& query : queries)
+      if (query.name == args[1]) return command(args[0], query, args);
   return usage();
 } catch (const std::exception& e) {
   std::println(stderr, "umbrette: {}", e.what());

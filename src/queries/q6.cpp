@@ -153,4 +153,25 @@ WHERE l_shipdate >= DATE '{}' AND l_shipdate < DATE '{}' AND l_discount BETWEEN 
 
 Query q6() { return makeQuery<Q6>(); }
 
+namespace {
+struct Q6Layout : Q6 {
+  static constexpr std::string_view kName = "q6-layout";
+  using State = QueryState;
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) {
+    const auto revenue = p.slots().aggregate<Sum<Dec<4>>>();
+    const auto rows = p.slots().aggregate<CountRows>();
+    p.scan(t.lineitem, [&](auto s) {
+      const auto shipdate = s[Lineitem::shipdate];
+      const auto discount = s[Lineitem::discount];
+      s.filter(shipdate >= q.from, shipdate < q.to, between(discount, q.discountLo, q.discountHi), s[Lineitem::quantity] < q.quantity);
+      s[revenue] += s[Lineitem::extendedprice] * discount;
+      ++s[rows];
+    });
+    p.output([=](const State& state, WorkerPool&) { return Lines{state[rows].raw ? toString(state[revenue]) : "NULL"}; });
+  }
+};
+} // namespace
+
+Query q6Layout() { return makeQuery<Q6Layout>(); }
+
 } // namespace umb

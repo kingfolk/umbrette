@@ -353,12 +353,14 @@ private:
       if (const Ex* condition = addSubquery(inner, scope, join)) to.push_back(join == Join::Anti ? x_.unary(UnaryOp::Not, condition) : condition);
       return;
     }
-    const Ex* condition = bindCondition(e, scope);
+    const Ex* condition = bindCondition(e, scope, true);
     forEachPart(BinaryOp::And, condition, [&](const Ex* part) {
       if (part->kind != Ex::Kind::Constant || part->isNull || !part->value) addOnce(to, part);
     });
   }
-  const Ex* bindCondition(const ast::Expr* e, Scope& scope) {
+  /// `nullIsFalse` if it makes no difference which of them it is.
+  const Ex* bindCondition(const ast::Expr* e, Scope& scope, bool nullIsFalse = false) {
+    nullIsFalse_ = nullIsFalse;
     const Ex* condition = bindExpr(e, scope);
     if (condition->isNull) return x_.null(typeOf<bool>());
     if (condition->type.kind != Kind::Bool) fail(e, std::format("a {} is not a condition", describe(condition)));
@@ -376,8 +378,31 @@ private:
     return x_.replace(e, [&](const Ex* part) { return part->uses && !(part->uses & ~r->block->ids) ? exported(r, part) : nullptr; });
   }
 
-  /// [not] exists (...) or a [not] in (...) as a relation. Returns the condition if that is not a join.
-  const Ex* addSubquery(const ast::Expr* e, Scope& scope, Join join) {
+  /// Whether a value is in the result of a query, where nulls matter: if it is not there, but is null or the result has
+  /// one, nobody knows, unless there is no result at all.
+  const Ex* isIn(const ast::Expr* e, Scope& scope, const Ex* found, const Ex* value, bool resultHasNulls) {
+    const auto none = [&](bool nulls) { // whether there are no rows, or none with a null
+      Block* block = bindSelect(e->query, &scope, scope.common);
+      if (!block->isPlain()) {
+        Block* outer = newBlock();
+        Relation* r = q_.addRelation(outer);
+        r->block = block;
+        outer->select.push_back(columnOf(r, 0)), outer->names.push_back("");
+        block = outer;
+      }
+      if (nulls) block->where.push_back(x_.unary(UnaryOp::IsNull, block->select[0]));
+      block->select[0] = x_.aggregate(Function::CountRows, nullptr, false);
+      block->groups = true, block->orderBy.clear();
+      return x_.binary(BinaryOp::Equal, x_.scalar(block), x_.constant(typeOf<Dec<0>>(), 0));
+    };
+    const Ex *yes = x_.constant(typeOf<bool>(), 1), *no = x_.constant(typeOf<bool>(), 0);
+    const Ex* known = resultHasNulls ? none(true) : yes;
+    if (value->nullable) known = x_.both(known, x_.unary(UnaryOp::Not, x_.unary(UnaryOp::IsNull, value)));
+    return x_.choose(found, yes, x_.choose(none(false), no, x_.choose(known, no, x_.null(typeOf<bool>()))));
+  }
+
+  /// exists (...) or a in (...) as a relation. Returns the condition if that is not a join.
+  const Ex* addSubquery(const ast::Expr* e, Scope& scope, Join join, bool nullIsFalse = false) {
     if (scope.phase != Phase::Where) fail(e, "such a subquery is only supported in WHERE");
     const Ex* value = e->kind == Node::In ? bindExpr(e->a, scope) : nullptr;
     Block* block = bindSelect(e->query, &scope, scope.common);
@@ -386,9 +411,14 @@ private:
     Exs on = takeOuter(*block);
     if (!plain && !on.empty()) fail(e, "a subquery with groups or a limit cannot refer to the query around it here");
     const Ex* link = nullptr;
+    bool nullsMatter = false, resultHasNulls = false;
     if (value) {
       if (block->select.size() != 1) fail(e, "the subquery has to have one column");
-      if (join != Join::Semi && (value->nullable || block->select[0]->nullable)) fail(e, "this is only supported for values that cannot be null");
+      if (join != Join::Semi && !(nullIsFalse && join == Join::Mark) && (value->nullable || block->select[0]->nullable)) {
+        if (!on.empty()) fail(e, "a subquery that refers to the query around it is only supported here for values that cannot be null");
+        nullsMatter = true, resultHasNulls = block->select[0]->nullable;
+        join = Join::Mark;
+      }
       link = compare(BinaryOp::Equal, block->select[0], value, e);
       if (plain) on.push_back(link);
     } else if (on.empty()) { // nothing to join: whether there are any rows at all
@@ -418,11 +448,12 @@ private:
       }
     }
     r->join = join;
+    if (nullsMatter) return isIn(e, scope, x_.column(r->id, Ex::kFound, typeOf<bool>(), false, 0, 1), value, resultHasNulls);
     return nullptr;
   }
   /// The same where the condition is only a part of an expression.
-  const Ex* bindMark(const ast::Expr* e, Scope& scope) {
-    if (const Ex* condition = addSubquery(e, scope, Join::Mark)) return e->negated ? x_.unary(UnaryOp::Not, condition) : condition;
+  const Ex* bindMark(const ast::Expr* e, Scope& scope, bool nullIsFalse) {
+    if (const Ex* condition = addSubquery(e, scope, Join::Mark, nullIsFalse && !e->negated)) return e->negated ? x_.unary(UnaryOp::Not, condition) : condition;
     const Relation* r = scope.block->relations.back();
     const Ex* found = x_.column(r->id, Ex::kFound, typeOf<bool>(), false, 0, 1);
     return e->negated ? x_.unary(UnaryOp::Not, found) : found;
@@ -477,6 +508,7 @@ private:
   }
 
   const Ex* bindExpr(const ast::Expr* e, Scope& scope) {
+    const bool nullIsFalse = std::exchange(nullIsFalse_, false); // only for this one and not for its operands
     switch (e->kind) {
     case Node::Column: {
       const Ex* found = find(e->qualifier, e->name, e, scope, true);
@@ -497,17 +529,23 @@ private:
       if (!isNumber(a)) fail(e, std::format("there is no negative {}", describe(a)));
       return x_.binary(BinaryOp::Sub, x_.constant(a->type, 0), a);
     }
-    case Node::Binary: return bindBinary(e, scope);
+    case Node::Binary:
+      if (e->op == Op::And || e->op == Op::Or) {
+        const Ex* a = bindCondition(e->a, scope, nullIsFalse);
+        const Ex* b = bindCondition(e->b, scope, nullIsFalse);
+        return e->op == Op::And ? x_.both(a, b) : factored(x_.either(a, b));
+      }
+      return bindBinary(e, scope);
     case Node::Between: {
       const Ex* both = x_.both(compare(BinaryOp::LessEqual, e->b, e->a, e, scope), compare(BinaryOp::LessEqual, e->a, e->c, e, scope));
       return e->negated ? x_.unary(UnaryOp::Not, both) : both;
     }
     case Node::In: {
-      if (e->query) return bindMark(e, scope);
+      if (e->query) return bindMark(e, scope, nullIsFalse);
       const Ex* any = bindIn(e, scope);
       return e->negated ? x_.unary(UnaryOp::Not, any) : any;
     }
-    case Node::Exists: return bindMark(e, scope);
+    case Node::Exists: return bindMark(e, scope, true);
     case Node::Like: {
       const Ex* a = bindAny(e->a, scope);
       if (e->b->kind != Node::String) fail(e->b, "the pattern has to be a string");
@@ -561,8 +599,6 @@ private:
 
   const Ex* bindBinary(const ast::Expr* e, Scope& scope) {
     switch (e->op) {
-    case Op::And: return x_.both(bindCondition(e->a, scope), bindCondition(e->b, scope));
-    case Op::Or: return factored(x_.either(bindCondition(e->a, scope), bindCondition(e->b, scope)));
     case Op::Less: return compare(BinaryOp::Less, e->a, e->b, e, scope);
     case Op::LessEqual: return compare(BinaryOp::LessEqual, e->a, e->b, e, scope);
     case Op::Greater: return compare(BinaryOp::Less, e->b, e->a, e, scope);
@@ -788,7 +824,7 @@ private:
     std::pmr::vector<const Ex*> conditions(q_.arena), values(q_.arena);
     std::pmr::vector<const ast::Expr*> literals(q_.arena);
     for (size_t i = 0; i <= n; ++i) {
-      if (i < n) conditions.push_back(e->a ? compare(BinaryOp::Equal, e->a, e->list[2 * i], e->list[2 * i], scope) : bindCondition(e->list[2 * i], scope));
+      if (i < n) conditions.push_back(e->a ? compare(BinaryOp::Equal, e->a, e->list[2 * i], e->list[2 * i], scope) : bindCondition(e->list[2 * i], scope, true));
       const ast::Expr* value = i < n ? e->list[2 * i + 1] : e->c;
       literals.push_back(value);
       values.push_back(!value ? x_.null(typeOf<Dec<0>>()) : value->kind == Node::String ? nullptr : bindExpr(value, scope));
@@ -986,6 +1022,7 @@ private:
   Expressions& x_;
   std::string_view text_;
   const Catalog& catalog_;
+  bool nullIsFalse_ = false; // for the next call of bindExpr
   std::vector<std::pair<std::vector<std::string>, const Dictionary*>> made_;
 };
 

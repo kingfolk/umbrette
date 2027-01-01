@@ -17,6 +17,7 @@
 #include "queries/program.h"
 #include "queries/q6.h"
 #include "queries/tiny.h"
+#include "sql/csv.h"
 #include "sql/sql.h"
 
 #if defined(__APPLE__)
@@ -437,6 +438,8 @@ void selectivity(const TableView<Lineitem>& table, int repeats) {
   }
 }
 
+std::string readAll(std::istream& in) { return {std::istreambuf_iterator<char>(in), {}}; }
+
 /// Calls f(statement) for each statement in the text, and prints what follows .print as the DuckDB shell does.
 template <class F>
 void forEachStatement(std::string_view text, F&& f) {
@@ -471,26 +474,45 @@ void runSql(const Catalog& catalog, std::string_view text, bool timed) {
   });
 }
 
-/// Runs queries in all ways that there are, which have to agree, and prints their results once.
-void checkSql(const Catalog& catalog, std::string_view text) {
+/// Runs queries in all ways that there are, which have to agree, and prints their results once. Returns whether all could run.
+bool checkSql(const Catalog& catalog, std::string_view text) {
   Compiler compiler;
   WorkerPool pool;
+  bool ok = true;
   forEachStatement(text, [&](std::string_view statement) {
-    std::optional<Lines> want;
+    std::optional<Lines> printed;
+    Lines want;
     const auto check = [&](const sql::Options& options, const std::string& what) {
       const sql::CompiledSql query(compiler, catalog, statement, options);
       for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
         Lines got = printResult(query.run(*p), *p);
-        if (!want) want = std::move(got);
-        else if (got != *want) throw std::runtime_error(std::format("with {} and {} workers there is another result for\n{}", what, p->size(), statement));
+        if (!printed) printed = got;
+        std::ranges::sort(got); // rows without an order can come in any
+        if (want.empty()) want = got;
+        if (got != want) throw std::runtime_error(std::format("with {} and {} workers there is another result for\n{}", what, p->size(), statement));
       }
     };
-    for (Strategy s : kStrategies) check({.strategy = s}, std::format("strategy {}", name(s)));
-    check({.planner = {.searchOrder = false}}, "joins as they are written");
-    check({.planner = {.fuse = false}}, "groups outside of joins");
-    check({.planner = {.arrays = false}}, "groups in hash tables");
-    for (const std::string& line : *want) std::println("{}", line);
+    try {
+      for (Strategy s : kStrategies) check({.strategy = s}, std::format("strategy {}", name(s)));
+      check({.planner = {.searchOrder = false}}, "joins as they are written");
+      check({.planner = {.fuse = false}}, "groups outside of joins");
+      check({.planner = {.arrays = false}}, "groups in hash tables");
+      for (const std::string& line : *printed) std::println("{}", line);
+    } catch (const std::exception& e) {
+      std::println("error: {}", e.what());
+      ok = false;
+    }
   });
+  return ok;
+}
+
+/// Makes a table from CSV.
+void createTable(const std::filesystem::path& dir, std::string_view definition) {
+  std::pmr::monotonic_buffer_resource arena;
+  const sql::ast::CreateTable* table = sql::parseCreateTable(definition, &arena);
+  const RawTable raw = sql::readCsv(*table, readAll(std::cin));
+  writeTable(raw, dir);
+  std::println("created {} with {} rows", raw.name, raw.rows);
 }
 
 void explainSql(const Catalog& catalog, std::string_view text) {
@@ -504,13 +526,12 @@ void explainSql(const Catalog& catalog, std::string_view text) {
   });
 }
 
-std::string readAll(std::istream& in) { return {std::istreambuf_iterator<char>(in), {}}; }
-
 int usage() {
   std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
                        "       umbrette sweep <query> <dir>           run it with every parameter set\n"
                        "       umbrette sql <query>                   print the same in SQL (see scripts/check.sh)\n"
+                       "       umbrette create <dir> <sql>            make a table from a CREATE TABLE and CSV from stdin\n"
                        "       umbrette query <dir> [sql]             run queries in SQL, from here or from stdin\n"
                        "       umbrette check <dir> [sql]             run them in all ways, which have to agree\n"
                        "       umbrette explain <dir> [sql]           print the plans\n"
@@ -555,11 +576,12 @@ int main(int argc, char** argv) try {
   const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity") ? std::max(1, std::stoi(args[2])) : 31;
   if (args[0] == "import" && args.size() == 3)
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
+  if (args[0] == "create" && args.size() == 3) return createTable(args[1], args[2]), 0;
   if (args[0] == "query" || args[0] == "check" || args[0] == "explain") {
     const Catalog catalog(args[1]);
     const std::string text = args.size() > 2 ? args[2] : readAll(std::cin);
     if (args[0] == "query") runSql(catalog, text, args.size() > 2);
-    if (args[0] == "check") checkSql(catalog, text);
+    if (args[0] == "check") return checkSql(catalog, text) ? 0 : 1;
     if (args[0] == "explain") explainSql(catalog, text);
     return 0;
   }

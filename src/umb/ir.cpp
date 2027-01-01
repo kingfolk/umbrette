@@ -176,6 +176,7 @@ ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, 
   const Range r = range(index);
   first = std::min(first, r.lo);
   if (r.hi - first >= count) throw CompileError("index may lie outside the array");
+  if (first > 0 && first > static_cast<uint64_t>(INT32_MAX) / stride) index = sub(index, constant(first)), first = 0; // see below
   auto array = std::ranges::find(arrays_, stateOffset, &Array::stateOffset);
   if (array == arrays_.end()) {
     const uint64_t alignment = std::min<uint64_t>(stride & -stride, kCacheLine); // what the C++ type can have at most
@@ -186,7 +187,6 @@ ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, 
   }
   // The bias goes into the base address, so no instruction has to subtract it.
   const __int128 base = static_cast<__int128>(array->frameOffset) - static_cast<__int128>(first) * stride;
-  if (base < INT32_MIN) throw CompileError("array base is too far from the frame");
   return append({.op = Op::Element, .offset = fieldOffset(stride), .a = index.index,
                  .b = static_cast<uint32_t>(static_cast<int32_t>(base))}, {0, kMax});
 }

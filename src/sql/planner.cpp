@@ -137,7 +137,7 @@ private:
           }
           if (s.optional && !isStrict(e)) break;
           for (const KeyPair& k : s.pairs) // it is at hand already
-            if (k.build == e) return value(p, k.probe);
+            if (k.build == e && k.probe->lo >= e->lo && k.probe->hi <= e->hi) return value(p, k.probe);
           return refer(plan_.add(plan::Column{s.node, FromEntry{plan_.add(plan::Column{s.build, Computed{value(*s.inner, e)}})}}), p);
         case Source::Kind::Rows:
           if (e->uses & ~s.relations) break;

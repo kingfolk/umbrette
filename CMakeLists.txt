@@ -24,6 +24,7 @@ FetchContent_MakeAvailable(asmjit)
 
 add_library(umb STATIC
   src/sql/binder.cpp
+  src/sql/csv.cpp
   src/sql/expressions.cpp
   src/sql/keys.cpp
   src/sql/parser.cpp

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -504,10 +505,26 @@ uint32_t Table::part(uint32_t text, uint32_t from, uint32_t length) const {
 }
 
 uint64_t Table::distinct(uint32_t column) const {
-  load(column);
+  const void* const data = load(column);
   const ColumnSchema& s = schemas_[column];
   if (s.unique || s.type.kind == Kind::Text || s.type.kind == Kind::Double) return std::max<uint64_t>(rows_, 1);
   const uint64_t range = s.max - std::max<uint64_t>(s.min, s.nullable);
+  if (s.bytes == 1 && rows_ && range) { // such as letters, of which few are in use
+    std::atomic<uint16_t>& known = columns_[column].distinct;
+    if (const uint16_t n = known.load(std::memory_order_relaxed)) return n;
+    constexpr uint64_t kSamples = 4096;
+    std::bitset<256> seen;
+    const auto* const values = static_cast<const uint8_t*>(data);
+    if (rows_ <= kSamples) {
+      for (uint64_t row = 0; row < rows_; ++row) seen.set(values[row]);
+    } else { // not at equal distances, because values can repeat in the same way
+      for (uint64_t i = 1; i <= kSamples; ++i) seen.set(values[static_cast<uint64_t>(static_cast<unsigned __int128>(i * 0x9e3779b97f4a7c15) * rows_ >> 64)]);
+    }
+    if (s.nullable) seen.reset(0);
+    const auto count = static_cast<uint16_t>(std::max<size_t>(seen.count(), 1));
+    known.store(count, std::memory_order_relaxed); // others find the same
+    return count;
+  }
   return std::clamp<uint64_t>(range == UINT64_MAX ? range : range + 1, 1, std::max<uint64_t>(rows_, 1));
 }
 

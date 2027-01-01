@@ -2,6 +2,96 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## Small groups, 2027-01-01
+
+Five queries took up to 1.5 to 2.4 times as long in SQL as by hand, depending on the scale factor and the number of workers. There were four reasons.
+
+- **Q2 looked for its groups too late.** Only the groups of a few parts matter, but the subquery first joined all of partsupp with the
+  suppliers of a region, a branch that is hard to predict. Now it looks for the group first if that costs less, which leaves 0.4% of the rows.
+- **Q7 kept answers instead of a value.** Its entries had two bits for what was compared with a name, besides the name. Now a column of one
+  byte stays as it is. So an entry has one byte, and the table of orders can be direct.
+- **Q16 and Q11 looked for groups that were not there.** Each worker looked for the group of a row among its own ones before it made a new one. If groups
+  have one or two rows each, that is in vain, and all rows were divided by their hash and merged afterwards anyway. Now they are divided at once.
+  If a worker has many rows, it merges its own ones in between, so that few groups with many rows do not need more and more memory.
+- **The fastest order of joins was not the best one for the groups of Q10.** The groups can be in the table of customers only if nation is joined
+  with it before. That alone is slower. Now the planner also compares such orders, with the cost of a hash table for the groups on the other
+  side. It also took the letters of `l_returnflag` for 18 different values, because it only knew the range. Now it looks at 4096 rows.
+
+Medians in ms with the code before and after, in turns, with one and with eight workers. The other 17 queries are as fast as they were within 5%,
+and the machine code of the handwritten queries is the same.
+
+| Query | SF | Before | After | By hand |
+|---|---:|---:|---:|---:|
+| Q2 | 1 | 2.41 / 0.58 | 1.25 / 0.40 | 1.24 / 0.41 |
+| Q2 | 10 | 25.7 / 5.33 | 15.2 / 3.61 | 15.8 / 3.64 |
+| Q7 | 1 | 7.44 / 2.21 | 6.10 / 1.85 | 6.10 / 1.91 |
+| Q7 | 10 | 112 / 28.9 | 65.0 / 18.5 | 67.1 / 18.9 |
+| Q10 | 1 | 8.08 / 2.98 | 7.09 / 2.11 | 5.99 / 1.92 |
+| Q10 | 10 | 146 / 41.2 | 74.6 / 31.1 | 101 / 29.0 |
+| Q11 | 1 | 1.42 / 0.69 | 1.17 / 0.61 | 0.99 / 0.30 |
+| Q11 | 10 | 17.2 / 5.79 | 11.7 / 4.50 | 8.81 / 3.25 |
+| Q16 | 1 | 5.51 / 2.94 | 4.07 / 2.39 | 4.73 / 1.76 |
+| Q16 | 10 | 64.3 / 25.0 | 29.0 / 11.9 | 29.4 / 10.4 |
+
+What it costs: at SF10 Q10 now takes 300 MB instead of 89, because its table of orders is direct, Q7 62 instead of 41 and Q16 75 instead of 62.
+Q11 is still slower than by hand. The handwritten plan knows that no group has the value zero, so its array needs no count, and it adds up the total in the
+same pass. What is left of Q16 with eight workers is a second pass for the groups of groups.
+
+### Hash tables of groups
+
+Total time in ms at SF10 with one and eight workers, and the most memory. All groups have a count and a sum. *At once* looks for the group of each row,
+*divided* divides the rows by their keys first.
+
+| Rows | Groups | Rows per group | At once | Divided |
+|---|---:|---:|---:|---:|
+| lineitem by part and supplier | 8M | 7.5 | 3303 / 1183, 1976 MB | 821 / 593, 2009 MB |
+| lineitem by part | 2M | 30 | 2486 / 1035, 1918 MB | 441 / 229, 1356 MB |
+| lineitem by supplier and flag | 300,000 | 200 | 1661 / 533, 1293 MB | 428 / 144, 323 MB |
+| orders by customer | 1M | 15 | 496 / 211, 465 MB | 117 / 65, 416 MB |
+| lineitem by supplier | 100,000 | 600 | 329 / 90, 41 MB | 304 / 125, 113 MB |
+| lineitem by order, in this order | 15M | 4 | 615 / 266, 617 MB | 757 / 273, 1111 MB |
+
+So the planner divides the rows if there are more than 2^17 groups, which is what a worker can find, or more than 2^14 with fewer than four rows
+each. If the rows come in the order of the key and there are more of them for each group, it does not.
+
+### Correctness
+
+All 22 queries match DuckDB at SF 0.01, 1 and 10 with every parameter set. 9,599 of 9,600 random queries match it in all ways of planning, and
+for the other one DuckDB contradicts itself. 20,000 random plans match the interpreter. The tests pass with the address and thread sanitizers, and if the planner counts on three workers.
+A test for letters in a repeating pattern found that samples at equal distances can miss values. They are at irregular ones now.
+
+### SQL, and the handwritten plans before and after the roadmap
+
+*Original* is commit 7ceb2d0, before any plan was data, and *today* are the same plans with the engine as it is, both as they were measured for
+the section below. Medians in ms with filters in vectors. SQL takes 1.01 and 1.08 times as long as the original at SF1 with one and eight workers, and 0.99 and 1.03
+times at SF10, as the geometric mean of all queries. With the code before, in the same run, it was 1.08, 1.14, 1.14 and 1.13. Text to code takes another
+4 to 44 us, which is not in the table. Q11 has no result at SF10 in any of them, because its fraction is fixed.
+
+| Query | SF1, 1 worker: original | today | SQL | 8 workers: original | today | SQL | SF10, 1 worker: original | today | SQL | 8 workers: original | today | SQL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 17.7 | 17.8 | 15.8 | 3.60 | 3.55 | 3.11 | 179 | 179 | 159 | 35.7 | 35.7 | 30.7 |
+| Q2 | 1.25 | 1.24 | 1.25 | 0.40 | 0.41 | 0.40 | 15.9 | 15.8 | 15.2 | 3.74 | 3.64 | 3.61 |
+| Q3 | 10.2 | 10.2 | 8.47 | 2.79 | 2.84 | 2.28 | 187 | 187 | 166 | 50.6 | 50.1 | 41.4 |
+| Q4 | 20.4 | 20.3 | 23.0 | 3.89 | 3.94 | 4.32 | 211 | 212 | 259 | 42.8 | 44.5 | 50.2 |
+| Q5 | 7.34 | 7.39 | 7.89 | 1.84 | 2.00 | 2.00 | 76.0 | 77.3 | 84.2 | 18.7 | 19.2 | 21.9 |
+| Q6 | 1.30 | 1.30 | 1.33 | 0.70 | 0.69 | 0.71 | 12.8 | 12.7 | 13.1 | 7.37 | 7.31 | 7.01 |
+| Q7 | 6.12 | 6.10 | 6.10 | 1.89 | 1.91 | 1.85 | 67.0 | 67.1 | 65.0 | 18.8 | 18.9 | 18.5 |
+| Q8 | 8.38 | 8.56 | 8.81 | 2.15 | 2.27 | 2.22 | 103 | 104 | 100 | 25.3 | 26.1 | 22.5 |
+| Q9 | 14.9 | 14.9 | 18.9 | 4.47 | 4.39 | 4.75 | 319 | 337 | 354 | 76.4 | 76.1 | 82.8 |
+| Q10 | 6.07 | 5.99 | 7.09 | 1.88 | 1.92 | 2.11 | 102 | 101 | 74.6 | 29.0 | 29.0 | 31.1 |
+| Q11 | 0.98 | 0.99 | 1.17 | 0.32 | 0.30 | 0.61 | 8.82 | 8.81 | 11.7 | 3.28 | 3.25 | 4.50 |
+| Q12 | 4.51 | 4.58 | 6.36 | 1.35 | 1.39 | 1.59 | 45.7 | 45.8 | 62.8 | 15.1 | 15.2 | 16.0 |
+| Q13 | 20.8 | 21.1 | 21.4 | 4.17 | 4.16 | 4.12 | 213 | 217 | 216 | 50.4 | 50.7 | 46.1 |
+| Q14 | 1.65 | 1.65 | 1.77 | 0.70 | 0.67 | 0.68 | 20.1 | 20.5 | 19.0 | 7.24 | 7.18 | 7.02 |
+| Q15 | 1.36 | 1.37 | 1.43 | 1.11 | 1.07 | 1.01 | 15.9 | 16.1 | 15.2 | 12.6 | 12.7 | 11.6 |
+| Q16 | 4.74 | 4.73 | 4.07 | 1.67 | 1.76 | 2.39 | 28.8 | 29.4 | 29.0 | 10.0 | 10.4 | 11.9 |
+| Q17 | 10.0 | 9.82 | 10.0 | 1.99 | 1.99 | 1.99 | 117 | 117 | 117 | 23.2 | 23.8 | 22.7 |
+| Q18 | 15.9 | 15.9 | 20.4 | 3.34 | 3.57 | 4.09 | 161 | 161 | 201 | 35.3 | 35.0 | 40.5 |
+| Q19 | 1.64 | 1.67 | 1.57 | 0.75 | 0.78 | 0.78 | 18.4 | 19.9 | 15.2 | 7.96 | 7.97 | 7.39 |
+| Q20 | 5.21 | 4.67 | 3.78 | 1.53 | 1.45 | 1.68 | 65.1 | 59.1 | 54.5 | 14.8 | 14.6 | 16.2 |
+| Q21 | 22.8 | 23.0 | 19.3 | 5.60 | 5.74 | 5.57 | 388 | 399 | 357 | 103 | 105 | 91.5 |
+| Q22 | 2.93 | 2.92 | 1.97 | 0.88 | 0.93 | 1.11 | 31.2 | 31.1 | 25.5 | 7.17 | 7.75 | 9.90 |
+
 ## Shared reads, 2027-01-01
 
 The planner reads and joins less often what it needs more than once. The machine is the same as for M0.

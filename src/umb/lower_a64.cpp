@@ -290,9 +290,10 @@ private:
       } else if (inst.op == Op::Lookup || inst.op == Op::Upsert) {
         if (hashFactor_ == kNone) a_.mov(x(hashFactor_ = allocFixed()), HashTableBase::kHashFactor);
         if (tags_ == kNone && inst.op == Op::Lookup) a_.mov(x(tags_ = allocFixed()), reinterpret_cast<uint64_t>(kBloomTags.data()));
-        if (!hasRoom(2)) continue;
+        const bool parted = inst.op == Op::Upsert && inst.bytes & ir::kParted;
+        if (!hasRoom(parted ? 1 : 2)) continue;
         s.fixed = allocFixed();
-        s.extra = allocFixed();
+        if (!parted) s.extra = allocFixed();
         loadDirectory(inst, s.fixed, s.extra);
       }
       if (!s.usesLeft) continue;
@@ -404,7 +405,9 @@ private:
     static_assert(offsetof(HashTableAccess, shift) == offsetof(HashTableAccess, directory) + 8);
     static_assert(offsetof(RowAccess, shift) == offsetof(RowAccess, directory) + 8);
     const size_t at = i.b + (i.op == Op::Lookup ? offsetof(HashTableAccess, directory) : offsetof(RowAccess, directory));
-    if (at <= 504) {
+    if (shift == kNone) {
+      a_.ldr(x(directory), a64::ptr(frame_, static_cast<int32_t>(at)));
+    } else if (at <= 504) {
       a_.ldp(x(directory), x(shift), a64::ptr(frame_, static_cast<int32_t>(at)));
     } else {
       a_.ldr(x(directory), a64::ptr(frame_, static_cast<int32_t>(at)));
@@ -861,6 +864,18 @@ private:
         a_.mul(x(slot), key, x(hashFactor_));
       }
     }
+    if (i.bytes & ir::kParted) {
+      static_assert(sizeof(RowPart) == 16 && offsetof(RowPart, limit) == offsetof(RowPart, cursor) + 8);
+      if (s.fixed == kNone) loadDirectory(i, row, kNone);
+      a_.lsr(x(slot), x(slot), 64 - kRowPartBits);
+      a_.add(x(slot), x(s.fixed == kNone ? row : s.fixed), x(slot), a64::lsl(4));
+      a_.ldp(x(row), x(t), a64::ptr(x(slot)));
+      a_.cmp(x(row), x(t));
+      a_.b_hs(growthOf(index, start));
+      a_.add(x(t), x(row), unsigned{i.offset});
+      a_.str(x(t), a64::ptr(x(slot)));
+      return emitNewGroup(index, end, row, slot, t);
+    }
     if (s.fixed != kNone) {
       a_.lsr(x(slot), x(slot), x(s.extra));
       a_.add(x(slot), x(s.fixed), x(slot), a64::lsl(3));
@@ -892,10 +907,18 @@ private:
     a_.ldr(x(t), a64::ptr(x(slot)));
     a_.str(x(t), a64::ptr(x(row)));
     a_.str(x(row), a64::ptr(x(slot)));
+    emitNewGroup(index, end, row, slot, t, found);
+  }
+  /// Fills the row, in which everything after the keys and before the instruction `end` is zero. Those who have `found` theirs skip it.
+  void emitNewGroup(uint32_t index, uint32_t end, uint8_t row, uint8_t slot, uint8_t t, std::optional<asmjit::Label> found = {}) {
+    const auto insts = fn_.insts();
+    const Inst& i = insts[index];
+    Slot& s = slots_[index];
+    const auto keys = fn_.keysOf(i);
     for (size_t k = 0; k < keys.size(); ++k) a_.str(x(get(keys[k])), a64::ptr(x(row), static_cast<int32_t>(kGroupKeysAt + k * sizeof(uint64_t))));
     clear(x(row), static_cast<uint32_t>(kGroupKeysAt + keys.size() * sizeof(uint64_t)), i.offset);
     for (uint32_t n = index + 1; n < end; ++n) write(insts[n].bytes, look({insts[n].a}, t), a64::ptr(x(row), unsigned{insts[n].offset}));
-    a_.bind(found);
+    if (found) a_.bind(*found);
     freeTemp(t);
     freeTemp(slot);
     s.reg = row;

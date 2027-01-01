@@ -971,6 +971,83 @@ void testAbortedPlans(Strategy strategy, WorkerPool& pool) {
   state.release(slot);
 }
 
+/// So many rows that workers which divide them by their keys merge their own ones in between.
+void testPartitionedGroups(WorkerPool& pool) {
+  constexpr Strategy strategy = Strategy::VectorFilter; // does not matter here
+  Shop shop(60, 20'000, 600'000, 57);
+  auto& l = shop.lineitem;
+  for (size_t i = 0; i < l.orderkey.size(); ++i) l.orderkey[i] = shop.orders.orderkey[i * 7919 % 20'000];
+  shop.look();
+  Compiler compiler;
+  const auto groupsBy = [](bool many, Grouping grouping) {
+    return [=](Plan& plan) {
+      Builder b(plan);
+      const auto line = b.scan<Lineitem>();
+      const Value order = line[Lineitem::orderkey], price = line[Lineitem::extendedprice];
+      const NodeId groups = many ? b.aggregate(line, {order, price}, grouping) : b.aggregate(line, {order}, grouping);
+      b.output(groups, {b.groupKey(groups, 0), b.countRows(groups), b.sum(groups, price), b.aggregated(groups, plan::Function::Min, price), b.aggregated(groups, plan::Function::Max, price)});
+    };
+  };
+  struct Group {
+    uint64_t rows = 0, sum = 0, least = UINT64_MAX, most = 0;
+  };
+  const auto groupsOf = [&](const auto& keyOf) {
+    std::map<std::pair<uint64_t, uint64_t>, Group> groups;
+    for (size_t i = 0; i < l.orderkey.size(); ++i) {
+      Group& g = groups[keyOf(i)];
+      const uint64_t price = l.extendedprice[i];
+      g = {g.rows + 1, g.sum + price, std::min(g.least, price), std::max(g.most, price)};
+    }
+    return groups;
+  };
+  const size_t before = memoryInUse();
+  for (const bool many : {false, true}) {
+    const auto want = groupsOf([&](size_t i) { return std::pair<uint64_t, uint64_t>(l.orderkey[i], many ? l.extendedprice[i] : 0); });
+    check(many ? want.size() > 300'000 : want.size() == 20'000, std::format("{} groups", want.size()));
+    Plan reference;
+    groupsBy(many, Grouping::Hash)(reference);
+    Rows rows = rowsOf(CompiledPlan(compiler, reference, shop.data(), strategy).run(shop.data(), WorkerPool::serial()));
+    std::ranges::sort(rows);
+    check(rows.size() == want.size(), "as many groups as there are keys");
+    const auto compiled = compileAndForget(compiler, shop.tables, strategy, groupsBy(many, Grouping::Partitioned));
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      for (const size_t limit : {size_t{0}, before + (many ? size_t{120} << 20 : size_t{40} << 20)}) { // enough, if they merge what they can
+        setMemoryLimit(limit);
+        Rows got = rowsOf(compiled.run(*p));
+        setMemoryLimit(0);
+        std::ranges::sort(got);
+        check(got == rows, std::format("{} groups, divided by their keys{}", want.size(), limit ? ", with little memory" : ""));
+        check(memoryInUse() == before, "their memory is given back");
+      }
+      setMemoryLimit(before + (size_t{1} << 20));
+      checkThrows<std::exception>([&] { compiled.run(*p); }, "groups that take too much memory");
+      setMemoryLimit(0);
+      check(memoryInUse() == before, "memory is given back if it was not enough");
+    }
+  }
+
+  // A number that does not fit, in the first rows of a worker and after it has merged some.
+  const auto compiled = compileAndForget(compiler, shop.tables, strategy, [](Plan& plan) {
+    Builder b(plan);
+    const auto line = b.scan<Lineitem>();
+    const Value price = line[Lineitem::extendedprice];
+    const NodeId groups = b.aggregate(line, {line[Lineitem::orderkey]}, Grouping::Partitioned);
+    b.output(groups, {b.groupKey(groups, 0), b.sum(groups, price * price * line[Lineitem::quantity] * Dec<0>{3000})});
+  });
+  std::ranges::fill(l.extendedprice, 100);
+  for (const size_t at : {size_t{9}, size_t{599'990}}) {
+    const uint8_t quantity = std::exchange(l.quantity[at], 50);
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      l.extendedprice[at] = 10'495'000;
+      checkThrows<std::overflow_error>([&] { compiled.run(*p); }, "a number that is too large");
+      check(memoryInUse() == before, "memory is given back after an overflow");
+      l.extendedprice[at] = 100;
+      check(rowsOf(compiled.run(*p)).size() == 20'000, "after an overflow");
+    }
+    l.quantity[at] = quantity;
+  }
+}
+
 void testResults(WorkerPool& pool) {
   Batch batch(2, 3);
   batch.column(0)[1] = static_cast<uint64_t>(-2); // the numbers of this column are known to fit 64 bits
@@ -1015,6 +1092,7 @@ void testResults(WorkerPool& pool) {
 void testPlans(WorkerPool& pool) {
   testSchedule();
   testResults(pool);
+  testPartitionedGroups(pool);
   for (Strategy s : kStrategies) {
     testPlanCode(s);
     testUnusedColumns(s);

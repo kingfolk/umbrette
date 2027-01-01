@@ -4,6 +4,7 @@
 #include <map>
 #include <memory_resource>
 #include <optional>
+#include <set>
 
 #include "check.h"
 #include "sql/csv.h"
@@ -194,6 +195,67 @@ void testSumOfJoinedKey(WorkerPool& pool) {
   db.expect("select g, sum(id), sum(w), sum(v) from f, d where n = id group by g", want);
 }
 
+/// A subquery with a join and groups of which a few are needed: it looks for these where it reads their keys.
+void testFewGroups(WorkerPool& pool) {
+  struct Row {
+    int id;
+    std::optional<int> g, w;
+    int v;
+  };
+  std::vector<Row> rows;
+  std::string csv, parts, few, twice;
+  const auto text = [](const std::optional<int>& v) { return v ? std::to_string(*v) : ""; };
+  for (int i = 0; i < 4000; ++i) {
+    rows.push_back({i, i % 17 ? std::optional(i * 7 % 300) : std::nullopt, i % 19 ? std::optional(i % 11) : std::nullopt, i * i % 50 - 20});
+    csv += std::format("{},{},{},{}\n", i, text(rows.back().g), text(rows.back().w), rows.back().v);
+  }
+  for (int i = 0; i < 9; ++i) parts += std::format("{},{},{}\n", i, i % 3, i * 5); // 9 and 10 are missing
+  std::set<int> keys; // that are wanted
+  for (int k = 0; k < 400; ++k) {
+    few += std::format("{},{}\n", k, k % 80), twice += std::format("{0},{1},1\n{0},{1},2\n", k, k % 80);
+    if (k % 80 == 3) keys.insert(k);
+  }
+  Database db(pool);
+  db.create("create table t (id bigint not null unique, g bigint, w bigint, v bigint not null)", csv);
+  db.create("create table part (n bigint not null unique, kind bigint not null, size bigint not null)", parts);
+  db.create("create table few (k bigint not null unique, a bigint not null)", few);
+  db.create("create table twice (k bigint not null, a bigint not null, b bigint not null)", twice);
+
+  const auto groups = [&](auto&& keyOf) { // the sum of v for kind 1
+    std::map<int, int> sums;
+    for (const Row& r : rows)
+      if (r.w && *r.w < 9 && *r.w % 3 == 1)
+        if (const std::optional<int> key = keyOf(r)) sums[*key] += r.v;
+    return sums;
+  };
+  const auto sums = groups([](const Row& r) { return r.g; });
+  std::string once, both, positive;
+  for (const int k : keys)
+    if (const auto s = sums.find(k); s != sums.end()) {
+      once += std::format("{}|{}\n", k, s->second);
+      if (s->second > 0) positive += std::format("{}|{}\n", k, s->second), both += std::format("{0}|1\n{0}|2\n", k);
+    }
+  check(once != positive && !positive.empty(), "some of the groups have a sum above zero");
+  const auto expect = [&](const std::string& query, std::string_view note, const std::string& want) {
+    std::vector<std::string> notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.notes = &notes}});
+    check(std::ranges::any_of(notes, [&](const std::string& n) { return n.contains(note); }), std::format("{} needs a note: {}", query, note));
+    db.expect(query, want);
+  };
+  const std::string_view early = "looks for its groups where t is read";
+  const auto inner = [](std::string_view having) { return std::format("(select g, sum(v) as s from t, part where w = n and kind = 1 group by g{}) x", having); };
+  expect(std::format("select k, s from few, {} where k = g and a = 3 order by k", inner("")), early, once);
+  expect(std::format("select k, s from few, {} where k = g and a = 3 order by k", inner(" having sum(v) > 0")), early, positive);
+  expect("select k, b from twice where a = 3 and k in (select g from t, part where w = n and kind = 1 group by g having sum(v) > 0) order by 1, 2", early, both);
+
+  // The key is in the smaller table, so its rows look for the groups twice: before they are in a table, and after the join.
+  std::string sizes;
+  for (const auto& [size, sum] : groups([](const Row& r) { return std::optional(*r.w * 5); }))
+    if (size == 5 || size == 20) sizes += std::format("{}|{}\n", size, sum);
+  db.create("create table sizes (k bigint not null unique, a bigint not null)", "0,1\n5,7\n10,2\n15,3\n20,7\n25,4\n30,5\n35,6\n40,8\n");
+  expect("select k, s from sizes, (select size, sum(v) as s from t, part where w = n and kind = 1 group by size) x where k = size and a = 7 order by k", "looks for its groups where part is read", sizes);
+}
+
 /// What several subqueries read, or a total and the groups it is compared with, is read only once.
 void testSharedReads(WorkerPool& pool) {
   struct Row {
@@ -303,6 +365,53 @@ void testGroupsInJoin(WorkerPool& pool) {
     std::ranges::sort(got), std::ranges::sort(want);
     check(got == want, std::format("{} orders with the same key: {} groups instead of {}", copies, got.size(), want.size()));
   }
+}
+
+/// So many groups with a few rows each that it matters how the planner makes them.
+void testManyGroups(WorkerPool& pool) {
+  constexpr int kBuyers = 40'000, kSales = 60'000, kLands = 30; // rows
+  const auto buyerOf = [](int sale) { return static_cast<int>(int64_t{sale} * 48'271 % 45'007); }; // some of them do not exist
+  const auto flagOf = [](int sale) { return "ANR"[sale % 7 % 3]; };
+  const auto dayOf = [](int sale) { return sale % 5; };
+  std::string buyers, sales, lands;
+  for (int i = 0; i < kBuyers; ++i) buyers += std::format("{},{},b{}\n", i, i * 11 % (kLands + 2), i); // and some lands do not
+  for (int i = 0; i < kSales; ++i) sales += std::format("{},{},{},{}\n", buyerOf(i), flagOf(i), dayOf(i), i % 1000);
+  for (int i = 0; i < kLands; ++i) lands += std::format("{},land {}\n", i, i);
+  Database db(pool);
+  db.create("create table buyer (b bigint not null unique, land bigint not null, name varchar not null)", buyers);
+  db.create("create table sale (s bigint not null, flag char(1) not null, day bigint not null, v bigint not null)", sales);
+  db.create("create table land (n bigint not null unique, title varchar not null)", lands);
+  const auto sale = db.catalog().find("sale");
+  check(sale->distinct(*sale->find("flag")) == 3 && sale->distinct(*sale->find("v")) == 1000, "letters that are in use, and a range of numbers");
+
+  const auto expect = [&](const std::string& query, std::string_view note, const sql::PlannerOptions& options, Lines want) {
+    std::vector<std::string> notes;
+    sql::PlannerOptions noting = options;
+    noting.notes = &notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = noting});
+    check(std::ranges::any_of(notes, [&](const std::string& n) { return n.contains(note); }), std::format("{} needs a note: {}", query, note));
+    Lines got = sql::runInAllWays(db.compiler(), db.catalog(), query, pool);
+    std::ranges::sort(got), std::ranges::sort(want);
+    check(got == want, std::format("{}: {} groups instead of {}", query, got.size(), want.size()));
+  };
+  const auto sumsOf = [&](auto&& keyOf) {
+    std::map<std::string, int> sums;
+    for (int i = 0; i < kSales; ++i)
+      if (const std::string key = keyOf(i); !key.empty()) sums[key] += i % 1000;
+    Lines lines;
+    for (const auto& [key, sum] : sums) lines.push_back(std::format("{}|{}", key, sum));
+    return lines;
+  };
+  // The join with the lands would be faster as the last one, but then the groups could not be in the table of buyers.
+  const std::string joined = "select b, name, title, sum(v) from sale, buyer, land where s = b and land = n and flag = 'R' group by b, name, title";
+  const Lines buyersOfR = sumsOf([&](int i) {
+    const int b = buyerOf(i), land = b * 11 % (kLands + 2);
+    return flagOf(i) == 'R' && b < kBuyers && land < kLands ? std::format("{}|b{}|land {}", b, b, land) : "";
+  });
+  expect(joined, "sale x (buyer x land)", {}, buyersOfR);
+  expect(joined, "in the entries of the join with buyer", {}, buyersOfR);
+  expect(joined, "sale x buyer x land", {.orderToFuse = sql::Use::Never}, buyersOfR);
+  expect("select s, day, v, sum(v) from sale group by s, day, v", "after all rows were divided by their keys", {}, sumsOf([&](int i) { return std::format("{}|{}|{}", buyerOf(i), dayOf(i), i % 1000); }));
 }
 
 /// More columns, tables and sums than there are registers, and than a small plan has room for without allocating.
@@ -430,8 +539,10 @@ void testSql(WorkerPool& pool) {
   testQueries(pool);
   testManyMatches(pool);
   testSumOfJoinedKey(pool);
+  testFewGroups(pool);
   testSharedReads(pool);
   testGroupsInJoin(pool);
+  testManyGroups(pool);
   testWidePlans(pool);
   testErrors(pool);
   testLifetime();

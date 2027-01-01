@@ -212,6 +212,8 @@ struct HashProbe {
 enum class Grouping : uint8_t {
   Array, // with a group for every possible combination, so only keys with few values are allowed. Groups have the order of their keys
   Hash,
+  Partitioned, // like Hash, but workers do not look for the group of a row before all rows are there. Better if most groups
+               // have only a few rows, and otherwise only slower
   Shared, // like Array, but there is only one, in which all workers change the groups by atomic instructions. So there can
           // be many groups, but no sums of doubles
   Local,  // like Shared, but each worker adds up in arrays of its own, which are added to the groups at the end. Only for

@@ -132,12 +132,13 @@ and how many different values it has, which columns are unique, and whether neig
 
 | Choice | Alternatives | What decides |
 |---|---|---|
-| Order of joins | all without cross products up to 12 relations, else as written | the cost of filling and probing each table, and of mispredicted branches. `a = c` is added if `a = b` and `b = c` |
+| Order of joins | all without cross products up to 12 relations, else as written | the cost of filling and probing each table, of mispredicted branches, and of groups that cannot be in the last table. `a = c` is added if `a = b` and `b = c` |
 | Table of a join | hashed, or direct with an entry for each possible key | bytes to clear, cache misses, and whether the rows come in the order of the key |
 | Groups | an array for each worker; one that all share, with atomic updates; the same with sums of their own for each worker; a hash table | how many combinations of keys are possible, how many rows and groups there are, workers and the memory limit |
+| Hash table of groups | each worker looks for the group of a row at once, or divides the rows by their keys first | the latter if there are more groups than a worker finds in its cache, or many with fewer than four rows each, unless the rows come in the order of the key |
 | Join and `GROUP BY` of its key | the groups in the entries of the join, as in the handwritten Q3, or one after the other | the key of the join has to decide the group, and no row may have two partners |
 | `GROUP BY` over an outer join | before or after the join | before, if each group has a single row of the other side |
-| Groups of a subquery | all, or only those that somebody looks for | how many rows look for one, and how many the subquery reads |
+| Groups of a subquery | all, or only those that somebody looks for, and these before or after the other joins of the subquery | how many rows look for one, how many the subquery reads, and what its joins cost |
 | Subqueries with `<>` or `<` | one pass over a table for all that compare the same key, or one for each | one pass |
 | A total next to its groups | the sum of the groups, or the same joins again | the groups, if the subquery has the same tables and conditions |
 | Filters | vectors that select rows first, or a branch in the loop | vectors, unless nearly all rows stay |
@@ -148,9 +149,8 @@ makes tables with random types, scales, orders of columns and nulls, and random 
 every choice forced the other way, serial and parallel, and compare all results with DuckDB. `build/umbrette choices data/sf1`
 times the same alternatives.
 
-With eight workers, 16 of the 22 queries take at most 1.25 times as long as the handwritten plans at SF1, and Q1 and Q3 less. Q11
-and Q16 take about twice as long, because their groups have one or two rows each. The geometric mean of all
-queries is 1.1 to 1.2 times as long. From text to code it is 4 to 44 us. All numbers are in [docs/measurements.md](docs/measurements.md).
+With eight workers, 19 of the 22 queries take at most 1.25 times as long as the handwritten plans at SF1, and 7 of them less. Q11
+takes 1.9 times as long and Q16 1.4 times. The geometric mean of all queries is 1.08 at SF1 and 1.03 at SF10. From text to code it is 4 to 44 us. All numbers are in [docs/measurements.md](docs/measurements.md).
 
 What is not there: outer joins to both sides or without an equal key, set operations, window functions, `ROLLUP`,
 `CUBE` and `GROUPING SETS`, `FILTER`, two different `DISTINCT` aggregates in one query, rounding, queries without

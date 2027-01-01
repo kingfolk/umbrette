@@ -75,7 +75,8 @@ enum class Op : uint8_t {
   Insert, // address of a new entry of `offset` bytes in the hash table at frame + b; `bytes` = size of the keys
   Append, // address of a new row of `offset` bytes in the row store whose access is at frame + b
   Upsert, // address of the group with the `bytes` keys at operands()[a], 8 bytes each, in the row store at frame + b. It
-          // is a new row if the worker does not find it at once, so there can be several rows for a group
+          // is a new row if the worker does not find it at once, so there can be several rows for a group. `bytes` can have
+          // kParted as well
   Init,   // like Store, but only if the Upsert just before has made a new row
   Store,  // a = value, b = address, offset = field, bytes = its size
   Claim,  // like Store for a value that is not zero, but ends the query if the field was not zero before. Workers can do
@@ -103,6 +104,8 @@ enum Place : uint8_t {
   kOwn = 1,    // not its address but its position, for sums in arrays of the worker
   kInside = 2, // the table does not end before it for sure
 };
+/// Added to the number of keys of an Upsert that always makes a new row, in one of the worker's RowParts.
+inline constexpr uint8_t kParted = 8;
 /// Stands for the entry that a lookup has not found. All its bytes are zero, except that the link is not an address.
 inline constexpr uint32_t kNoEntryBytes = 4096;
 extern const std::byte* const kNoEntry;
@@ -124,6 +127,7 @@ struct Table {
   bool dense;
   bool rows = false;
   uint8_t keys = 0; // of the groups in a row store
+  bool parted = false; // which divides them at once
   bool merged = false; // the runtime may add up new entries with the same key
   // Filled in by boundSums(), for the field of an entry for which they are worst:
   uint64_t added = 0;         // the most by which the pipeline raises it, or UINT64_MAX
@@ -243,7 +247,8 @@ public:
   /// A new row of a RowStore, with any content.
   ValueId newRow(uint32_t storeOffset, uint32_t rowBytes);
   /// A row begins with its keys. What is not set by `init`, which has to follow at once, is zero in new rows.
-  ValueId upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<const ValueId> keys);
+  /// If `parted`, every row is a new one.
+  ValueId upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<const ValueId> keys, bool parted = false);
   void init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
@@ -271,7 +276,7 @@ public:
   uint64_t maxRows() const { return maxRows_; }
   /// How often the end of the pipeline can be reached: joins can pass on several matches for a row.
   uint64_t rowBound() const { return rowBound_; }
-  std::span<const ValueId> keysOf(const Inst& upsert) const { return std::span(operands_).subspan(upsert.a, upsert.bytes); }
+  std::span<const ValueId> keysOf(const Inst& upsert) const { return std::span(operands_).subspan(upsert.a, upsert.bytes & ~kParted); }
   std::span<const Inst> insts() const { return insts_; }
   const Inst& operator[](ValueId v) const { return insts_[v.index]; }
   Range range(ValueId v) const { return ranges_[v.index]; }

@@ -247,10 +247,12 @@ class Queries:
             return "d a, d b", Scope(columns("d", "a") + columns("d", "b")), [f"a.d_id {r.choice(['=', '<'])} b.d_id"]
         if p < .93:
             return "d left join f on d_id = f_d", Scope(columns("f") + columns("d")), []
-        inner = Scope(columns("f"))
+        inner, tables = Scope(columns("f")), "f where "
+        if r.random() < .5:  # groups of a join
+            inner, tables = Scope(columns("f") + columns("e")), "f, e where f_d = e_d and f_n = e_n and "
         value, kind = self.aggregate(inner)
         made = [("k", next(c for c in t["f"].columns if c.name == "f_d")), ("v", Column("v", kind, "", True))]
-        return f"d, (select f_d as k, {value} as v from f where {self.condition(inner)} group by f_d) g", Scope(columns("d") + made), ["k = d_id"]
+        return f"d, (select f_d as k, {value} as v from {tables}{self.condition(inner)} group by f_d) g", Scope(columns("d") + made), ["k = d_id"]
 
     def subquery(self, s):
         r = self.r
@@ -276,8 +278,10 @@ class Queries:
             return f"{r.choice(['', 'not '])}exists (select * from f x where x.f_d = {k} and x.f_id <> f_id{also})"
         if p < .85:
             a, kind = self.aggregate(f)
+            joined = r.choice(["", "", ", e y", ", d y"])
+            on = {"": "", ", e y": " and x.f_d = y.e_d and x.f_n = y.e_n", ", d y": " and x.f_n = y.d_id"}[joined]
             if kind in ("int", "dec", "double") and (a.startswith("count") or a.startswith("sum") or a.startswith("avg")):
-                return f"{self.number(s, 0)[0]} {r.choice(['<', '>='])} (select {a} from f x where x.f_d = {k}{also})"
+                return f"{self.number(s, 0)[0]} {r.choice(['<', '>='])} (select {a} from f x{joined} where x.f_d = {k}{on}{also})"
         if p < .95:
             a, kind = self.aggregate(f)
             if kind in ("int", "dec", "double") and not a.startswith("m"):

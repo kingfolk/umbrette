@@ -120,8 +120,8 @@ struct Computed {
   ExprId value;
   bool operator==(const Computed&) const = default;
 };
-/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild or any
-/// column of the Aggregate. Null if there is no entry.
+/// Of a HashProbe or GroupJoin: what the entry that it finds keeps, which is a Computed column of the HashBuild, or any
+/// column of the Aggregate or GroupJoin. Null if there is no entry.
 struct FromEntry {
   ColumnId kept;
   bool operator==(const FromEntry&) const = default;
@@ -188,8 +188,8 @@ enum class Join : uint8_t {
   Outer, // like Inner, but rows without an entry stay as well
   Mark,  // all rows; the column Found tells whether there is an entry
 };
-/// Looks into `build`, a HashBuild or an Aggregate that is Shared or Local. No entry has the keys of a row if one of them
-/// is null.
+/// Looks into `build`, a HashBuild, an Aggregate that is Shared or Local, or a GroupJoin, of which only entries with a row
+/// count. No entry has the keys of a row if one of them is null.
 struct HashProbe {
   NodeId input, build;
   List<ExprId> keys;

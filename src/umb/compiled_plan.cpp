@@ -281,6 +281,11 @@ private:
   }
   Pipe& pipeOf(NodeId sink) { return pipes_[nodes_[sink.index].pipe]; }
   const Pipe& pipeOf(NodeId sink) const { return pipes_[nodes_[sink.index].pipe]; }
+  /// The node that has made the entries in which a probe looks.
+  NodeId tableOf(NodeId build) const {
+    const auto* join = std::get_if<GroupJoin>(&node(build));
+    return join ? join->build : build;
+  }
   static bool isDirect(const Node& n) {
     if (const auto* build = std::get_if<HashBuild>(&n)) return build->placement == Placement::Direct;
     const auto* a = std::get_if<Aggregate>(&n);
@@ -353,8 +358,9 @@ private:
     const auto use = [&](NodeId table, Access access, uint32_t keyCount) -> Duplicates {
       const auto* filling = std::get_if<HashBuild>(&node(table));
       const auto* groups = std::get_if<Aggregate>(&node(table));
-      if (!filling && (access == Access::Update || !isDirect(node(table)))) fail(std::format("needs a hash build to look into, not a {}", nameOf(node(table))));
-      const uint32_t keys = filling ? filling->keys.count : groups->keys.count;
+      const auto* join = std::get_if<GroupJoin>(&node(table));
+      if (!filling && (access == Access::Update || (!join && !isDirect(node(table))))) fail(std::format("needs a hash build to look into, not a {}", nameOf(node(table))));
+      const uint32_t keys = filling ? filling->keys.count : join ? join->keys.count : groups->keys.count;
       if (keys != keyCount) fail(std::format("looks for {} keys in a table with {}", keyCount, keys));
       const uint32_t filledBy = nodes_[table.index].pipe;
       uses.push_back({filledBy, access});
@@ -678,8 +684,8 @@ private:
           if (const auto* join = std::get_if<GroupJoin>(&from)) build = &join->build;
           expect(build);
           const Column& kept = this->column(c.kept);
-          const bool isKept = std::holds_alternative<HashBuild>(node(*build)) ? std::holds_alternative<Computed>(kept.value)
-                                                                              : std::holds_alternative<GroupKey>(kept.value) || std::holds_alternative<Aggregated>(kept.value);
+          const bool isKept = std::holds_alternative<Aggregated>(kept.value) || std::holds_alternative<GroupKey>(kept.value) ||
+                              (std::holds_alternative<HashBuild>(node(*build)) ? std::holds_alternative<Computed>(kept.value) : std::holds_alternative<FromEntry>(kept.value));
           if (kept.node != *build || !isKept)
             fail(std::format("the entries of node {} do not keep column {}", build->index, c.kept.index));
           take(resolve(c.kept));
@@ -835,7 +841,7 @@ private:
             const Column& c = plan_.columns[r.column.index];
             if (std::holds_alternative<Project>(node(c.node))) return self(self, std::get<Computed>(c.value).value);
             const auto* kept = std::get_if<FromEntry>(&c.value);
-            const ColumnId counted = kept ? kept->kept : r.column;
+            const ColumnId counted = kept ? kept->kept : r.column; // both are still there when the pipeline begins
             const auto* a = std::get_if<Aggregated>(&plan_.columns[counted.index].value);
             if (!a || (a->function != Function::Count && a->function != Function::CountRows)) return false;
             if (p.measured.index != kNone && p.measured != counted) return false;
@@ -850,6 +856,7 @@ private:
   }
 
   void checkKeys(List<ExprId> list, NodeId build, bool keepsNulls) {
+    build = tableOf(build);
     Pipe& filling = pipeOf(build);
     const auto parts = keys(filling);
     const auto mine = items(plan_.exprLists, list);
@@ -1288,6 +1295,8 @@ private:
                                           },
                                           [&](const auto&) UMB_INLINE -> const Layout* { return &layout[p.store].row; }});
   }
+  /// The field that tells for the entries of this pipeline whether there is a row.
+  const Handle& presentIn(const Pipe& p) const { return std::holds_alternative<GroupJoin>(node(p.sink)) ? states_[p.count].field : p.present; }
   /// Where a field lies in a row of this pipeline: in the group, in the entry or, if it is a single one, in the state.
   uint32_t offsetOf(const Pipe& p, const Handle& field) const { return p.fields ? p.fields->offsetOf(field) : result_.layout_.offsetOf(field); }
 
@@ -1406,21 +1415,31 @@ private:
   }
 
   void translate(NodeId id, const HashProbe& probe) {
-    const Pipe& filling = pipeOf(probe.build);
+    const Pipe& filling = pipeOf(tableOf(probe.build));
     const bool keeps = probe.join != Join::Inner && probe.join != Join::Semi; // rows without an entry
-    if (isDirect(node(probe.build))) {
-      const ir::ValueId present = findDirect(id, filling, probe.keys, keeps);
-      if (!keeps) fn_->filter(std::span(&present, 1));
-      if (probe.join != Join::Anti) return;
-      const ir::ValueId none = fn_->inRange(nodes_[id.index].present, {0, 0});
-      return fn_->filter(std::span(&none, 1));
+    const auto* joined = std::get_if<GroupJoin>(&node(probe.build));
+    const auto filterPresent = [&] {
+      ir::ValueId& present = nodes_[id.index].present;
+      if (joined) { // only these entries have a row
+        const Pipe& from = pipeOf(probe.build);
+        present = fn_->field(nodes_[id.index].entry, offsetOf(from, states_[from.count].field), sizeof(uint64_t), {0, std::min<uint64_t>(from.rowBound, INT64_MAX)});
+      }
+      if (keeps && probe.join != Join::Anti) return;
+      const ir::ValueId fits = fn_->inRange(present, keeps ? ir::Range{0, 0} : ir::Range{1, UINT64_MAX});
+      fn_->filter(std::span(&fits, 1));
+    };
+    if (isDirect(node(tableOf(probe.build)))) {
+      findDirect(id, filling, probe.keys, keeps, !joined);
+      return filterPresent();
     }
     const StateLayout::Table& table = result_.layout_[filling.hashed];
     const bool each = table.repeated == Repeated::Stays && (probe.join == Join::Inner || probe.join == Join::Outer);
     const ir::ValueId key = keyOf(filling, probe.keys, keeps);
     nodes_[id.index].entry = fn_->lookup(table.offset, table.entry.stride(), key, table.keyBytes, (each ? ir::kEach : 0) | (keeps ? ir::kOptional : 0), filling.rowsOut);
     nodes_[id.index].found = kNever;
+    nodes_[id.index].present = {kNone};
     filtersText_ = false;
+    if (joined) return filterPresent();
     if (probe.join != Join::Anti) return;
     const ir::ValueId none = fn_->compare(ir::Relation::Equal, linkOf(id), fn_->constant(ir::kNoLink));
     fn_->filter(std::span(&none, 1));
@@ -1505,15 +1524,16 @@ private:
     position = fn_->wrap(ir::Op::Add, position, fn_->constant(1));
     return {fn_->wrap(ir::Op::Add, masked(position, valid), fn_->constant(UINT64_MAX)), false}; // zero gets the largest number
   }
-  /// Looks an entry up for the node. Returns the condition that there is one.
-  ir::ValueId findDirect(NodeId id, const Pipe& filling, List<ExprId> list, bool keepsAll) {
+  /// Looks an entry up for the node. Returns the condition that there is one, if `reads` says that it is of interest.
+  ir::ValueId findDirect(NodeId id, const Pipe& filling, List<ExprId> list, bool keepsAll, bool reads = true) {
     const StateLayout::Dense& table = result_.layout_[filling.direct];
     const auto [position, inside] = positionOf(filling, list, keepsAll);
     NodeInfo& info = nodes_[id.index];
     info.entry = fn_->at(table.offset, table.entry.stride(), position, (inside ? ir::kInside : 0) | (keepsAll && !inside ? ir::kOptional : 0));
     info.found = kNever;
-    info.present = fn_->field(info.entry, table.entry.offsetOf(filling.present), filling.presentBytes, {0, filling.presentLargest});
     filtersText_ = false;
+    if (!reads) return kNever;
+    info.present = fn_->field(info.entry, table.entry.offsetOf(filling.present), filling.presentBytes, {0, filling.presentLargest});
     return fn_->inRange(info.present, {1, UINT64_MAX});
   }
   void fillDirect(const Pipe& p) {
@@ -2096,7 +2116,7 @@ private:
   Number make(const Column& column, const ColumnInfo& info) {
     const auto field = [&](const Pipe& from, const Handle& handle, uint32_t more, uint8_t bytes, ir::Range r) {
       const NodeInfo& at = nodes_[column.node.index];
-      if (at.present.index != kNone && !more && handle == from.present) return at.present;
+      if (at.present.index != kNone && !more && handle == presentIn(from)) return at.present;
       return fn_->field(at.entry, offsetOf(from, handle) + more, bytes, r);
     };
     const auto inEntry = [&](const Pipe& from, const ColumnInfo& kept, bool optional) {
@@ -2124,21 +2144,24 @@ private:
         [&](const FromEntry& c) UMB_INLINE {
           const auto* probe = std::get_if<HashProbe>(&node(column.node));
           const bool optional = probe && probe->join == Join::Outer;
-          const Pipe& from = pipeOf(plan_.columns[c.kept.index].node);
-          const ColumnInfo& kept = columns_[c.kept.index];
+          ColumnId id = c.kept;
+          if (const auto* joined = std::get_if<FromEntry>(&plan_.columns[id.index].value)) id = joined->kept; // of a GroupJoin, whose entries these are
+          const Pipe& from = pipeOf(plan_.columns[id.index].node);
+          const ColumnInfo& kept = columns_[id.index];
           Number n;
           if (kept.key != kNone && (probe || at_ == column.node)) { // the row itself has it
             n = valueOf(items(plan_.exprLists, probe ? probe->keys : std::get<GroupJoin>(node(column.node)).keys)[kept.key]);
             n.valid = optional ? foundBy(column.node) : kNever, n.zeroIfNull = false;
             return n;
           }
-          if (const auto* a = std::get_if<Aggregated>(&plan_.columns[c.kept.index].value)) {
+          if (const auto* a = std::get_if<Aggregated>(&plan_.columns[id.index].value)) {
             n = ofAggregate(from, *a, kept, [&](const Handle& h, uint32_t more, uint8_t bytes, ir::Range r) { return field(from, h, more, bytes, r); });
             if (optional) n.zeroIfNull |= a->function == Function::Count || a->function == Function::CountRows, n.valid = bothOf(n.valid, foundBy(column.node));
             return n;
           }
           n = inEntry(from, kept, optional);
-          if (optional && !columns_[c.kept.index].encoding.nullable) n.valid = foundBy(column.node);
+          if (optional && !kept.encoding.nullable) n.valid = foundBy(column.node);
+          else if (optional && std::holds_alternative<GroupJoin>(node(probe->build))) n.valid = bothOf(n.valid, foundBy(column.node)); // the entry may be there without a row
           return n;
         },
         [&](const Found&) UMB_INLINE -> Number { return {.ir = foundBy(column.node)}; },

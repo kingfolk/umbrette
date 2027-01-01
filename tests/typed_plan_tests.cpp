@@ -385,7 +385,7 @@ private:
 
   std::multimap<Key, std::shared_ptr<const Row>> tableOf(NodeId id) {
     std::multimap<Key, std::shared_ptr<const Row>> table;
-    if (std::holds_alternative<Aggregate>(node(id))) {
+    if (std::holds_alternative<Aggregate>(node(id)) || std::holds_alternative<GroupJoin>(node(id))) {
       for (const Row& r : rowsOf(id))
         if (!hasNull(r.key)) table.emplace(r.key, std::make_shared<Row>(r));
       return table;
@@ -539,7 +539,7 @@ public:
   /// Returns whether the order of the result is defined.
   bool make() {
     for (uint64_t n = pick(3); n; --n) scalars_.push_back(scalar());
-    Stream s = scan(0);
+    Stream s = chance(8) ? groupJoin() : scan(0);
     for (uint64_t n = pick(3); n; --n) join(s);
     if (chance(3)) filter(s);
     if (chance(4)) collect(s);
@@ -767,7 +767,11 @@ private:
     };
     const auto unique = std::ranges::find_if(build.terms, &Term::unique);
     NodeId table;
-    if (unique != build.terms.end() && !build.multiplied && chance(2)) {
+    if (chance(4)) {
+      build = groupJoin();
+      table = build.node;
+      mine.push_back({column(s, decimal(0)).value_or(constant(decimal(0), 1)), decimal(0)});
+    } else if (unique != build.terms.end() && !build.multiplied && chance(2)) {
       match(unique->type, unique->value);
       if (chance(4)) match(kColor, column(build, kColor));
       if (chance(3)) std::ranges::reverse(mine), std::ranges::reverse(theirs);
@@ -796,6 +800,27 @@ private:
     }
   }
 
+  /// Rows of one table, grouped by the unique key of another one.
+  Stream groupJoin() {
+    Stream build = scan(1 + static_cast<uint32_t>(pick(2))), s = scan(static_cast<uint32_t>(pick(2)));
+    if (chance(3)) join(s);
+    const Placement placement = chance(2) ? Placement::Direct : Placement::Hashed;
+    const Value key = std::ranges::find_if(build.terms, &Term::unique)->value;
+    const NodeId table = b_.hashBuild(build.node, key, chance(2) && placement == Placement::Hashed ? Duplicates::Drop : Duplicates::Refuse, placement);
+    const NodeId groups = b_.groupJoin(s.node, table, *column(s, decimal(0)));
+    Stream all{groups, {}, false, true};
+    for (uint64_t n = 1 + pick(4); n; --n) {
+      const size_t i = chance(3) ? 0 : pick(build.terms.size()); // most often the key
+      const Term& t = build.terms[i];
+      const ColumnId c = b_.fromEntry(groups, b_.computed(table, t.value));
+      if (std::ranges::find(all.columns, c) != all.columns.end()) continue;
+      all.terms.push_back({b_.value(c), t.type, {}, t.exact, t.unique}), all.columns.push_back(c);
+      if (chance(3)) s.terms.push_back({b_.value(c), t.type, {}, t.exact}); // can be aggregated, too
+    }
+    addAggregates(s, all, Grouping::Shared);
+    return all;
+  }
+
   void aggregate(Stream& s) {
     const Grouping grouping = std::array{Grouping::Hash, Grouping::Hash, Grouping::Shared, Grouping::Local}[pick(4)];
     std::vector<Term> keys;
@@ -819,18 +844,23 @@ private:
     for (const Term& k : keys) values.push_back(k.value);
     const NodeId groups = b_.aggregate(s.node, values, grouping);
     Stream all{groups, {}, false, true};
-    const auto add = [&](ColumnId c, Type type, bool exact) {
-      if (std::ranges::find(all.columns, c) != all.columns.end()) return;
-      all.terms.push_back({b_.value(c), type, {}, exact}), all.columns.push_back(c);
-    };
-    for (uint32_t i = 0; i < keys.size(); ++i) add(b_.groupKey(groups, i), keys[i].type, true);
+    for (uint32_t i = 0; i < keys.size(); ++i) add(all, b_.groupKey(groups, i), keys[i].type, true);
+    addAggregates(s, all, grouping, keys);
+    s = all;
+  }
+  void add(Stream& all, ColumnId c, Type type, bool exact) {
+    if (std::ranges::find(all.columns, c) != all.columns.end()) return;
+    all.terms.push_back({b_.value(c), type, {}, exact}), all.columns.push_back(c);
+  }
+  void addAggregates(const Stream& s, Stream& all, Grouping grouping, std::span<const Term> keys = {}) {
+    const NodeId groups = all.node;
+    const auto add = [&](ColumnId c, Type type, bool exact) { this->add(all, c, type, exact); };
     if (grouping == Grouping::Local) {
       for (uint64_t n = 1 + pick(3); n; --n) {
         if (chance(3)) add(b_.countRows(groups), {.kind = Kind::Count}, true);
         else if (chance(3)) add(b_.aggregated(groups, Function::Count, value(s, kDouble, 1)), {.kind = Kind::Count}, true);
         else add(b_.sum(groups, positive(s)), decimal(2), true);
       }
-      s = all;
       return;
     }
     for (uint64_t n = 1 + pick(6); n; --n) {
@@ -862,7 +892,6 @@ private:
       }
       }
     }
-    s = all;
   }
 
   /// A value from a query with a single row.

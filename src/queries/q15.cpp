@@ -27,7 +27,7 @@ struct Q15 {
     p.scan(t.supplier, [](auto s) { s.at(&State::suppliers, s[Supplier::suppkey]).set(&SupplierEntry::row, just(s.row())); });
     p.scan(t.lineitem, [&](auto s) {
       s.filter(s[Lineitem::shipdate] >= date(q.year, q.month, 1), s[Lineitem::shipdate] < addMonths(q.year, q.month, 3));
-      s.at(&State::suppliers, s[Lineitem::suppkey])[&SupplierEntry::revenue] += discountedPrice(s);
+      s.own(&State::suppliers, s[Lineitem::suppkey])[&SupplierEntry::revenue] += discountedPrice(s);
     });
   }
 

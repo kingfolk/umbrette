@@ -12,6 +12,7 @@ struct Morsel {
   uint64_t begin, end;           // rows [begin, end), or positions in `selection` if the code uses one
   const uint16_t* selection = {}; // rows to process, relative to `base`
   uint64_t base = 0;
+  void* const* own = {}; // the worker's array for each of the pipeline's OwnSums
 };
 
 /// Adds the morsel's rows to `state`, which no other thread uses. After Overflow the content of `state` is meaningless.

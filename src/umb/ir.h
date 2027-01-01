@@ -47,7 +47,7 @@ enum class Op : uint8_t {
   Lookup, // address of the entry with key a in the hash table at state + b; skips the row if there is none.
           // `bytes` is the size of the table's keys
   At,     // address of entry a of the dense table at state + b, `offset` = entry size; skips the row if the
-          // table ends before it
+          // table ends before it. If bytes = 1 it is not the address but a, for sums in arrays of the worker
   Field,  // a = address, offset = field, bytes = its size. A value, but one that depends on when it is read
   Insert, // address of a new entry of `offset` bytes in the hash table at state + b; `bytes` as for Lookup
   Store,  // a = value, b = address, offset = field, bytes = its size
@@ -71,6 +71,16 @@ struct Table {
   bool dense;
 };
 
+/// A sum in the entries of a dense table for which each worker has an array of its own. The runtime adds the
+/// arrays to the entries at the end. A count has one byte there, and when this is full, the generated code adds
+/// 256 to the entry. So the arrays are small, and workers hardly ever write to the same cache lines.
+struct OwnSum {
+  uint32_t stateOffset; // of the table
+  uint32_t entryBytes;
+  uint32_t field;
+  uint8_t bytes; // 1 or 8
+};
+
 /// Accumulator target: a field of the state itself, kept in a register during the loop.
 inline constexpr uint32_t kState = UINT32_MAX;
 
@@ -88,7 +98,7 @@ class Function {
 public:
   /// `maxRows` bounds how many rows one state will ever see, over all morsels.
   Function(std::pmr::memory_resource* arena, uint64_t maxRows)
-      : maxRows_(maxRows), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena), mapBytes_(arena) {}
+      : maxRows_(maxRows), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena), ownSums_(arena), mapBytes_(arena) {}
 
   ValueId constant(uint64_t v);
   ValueId load(uint32_t column, uint8_t bytes, Range range, uint32_t offset = 0);
@@ -108,7 +118,8 @@ public:
   /// Has to come before everything that has an effect, because the runtime applies it first.
   void like(uint32_t column, const LikePattern& pattern, bool wanted);
   ValueId lookup(uint32_t tableOffset, ValueId key, uint8_t keyBytes);
-  ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key);
+  /// With `own`, the result may only be the target of `sum` and `count`, which then use arrays of the worker.
+  ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own = false);
   ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes);
   ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
@@ -129,6 +140,11 @@ public:
   std::span<const ValueId> operands(const Inst& filter) const { return std::span(operands_).subspan(filter.a, filter.b); }
   /// Includes tables whose lookups and inserts are unreachable: an empty table still has to be built.
   std::span<const Table> tables() const { return tables_; }
+  std::span<const OwnSum> ownSums() const { return ownSums_; }
+  /// Whether an accumulator is one of these. They have the same order as the instructions.
+  bool isOwnSum(const Inst& i) const {
+    return (i.op == Op::Sum || i.op == Op::Count) && i.b != kState && insts_[i.b].op == Op::At && insts_[i.b].bytes;
+  }
   std::span<const uint8_t> mapBytes() const { return mapBytes_; }
   const std::optional<TextFilter>& text() const { return text_; }
   std::string dump() const;
@@ -147,6 +163,7 @@ private:
   std::pmr::vector<Range> intervals_;
   std::pmr::vector<ValueId> operands_;
   std::pmr::vector<Table> tables_;
+  std::pmr::vector<OwnSum> ownSums_;
   std::pmr::vector<uint8_t> mapBytes_;
   std::optional<TextFilter> text_;
 };

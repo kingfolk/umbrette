@@ -173,10 +173,10 @@ ValueId Function::lookup(uint32_t tableOffset, ValueId key, uint8_t keyBytes) {
   return append({.op = Op::Lookup, .bytes = keyBytes, .a = key.index, .b = tableOffset}, {0, kMax});
 }
 
-ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key) {
+ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own) {
   addTable({tableOffset, entryBytes, true});
   if (unreachable_) return constant(0);
-  return append({.op = Op::At, .offset = fieldOffset(entryBytes), .a = key.index, .b = tableOffset}, {0, kMax});
+  return append({.op = Op::At, .bytes = own, .offset = fieldOffset(entryBytes), .a = key.index, .b = tableOffset}, {0, kMax});
 }
 
 ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes) {
@@ -206,6 +206,10 @@ void Function::accumulate(Inst inst) {
       if (i.op == Op::Field && i.offset == inst.offset && sameTable(i.a, inst.b))
         throw CompileError("a pipeline cannot read a field that it aggregates");
   append(inst, {0, kMax});
+  if (isOwnSum(inst)) {
+    const Inst& at = insts_[inst.b];
+    ownSums_.push_back({at.b, at.offset, inst.offset, static_cast<uint8_t>(inst.op == Op::Count ? 1 : 8)});
+  }
 }
 
 void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
@@ -313,7 +317,9 @@ std::string Function::dump() const {
       for (ValueId v : operands(i)) out += std::format(" %{}", v.index);
       break;
     case Op::Lookup: out += std::format("%{} = lookup [state+{}], %{}", n, i.b, i.a); break;
-    case Op::At: out += std::format("%{} = [state+{}] + %{} * {}", n, i.b, i.a, unsigned{i.offset}); break;
+    case Op::At:
+      out += std::format("%{} = [state+{}] + %{} * {}{}", n, i.b, i.a, unsigned{i.offset}, i.bytes ? "  ; own sums" : "");
+      break;
     case Op::Field: out += std::format("%{} = field.u{} [%{}+{}]", n, i.bytes * 8, i.a, unsigned{i.offset}); break;
     case Op::Insert: out += std::format("%{} = insert [state+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
     case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;

@@ -85,7 +85,8 @@ public:
   /// The column as it is in memory. Loads it if nobody has needed it before, also while other threads do so. Throws
   /// std::runtime_error if its values are not what the schema says. The schema of a column is complete only afterwards.
   const void* load(uint32_t column) const;
-  /// How many different values the column has, at most and probably not much less.
+  /// About how many different values the column has: probably not much less if they have more than a byte, and else probably
+  /// only some rare ones more.
   uint64_t distinct(uint32_t column) const;
   /// Whether neighboring rows mostly have values that are close to each other, such as in a table that is sorted by them.
   /// Looks only at some rows.
@@ -97,6 +98,7 @@ private:
     std::once_flag once;
     LoadedColumn loaded;
     std::atomic<uint8_t> clustered = 0; // 1 if not, 2 if so, and 0 if nobody has asked yet
+    std::atomic<uint16_t> distinct = 0; // if it has bytes and somebody has asked
   };
   static uint64_t nextVersion();
   /// Positions of the texts that f makes of those in a column, in a dictionary of all of them.

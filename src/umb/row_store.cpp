@@ -5,13 +5,15 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 
 namespace umb {
 
 namespace {
-/// A directory for workers that have no groups yet.
+/// A directory for workers that have no groups yet, and the same for those that divide them.
 constinit uint64_t noGroups[2] = {};
+constinit RowPart noParts[kRowParts] = {};
 } // namespace
 
 RowList::RowList(uint64_t rows) : size_(rows), capacity_(rows) {
@@ -23,18 +25,72 @@ RowList::~RowList() {
 
 bool growRows(RowAccess* access) noexcept { return access->store->grow(*access); }
 
-void RowStore::open(uint32_t rowBytes, uint32_t keys, unsigned workers) {
+/// One row for each group among those with the same first bits of their hash.
+template <uint32_t kKeys> // how many, or 0 if only the store knows
+class RowStore::Groups {
+public:
+  Groups(const RowStore& store, uint64_t rows) : store_(store), bits_(static_cast<uint32_t>(std::bit_width(rows | 1))), table_(takeMemory(sizeof(uint64_t) << bits_)) {
+    if (!table_.zeroed) std::memset(table_.data, 0, sizeof(uint64_t) << bits_);
+  }
+  Groups(const Groups&) = delete;
+  ~Groups() { giveMemory(table_.data, sizeof(uint64_t) << bits_); }
+
+  /// Merges the row into the one of its group that came first. If it is the first, it calls `place`, which returns where the
+  /// row stays, and returns true.
+  template <class Place>
+  bool add(std::byte* row, bool& fits, Place&& place) {
+    uint64_t& slot = reinterpret_cast<uint64_t*>(table_.data)[hash(row) << kRowPartBits >> (64 - bits_)];
+    for (auto* found = reinterpret_cast<std::byte*>(slot); found; found = reinterpret_cast<std::byte*>(*reinterpret_cast<const uint64_t*>(found))) {
+      if (!isSame(found, row)) continue;
+      for (const RowMerge& m : store_.merges_) fits &= m.kind->merge(found + m.offset, row + m.offset, {m.bytes, 0, 1});
+      return false;
+    }
+    std::byte* const to = place();
+    std::memcpy(to, &slot, sizeof slot);
+    slot = reinterpret_cast<uint64_t>(to);
+    return true;
+  }
+
+private:
+  static uint64_t word(const std::byte* row) {
+    uint64_t key;
+    std::memcpy(&key, row + kGroupKeysAt, sizeof key);
+    return key;
+  }
+  uint64_t hash(const std::byte* row) const {
+    if constexpr (kKeys == 1) return word(row) * kHashFactor;
+    else return store_.hashOf(row);
+  }
+  bool isSame(const std::byte* a, const std::byte* b) const {
+    if constexpr (kKeys == 1) return word(a) == word(b);
+    else return std::memcmp(a + kGroupKeysAt, b + kGroupKeysAt, store_.keys_ * sizeof(uint64_t)) == 0;
+  }
+
+  const RowStore& store_;
+  const uint32_t bits_;
+  const Memory table_;
+};
+template <class F>
+auto RowStore::withKeys(F&& f) const {
+  return keys_ == 1 ? f.template operator()<1>() : f.template operator()<0>();
+}
+
+void RowStore::open(uint32_t rowBytes, uint32_t keys, unsigned workers, bool parted, std::span<const RowMerge> merges) {
   if (isOpen()) throw std::logic_error("a row store can be filled only once");
   rowBytes_ = rowBytes;
   keys_ = keys;
+  parted_ = parted;
+  merges_ = merges;
+  fits_ = true;
   workers_ = std::vector<Worker>(workers);
 }
 
 RowAccess RowStore::accessOf(unsigned worker) {
-  return {nullptr, nullptr, noGroups, 63, this, worker};
+  return {nullptr, nullptr, parted_ ? reinterpret_cast<uint64_t*>(noParts) : noGroups, 63, this, worker};
 }
 
 bool RowStore::grow(RowAccess& access) noexcept {
+  if (parted_) return growParts(access);
   Worker& w = workers_[access.worker];
   const size_t last = w.chunks.empty() ? 0 : w.chunks.back().bytes;
   const size_t bytes = std::max<size_t>(last ? std::min<size_t>(2 * last, std::max<size_t>(last, kLastChunk)) : kFirstChunk, rowBytes_);
@@ -86,7 +142,126 @@ uint64_t RowStore::hashOf(const std::byte* row) const {
   return hash;
 }
 
-Status RowStore::finish(std::span<const RowMerge> merges, WorkerPool& pool) {
+// ---- Groups that are divided at once ------------------------------------------------------------------
+
+uint64_t RowStore::Parts::rows(uint32_t part, uint32_t rowBytes) const {
+  uint64_t bytes = 0;
+  for (const Piece& p : pieces[part]) bytes += static_cast<uint64_t>(p.end - p.begin);
+  return (bytes - static_cast<uint64_t>(open[part].limit - open[part].cursor)) / rowBytes;
+}
+
+/// Gives a new piece to every part that is full, because the access does not tell which one it was.
+bool RowStore::growParts(RowAccess& access) {
+  Worker& w = workers_[access.worker];
+  if (!w.parts) {
+    w.parts = std::make_unique<Parts>();
+    access.directory = reinterpret_cast<uint64_t*>(w.parts->open.data());
+  }
+  Parts& p = *w.parts;
+  if (p.bytes >= (memoryInUse() > memoryLimit() / 2 ? p.mergeAt / 2 : p.mergeAt)) mergeOwn(p);
+  const size_t rows = std::max<size_t>(std::clamp(std::bit_floor(p.bytes >> 8), kFirstPiece, kLastPiece) / rowBytes_, 4), bytes = rows * rowBytes_;
+  for (uint32_t part = 0; part < kRowParts; ++part) {
+    if (p.open[part].cursor != p.open[part].limit) continue;
+    Piece piece;
+    if (!p.free.empty()) {
+      piece = p.free.back();
+      p.free.pop_back();
+    } else {
+      if (static_cast<size_t>(p.end - p.next) < bytes) {
+        const size_t chunk = std::max<size_t>(w.chunks.empty() ? kRowParts * bytes : std::min<size_t>(2 * w.chunks.back().bytes, std::max<size_t>(w.chunks.back().bytes, kLastChunk)), bytes);
+        if (memoryInUse() + chunk > memoryLimit()) return false;
+        std::byte* const memory = takeMemory(chunk).data;
+        w.chunks.push_back({memory, memory, chunk});
+        p.next = memory, p.end = memory + chunk;
+      }
+      piece = {p.next, p.next + bytes};
+      p.next += bytes;
+    }
+    p.bytes += static_cast<size_t>(piece.end - piece.begin);
+    p.pieces[part].push_back(piece);
+    p.open[part] = {piece.begin, piece.end};
+  }
+  return true;
+}
+
+/// Merges the rows of a worker if the first part says that it is worth it. As it waits longer and longer if not much goes
+/// away, a row is moved a few times at most.
+void RowStore::mergeOwn(Parts& p) {
+  const uint64_t before = p.rows(0, rowBytes_);
+  if (mergeOwn(p, 0) * 4 <= before * 3)
+    for (uint32_t part = 1; part < kRowParts; ++part) mergeOwn(p, part);
+  p.mergeAt = std::max(kMergeAt, 4 * p.bytes);
+}
+uint64_t RowStore::mergeOwn(Parts& p, uint32_t part) {
+  std::vector<Piece>& pieces = p.pieces[part];
+  if (pieces.empty()) return 0;
+  return withKeys([&]<uint32_t kKeys>() {
+    Groups<kKeys> groups(*this, p.rows(part, rowBytes_));
+    bool fits = true;
+    uint64_t kept = 0;
+    size_t last = 0;
+    std::byte* to = pieces[0].begin; // never ahead of the row that is read
+    p.forEachRow(part, rowBytes_, [&](std::byte* row) {
+      kept += groups.add(row, fits, [&] {
+        if (to == pieces[last].end) to = pieces[++last].begin;
+        if (to != row) std::memcpy(to, row, rowBytes_);
+        return std::exchange(to, to + rowBytes_);
+      });
+    });
+    if (!fits) fits_.store(false, std::memory_order_relaxed);
+    for (; pieces.size() > last + 1; pieces.pop_back()) {
+      p.bytes -= static_cast<size_t>(pieces.back().end - pieces.back().begin);
+      p.free.push_back(pieces.back());
+    }
+    p.open[part] = {to, pieces.back().end};
+    return kept;
+  });
+}
+
+Status RowStore::mergeParts(WorkerPool& pool) {
+  std::array<uint64_t, kRowParts + 1> begins{};
+  for (const Worker& w : workers_)
+    for (uint32_t part = 0; w.parts && part < kRowParts; ++part) begins[part + 1] += w.parts->rows(part, rowBytes_);
+  std::partial_sum(begins.begin(), begins.end(), begins.begin());
+  const uint64_t count = begins.back();
+  RowList sorted(count);
+  std::array<uint64_t, kRowParts> sizes{};
+  pool.parallelFor(kRowParts, count < 1 << 12 ? kRowParts : 1, [&](unsigned, uint64_t part, uint64_t end) {
+    withKeys([&]<uint32_t kKeys>() {
+      for (; part < end; ++part) {
+        if (begins[part] == begins[part + 1]) continue;
+        Groups<kKeys> groups(*this, begins[part + 1] - begins[part]);
+        const std::byte** const first = sorted.data() + begins[part];
+        const std::byte** out = first;
+        bool fits = true;
+        for (const Worker& w : workers_)
+          if (w.parts) w.parts->forEachRow(static_cast<uint32_t>(part), rowBytes_, [&](std::byte* row) {
+            if (groups.add(row, fits, [&] { return row; })) *out++ = row;
+          });
+        sizes[part] = static_cast<uint64_t>(out - first);
+        if (!fits) fits_.store(false, std::memory_order_relaxed);
+      }
+    });
+  });
+  return keep(std::move(sorted), begins, sizes);
+}
+
+/// The rows at the beginning of each part are the result.
+Status RowStore::keep(RowList&& sorted, std::span<const uint64_t> begins, std::span<const uint64_t> sizes) {
+  uint64_t total = 0;
+  for (size_t part = 0; part < sizes.size(); ++part) {
+    std::memmove(sorted.data() + total, sorted.data() + begins[part], sizes[part] * sizeof(std::byte*));
+    total += sizes[part];
+  }
+  sorted.shrink(total);
+  rows_ = std::move(sorted);
+  return fits_ ? Status::Ok : Status::Overflow;
+}
+
+// ---- The end of the filling ------------------------------------------------------------------------------
+
+Status RowStore::finish(WorkerPool& pool) {
+  if (parted_) return mergeParts(pool);
   bool merging = false;
   unsigned active = 0;
   std::vector<const Chunk*> chunks;
@@ -104,7 +279,7 @@ Status RowStore::finish(std::span<const RowMerge> merges, WorkerPool& pool) {
       count += static_cast<uint64_t>(c.end - c.begin) / rowBytes_;
     }
   }
-  if (keys_ && merging) return mergeGroups(merges, pool);
+  if (keys_ && merging) return mergeGroups(pool);
   rows_ = RowList(count);
   pool.parallelFor(chunks.size(), count < 1 << 14 ? chunks.size() : 1, [&](unsigned, uint64_t i, uint64_t end) {
     for (; i < end; ++i) {
@@ -115,8 +290,8 @@ Status RowStore::finish(std::span<const RowMerge> merges, WorkerPool& pool) {
   return Status::Ok;
 }
 
-Status RowStore::mergeGroups(std::span<const RowMerge> merges, WorkerPool& pool) {
-  constexpr uint32_t kPartBits = 6, kParts = 1 << kPartBits;
+Status RowStore::mergeGroups(WorkerPool& pool) {
+  constexpr uint32_t kPartBits = kRowPartBits, kParts = kRowParts;
   const auto partOf = [](uint64_t hash) { return hash >> (64 - kPartBits); };
   std::vector<const Chunk*> chunks;
   uint64_t count = 0;
@@ -147,43 +322,22 @@ Status RowStore::mergeGroups(std::span<const RowMerge> merges, WorkerPool& pool)
 
   // The first row of a group takes in the others and stays.
   std::array<uint64_t, kParts> sizes{};
-  std::atomic<bool> fits = true;
   pool.parallelFor(kParts, count < 1 << 12 ? kParts : 1, [&](unsigned, uint64_t part, uint64_t end) {
-    for (; part < end; ++part) {
-      const std::byte** const rows = sorted.data() + begins[part];
-      const uint64_t n = begins[part + 1] - begins[part];
-      const auto bits = static_cast<uint32_t>(std::bit_width(n | 1));
-      const Memory table = takeMemory(sizeof(uint64_t) << bits);
-      auto* const slots = reinterpret_cast<uint64_t*>(table.data);
-      if (!table.zeroed) std::memset(slots, 0, sizeof(uint64_t) << bits);
-      uint64_t kept = 0;
-      for (uint64_t i = 0; i < n; ++i) {
-        auto* const row = const_cast<std::byte*>(rows[i]); // it belongs to this store
-        uint64_t& slot = slots[hashOf(row) << kPartBits >> (64 - bits)];
-        auto* found = reinterpret_cast<std::byte*>(slot);
-        while (found && std::memcmp(found + kGroupKeysAt, row + kGroupKeysAt, keys_ * sizeof(uint64_t)) != 0)
-          found = reinterpret_cast<std::byte*>(*reinterpret_cast<const uint64_t*>(found));
-        if (!found) {
-          std::memcpy(row, &slot, sizeof slot);
-          slot = reinterpret_cast<uint64_t>(row);
-          rows[kept++] = row;
-          continue;
+    withKeys([&]<uint32_t kKeys>() {
+      for (; part < end; ++part) {
+        const std::byte** const rows = sorted.data() + begins[part];
+        const uint64_t n = begins[part + 1] - begins[part];
+        Groups<kKeys> groups(*this, n);
+        bool fits = true;
+        for (uint64_t i = 0; i < n; ++i) {
+          auto* const row = const_cast<std::byte*>(rows[i]); // it belongs to this store
+          if (groups.add(row, fits, [&] { return row; })) rows[sizes[part]++] = row;
         }
-        for (const RowMerge& m : merges)
-          if (!m.kind->merge(found + m.offset, row + m.offset, {m.bytes, 0, 1})) fits.store(false, std::memory_order_relaxed);
+        if (!fits) fits_.store(false, std::memory_order_relaxed);
       }
-      sizes[part] = kept;
-      giveMemory(slots, sizeof(uint64_t) << bits);
-    }
+    });
   });
-  uint64_t total = 0;
-  for (uint32_t part = 0; part < kParts; ++part) {
-    std::memmove(sorted.data() + total, sorted.data() + begins[part], sizes[part] * sizeof(std::byte*));
-    total += sizes[part];
-  }
-  sorted.shrink(total);
-  rows_ = std::move(sorted);
-  return fits ? Status::Ok : Status::Overflow;
+  return keep(std::move(sorted), begins, sizes);
 }
 
 void RowStore::release() noexcept {

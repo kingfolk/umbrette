@@ -833,7 +833,14 @@ private:
     const Placement placement = chance(2) ? Placement::Direct : Placement::Hashed;
     const Value key = std::ranges::find_if(build.terms, &Term::unique)->value;
     const NodeId table = b_.hashBuild(build.node, key, chance(2) && placement == Placement::Hashed ? Duplicates::Drop : Duplicates::Refuse, placement);
-    const NodeId groups = b_.groupJoin(s.node, table, *column(s, decimal(0)));
+    const Value mine = *column(s, decimal(0));
+    if (chance(3)) { // looks for the entries before, with the same key most often
+      s.node = b_.hashProbe(s.node, table, chance(4) ? *column(s, decimal(0)) : mine, chance(2) ? Join::Semi : Join::Inner);
+      s.ends = false;
+      if (chance(2)) join(s);
+      if (chance(2)) filter(s);
+    }
+    const NodeId groups = b_.groupJoin(s.node, table, mine);
     Stream all{groups, {}, false, true};
     for (uint64_t n = 1 + pick(4); n; --n) {
       const size_t i = chance(3) ? 0 : pick(build.terms.size()); // most often the key
@@ -848,8 +855,8 @@ private:
   }
 
   void aggregate(Stream& s) {
-    const Grouping grouping = std::array{Grouping::Hash, Grouping::Hash, Grouping::Shared, Grouping::Local, Grouping::Array}[pick(5)];
-    const bool few = grouping != Grouping::Hash; // there are not too many possible keys
+    const Grouping grouping = std::array{Grouping::Hash, Grouping::Partitioned, Grouping::Shared, Grouping::Local, Grouping::Array}[pick(5)];
+    const bool few = grouping != Grouping::Hash && grouping != Grouping::Partitioned; // there are not too many possible keys
     std::vector<Term> keys;
     for (uint64_t n = pick(few ? 3 : 4); n; --n) {
       const Type type = few ? std::array{decimal(0), kColor, kBool}[pick(3)] : std::array{decimal(0), decimal(0), decimal(2), kColor, kDate, kBool}[pick(6)];

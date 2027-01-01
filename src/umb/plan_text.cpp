@@ -1,7 +1,10 @@
 // Plans for people to read: every node on a line, with the nodes that it takes rows from below it.
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <format>
 #include <string>
+#include <vector>
 
 #include "umb/plan.h"
 
@@ -26,6 +29,8 @@ public:
         [&](const Project& n) { return line(depth, "project", id), std::array{n.input, NodeId{}}; },
         [&](const HashBuild& n) {
           constexpr std::array kDuplicates{"", ", with duplicates", ", without duplicates"};
+          if (std::ranges::contains(tables_, id)) return line(depth, "the same table by " + exprs(n.keys)), std::array<NodeId, 2>{};
+          tables_.push_back(id);
           return line(depth, (n.placement == Placement::Direct ? "direct table by " : "table by ") + exprs(n.keys) + kDuplicates[static_cast<size_t>(n.duplicates)], id), std::array{n.input, NodeId{}};
         },
         [&](const HashProbe& n) {
@@ -33,7 +38,7 @@ public:
           return line(depth, std::format("{} on {}", kJoins[static_cast<size_t>(n.join)], exprs(n.keys)), id), std::array{n.build, n.input};
         },
         [&](const Aggregate& n) {
-          constexpr std::array kGroupings{"group", "hash group", "shared group", "local group"};
+          constexpr std::array kGroupings{"group", "hash group", "partitioned group", "shared group", "local group"};
           return line(depth, n.keys.count ? std::format("{} by {}", kGroupings[static_cast<size_t>(n.grouping)], exprs(n.keys)) : "aggregate", id), std::array{n.input, NodeId{}};
         },
         [&](const Collect& n) { return line(depth, "collect", id), std::array{n.input, NodeId{}}; },
@@ -131,6 +136,7 @@ private:
   }
 
   const Plan& plan_;
+  std::vector<NodeId> tables_; // that are in the text
 };
 
 } // namespace

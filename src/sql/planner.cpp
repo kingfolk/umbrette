@@ -26,6 +26,10 @@ constexpr double kSmallTable = 1 << 18; // bytes, which fit a cache in any case
 constexpr double kRowsToAddUp = 4;       // for each possible group, if workers have arrays of their own, which are added up
 constexpr double kFewerRows = 10;        // how many times as many rows a subquery reads as there are keys, to make only the groups for these
 constexpr double kMostEmpty = 2;        // how many times as large as a hash table an array with all possible groups may be
+constexpr double kGroupsOfWorker = 1 << 17; // that it finds in a hash table, see RowStore
+constexpr double kManyGroups = 1 << 14;     // of which it should not look for those that have
+constexpr double kToReadEntry = 3;          // nanoseconds, to see whether it is a group
+constexpr double kRowsToLookFor = 4;        // fewer rows
 constexpr uint32_t kMaxSearched = 12; // relations of one block
 
 /// A value that both sides of a join have to have.
@@ -146,6 +150,14 @@ private:
     }
   }
 
+  /// Whether it compares a column with something fixed that takes no more room than the answer. Then entries keep the column,
+  /// which is enough for all comparisons with it and for itself.
+  static bool isSmallComparison(const Ex* e) {
+    if (e->kind != Kind::Binary || e->binary < BinaryOp::Less || e->binary >= BinaryOp::And) return false;
+    const Ex* column = isFixed(e->b) ? e->a : e->b;
+    return (isFixed(e->a) || isFixed(e->b)) && column->kind == Kind::Column && column->type.kind != TypeKind::Text && bytesOf(column) == 1;
+  }
+
   /// The value in the rows of this pipeline. What it needs is added to the nodes before it, so nothing else is kept.
   ExprId value(Pipe& p, const Ex* e) {
     if (isFixed(e)) return fixed(e);
@@ -167,6 +179,7 @@ private:
           }
           if (s.optional && !isStrict(e)) break;
           if (s.view) return value(*s.view, e);
+          if (isSmallComparison(e)) break;
           for (const KeyPair& k : s.pairs) // it is at hand already
             if (k.build == e && k.probe->lo >= e->lo && k.probe->hi <= e->hi) return value(p, k.probe);
           return refer(plan_.add(plan::Column{s.node, FromEntry{keep(s.build, value(*s.inner, e), e)}}), p);
@@ -428,6 +441,15 @@ private:
   bool isBetterDirect(const TableSize& t) const {
     return canBeDirect(t) && (options_.direct == Use::IfPossible || costOfDirect(t) <= costOfHashed(t));
   }
+
+  /// With what the processor loses where it cannot predict whether a key is there.
+  double costOf(const TableSize& t, bool unique) const {
+    const double share = t.found / std::max(t.probes, 1.0);
+    return t.probes * std::min(share, 1 - share) * kMisprediction + (unique && isBetterDirect(t) ? costOfDirect(t) : costOfHashed(t, !unique));
+  }
+
+  /// The same for groups in a hash table, for which all these rows look.
+  static double costOfGroups(double rows, double groups) { return rows * (groups < kManyGroups ? 4 : 12); }
 
   /// Decides for each table between an entry for every possible key and a hash table, when all is known that it keeps.
   void placeTables() {
@@ -750,8 +772,7 @@ private:
       if (e.equal) counted |= uint64_t{1} << e.equal;
     }
     if (keys > 1) size.probedInOrder = size.filledInOrder = false;
-    const double share = size.found / std::max(size.probes, 1.0);
-    t.cost = p.cost + b.cost + rows + size.probes * std::min(share, 1 - share) * kMisprediction + (unique && isBetterDirect(size) ? costOfDirect(size) : costOfHashed(size, !unique));
+    t.cost = p.cost + b.cost + rows + costOf(size, unique);
     if (b.multiplies) t.cost += b.rows * 6;
     return t;
   }
@@ -800,6 +821,22 @@ private:
       return best_.back();
     }
 
+    /// The fastest order among those that end with a join whose table can have the groups, if that is better than what `run`
+    /// has found and a hash table for them.
+    const Tree* withGroups(const Exs& keys) {
+      const Tree &fastest = *best_.back(), *found = &fastest;
+      const auto all = static_cast<uint32_t>(best_.size() - 1);
+      double cost = planner_.options_.orderToFuse == Use::IfPossible ? 1e300 : fastest.cost + planner_.costOfGroups(fastest.rows, planner_.groupsOf(keys, fastest.rows));
+      for (uint32_t b = 1; b < all; ++b) {
+        const Tree *build = best_[b], *probe = best_[all ^ b];
+        if (!build || !probe || !(neighbors(b) & (all ^ b))) continue;
+        const Tree t = planner_.join(j_, *probe, *build, fastest.rows);
+        const double other = t.cost + build->rows * kToReadEntry;
+        if (other < cost && planner_.fusible(j_, t, keys) == &t) cost = other, found = planner_.newTree(t);
+      }
+      return found;
+    }
+
   private:
     uint32_t neighbors(uint32_t set) const {
       uint32_t all = 0;
@@ -840,8 +877,8 @@ private:
     std::pmr::vector<const Tree*> best_;
   };
 
-  const Tree* chooseOrder(Joins& j) {
-    const Tree* t = findOrder(j);
+  const Tree* chooseOrder(Joins& j) { return noted(j, findOrder(j)); }
+  const Tree* noted(const Joins& j, const Tree* t) {
     if (options_.notes && t->probe) note("joins: {}, {:.0f} us and about {:.0f} rows", orderOf(j, *t), t->cost / 1e3, t->rows);
     return t;
   }
@@ -851,9 +888,11 @@ private:
     const std::string build = orderOf(j, *t.build);
     return std::format("{} x {}", orderOf(j, *t.probe), t.build->probe ? "(" + build + ")" : build);
   }
-  const Tree* findOrder(Joins& j) {
+  /// The order that is the fastest, also for groups with these keys if there are any that can be in the table of a join.
+  const Tree* findOrder(Joins& j, const Exs* keys = nullptr) {
     const auto n = static_cast<uint32_t>(j.inner.size());
     if (n == 1) return leafTree(j, 0);
+    j.uniques.clear();
     for (const Edge& e : j.edges) j.neighbors[e.ra] |= 1u << e.rb, j.neighbors[e.rb] |= 1u << e.ra;
     for (uint32_t i = 0; i < n; ++i)
       q_.forEachUnique(*j.inner[i], [&](std::span<const Ex* const> columns) {
@@ -878,7 +917,11 @@ private:
       const auto other = static_cast<uint32_t>(std::countr_zero(missing));
       j.neighbors[0] |= 1u << other, j.neighbors[other] |= 1;
     }
-    if (options_.searchOrder && n <= kMaxSearched) return Search(*this, j).run();
+    if (options_.searchOrder && n <= kMaxSearched) {
+      Search search(*this, j);
+      const Tree* const fastest = search.run();
+      return keys && options_.orderToFuse != Use::Never && !fusible(j, *fastest, *keys) ? search.withGroups(*keys) : fastest;
+    }
 
     // As they are written, as long as something connects them; the larger side is read and the other one is the table.
     const Tree* t = leafTree(j, 0);
@@ -1117,10 +1160,15 @@ private:
 
   /// The rows of `p` are a table, and the rows of `input` that find an entry add to its group. `pairs` has the keys of `input`
   /// and those of `p`, of which each combination may come once.
-  Pipe* groupsIn(Pipe& p, Pipe& input, const std::pmr::vector<KeyPair>& pairs, Duplicates duplicates) {
-    std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
-    for (const KeyPair& k : pairs) mine.push_back(value(input, k.probe)), theirs.push_back(value(p, k.build));
-    const NodeId table = addTable(p, theirs, pairs, duplicates, input, input.rows, true);
+  Pipe* groupsIn(Pipe& p, Pipe& input, const std::pmr::vector<KeyPair>& pairs, Duplicates duplicates) { return groupsIn(p, input, pairs, tableOfGroups(p, pairs, duplicates, input)); }
+  NodeId tableOfGroups(Pipe& p, const std::pmr::vector<KeyPair>& pairs, Duplicates duplicates, const Pipe& prober) {
+    std::pmr::vector<ExprId> keys(arena_);
+    for (const KeyPair& k : pairs) keys.push_back(value(p, k.build));
+    return addTable(p, keys, pairs, duplicates, prober, prober.rows, true);
+  }
+  Pipe* groupsIn(Pipe& p, Pipe& input, const std::pmr::vector<KeyPair>& pairs, NodeId table) {
+    std::pmr::vector<ExprId> mine(arena_);
+    for (const KeyPair& k : pairs) mine.push_back(value(input, k.probe));
     Pipe* groups = newPipe();
     groups->node = groups->groups = plan_.add(GroupJoin{input.node, table, plan_.list(mine)});
     groups->rows = p.rows, groups->perGroup = input.rows / std::max(p.rows, 1.0), groups->roots = p.roots;
@@ -1132,38 +1180,74 @@ private:
   void attachRestricted(Pipe& p, Relation& r, const On& on) {
     Block& block = *r.block;
     note("{}: only the groups that about {:.0f} rows look for", nameOf(r), p.rows);
-    Joins j = prepare(block);
-    Pipe* input = build(j, *chooseOrder(j));
-    settle(j, *input, true);
-    if (!j.others.empty() || !j.rest.empty()) throw SqlError("a join has no condition that connects it with the others");
+    const bool isJoin = isUnique(p, swapped(on.pairs)) && !p.multiplies; // then the groups are in the entries of these rows
+    Pipe* rows = isJoin ? newPipe(p) : materialize(*newPipe(p));         // else they look for their group later
+    Pipe* wanted = newPipe(*rows);
+    const Duplicates duplicates = isJoin ? Duplicates::Refuse : Duplicates::Drop;
     std::pmr::vector<KeyPair> pairs(arena_); // of its keys
     for (const KeyPair& k : on.pairs) pairs.push_back({block.select[k.build->column], k.probe});
+
+    Joins j = prepare(block);
+    const Tree* order = findOrder(j);
+    std::optional<NodeId> table;
+    if (const auto early = restrictsEarly(j, *wanted, pairs, *order)) {
+      Pipe& leaf = *j.leaves[early->leaf];
+      std::pmr::vector<ExprId> keys(arena_);
+      for (const KeyPair& k : pairs) keys.push_back(value(leaf, k.probe));
+      table = tableOfGroups(*wanted, pairs, duplicates, leaf);
+      leaf.node = plan_.add(HashProbe{leaf.node, *table, plan_.list(keys), Join::Semi});
+      leaf.groups = {UINT32_MAX}, leaf.rows = early->rows, order = early->order;
+      note("{}: looks for its groups where {} is read, which leaves about {:.0f} rows", nameOf(r), nameOf(*j.inner[early->leaf]), leaf.rows);
+    }
+    Pipe* input = build(j, *noted(j, order));
+    settle(j, *input, true);
+    if (!j.others.empty() || !j.rest.empty()) throw SqlError("a join has no condition that connects it with the others");
     if (estimated_.size() <= r.id) estimated_.resize(q_.relations.size());
     estimated_[r.id] = p.rows;
     for (const KeyPair& k : on.pairs)
       if (k.probe->lo < k.build->lo || k.probe->hi > k.build->hi) widened_ |= r.bit();
-    const auto wrap = [&](Pipe* groups) {
-      filter(*groups, block.having);
-      Pipe* b = newPipe();
-      b->node = groups->node, b->groups = groups->groups, b->passed = groups->passed, b->rows = groups->rows * selectivity(block.having, groups->perGroup), b->roots = r.bit();
-      b->sources.push_back({.kind = Source::Kind::Block, .relations = r.bit(), .node = {}, .inner = groups, .block = &block});
-      filter(*b, on.inside);
-      return b;
-    };
-    if (isUnique(p, swapped(on.pairs)) && !p.multiplies) { // the groups are in the entries of these rows, and that is the join
-      Pipe* before = newPipe(p);
-      Pipe* groups = groupsIn(*before, *input, pairs, Duplicates::Refuse);
-      const Source entry = groups->sources[0];
-      p = *wrap(groups);
+
+    Pipe* groups = groupsIn(*wanted, *input, pairs, table ? *table : tableOfGroups(*wanted, pairs, duplicates, *input));
+    const Source entry = groups->sources[0];
+    filter(*groups, block.having);
+    Pipe* b = newPipe();
+    b->node = groups->node, b->groups = groups->groups, b->passed = groups->passed, b->rows = groups->rows * selectivity(block.having, groups->perGroup), b->roots = r.bit();
+    b->sources.push_back({.kind = Source::Kind::Block, .relations = r.bit(), .node = {}, .inner = groups, .block = &block});
+    filter(*b, on.inside);
+    if (isJoin) {
+      p = *b;
       p.sources.push_back(entry);
-      p.roots |= before->roots;
+      p.roots |= rows->roots;
       return;
     }
-    Pipe* rows = materialize(*newPipe(p)); // they look for their group later
-    Pipe* keys = newPipe(*rows);
-    Pipe* b = wrap(groupsIn(*keys, *input, pairs, Duplicates::Drop));
     p = *rows;
     probe(p, b, on.pairs, Join::Inner, true);
+  }
+  /// Looking for the groups of a subquery before its other joins.
+  struct Early {
+    uint32_t leaf; // that has all keys
+    double rows;   // that are left of it
+    const Tree* order;
+  };
+  /// Returns it if that is better than after all joins, which is where `late` ends. The rows of a pipeline look only once.
+  std::optional<Early> restrictsEarly(Joins& j, const Pipe& wanted, std::span<const KeyPair> pairs, const Tree& late) {
+    if (options_.restrictEarly == Use::Never || !late.probe) return std::nullopt;
+    const auto at = std::ranges::find_if(j.leaves, [&](const Pipe* p) { return std::ranges::all_of(pairs, [&](const KeyPair& k) { return k.probe->kind == Kind::Column && !(k.probe->uses & ~p->relations()); }); });
+    if (at == j.leaves.end()) return std::nullopt;
+    Early e{.leaf = static_cast<uint32_t>(at - j.leaves.begin()), .rows = 0, .order = nullptr};
+    double& rows = (*at)->rows;
+    const double before = rows;
+    TableSize t{.rows = std::max(wanted.rows, 1.0), .combinations = 1, .bytes = 16, .probes = 0, .found = 0};
+    double partners = wanted.rows;
+    for (const KeyPair& k : pairs) t.combinations *= valuesOf(k.build), partners /= distinct(k.probe, k.build);
+    partners = std::min(partners, 1.0);
+    const auto look = [&](double probes, double share) { return t.probes = probes, t.found = probes * share, costOf(t, true); };
+    e.rows = rows = before * partners;
+    e.order = findOrder(j);
+    rows = before;
+    const double cost = e.order->cost + look(before, partners) + (readBy(*e.order) == e.leaf ? 0 : look(e.order->rows, 1));
+    if (options_.restrictEarly == Use::IfFaster && cost >= late.cost + look(late.rows, partners)) return std::nullopt;
+    return e;
   }
 
   /// A join of another kind.
@@ -1326,11 +1410,19 @@ private:
     for (const Ex* k : keys) combinations *= canBeKey(k) && !(k->uses & widened_) ? valuesOf(k) + 1 : 1e18;
     return options_.arrays && combinations <= kMaxGroupsInArray;
   }
-  /// Where the groups go. `aggregates` are all that somebody may want to know about them, `input` is what they are made of.
+  /// Which kind of hash table. A worker looks for the group of a row among those that it has seen last, which is good if there
+  /// are not many more, or if rows of the same group follow each other.
+  Grouping inHashTable(const Pipe& input, std::span<const Ex* const> keys, double groups) const {
+    const bool inOrder = keys.size() == 1 && isInOrder(keys[0], readBy(input));
+    const bool isFaster = input.rows < groups * kRowsToLookFor ? groups >= kManyGroups : groups > kGroupsOfWorker && !inOrder;
+    return options_.partition == Use::IfPossible || (isFaster && options_.partition != Use::Never) ? Grouping::Partitioned : Grouping::Hash;
+  }
+  /// Where the groups go. `aggregates` are all that somebody may want to know about them, `input` is what they are made of,
+  /// which are groups as well for the `second` ones.
   Grouping chooseGrouping(const Pipe& input, std::span<const Ex* const> keys, std::span<const Ex* const> aggregates, double groups, bool second = false) {
     if (keys.empty()) return Grouping::Array;
     double combinations = 1, states = 1;
-    bool canBeArray = true, canBeShared = options_.shared != Use::Never, canBeLocal = !second && options_.own != Use::Never;
+    bool canBeArray = true, canBeShared = options_.shared != Use::Never, canBeLocal = options_.own != Use::Never;
     for (const Ex* k : keys) combinations *= valuesOf(k) + 1, canBeArray &= canBeKey(k) && !(k->uses & widened_);
     double most = 0; // rows
     for (const Relation* r : q_.relations)
@@ -1339,17 +1431,18 @@ private:
       const bool counts = a->function == Function::Count || a->function == Function::CountRows;
       const bool adds = a->function == Function::Sum || a->function == Function::Average;
       if (a->a) states += !counts + ((counts || adds) && a->a->nullable); // and how many are not null
+      if (second && !a->distinct) canBeLocal &= counts && most * most < 0x1p62; // it adds up what the first groups have
       if (counts) continue;
       canBeShared &= canBeKey(a->a) && a->a->type.kind != TypeKind::Bool;
       canBeLocal &= adds && a->a->lo >= 0 && !input.grows && static_cast<double>(a->a->hi) * most < 0x1p62;
     }
     const bool isCounted = keys.size() == 1 && isCount(keys[0]); // the largest count is known when the pipeline begins
     if (fitArray(keys) && (combinations <= kFewGroups || !canBeShared)) return Grouping::Array;
-    if (!canBeArray || !canBeShared) return Grouping::Hash;
+    if (!canBeArray || !canBeShared) return inHashTable(input, keys, groups);
     const double bytes = states * 8, workers = std::max(options_.workers, 1u), limit = static_cast<double>(memoryLimit()) / 8;
     if (isCounted) combinations = std::min(combinations, most);
     const double shared = combinations * bytes, hashed = groups * (bytes + 32);
-    if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return Grouping::Hash;
+    if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return inHashTable(input, keys, groups);
     bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
     if (local) {
       for (const Ex* a : aggregates) states += a->a && !a->a->nullable && canBeNull(input, a->a);
@@ -1357,7 +1450,7 @@ private:
     }
     note("{:.0f} rows with {:.0f} of {:.0f} possible groups: {:.0f} KB in an array, {:.0f} KB in a hash table", input.rows, groups, combinations, shared / 1024, hashed / 1024);
     if (isCounted || options_.shared == Use::IfPossible || shared <= std::max(kSmallTable, hashed * kMostEmpty)) return local ? Grouping::Local : Grouping::Shared;
-    return Grouping::Hash;
+    return inHashTable(input, keys, groups);
   }
   /// Whether what the plan computes for it can be null. Instead of the key of a join it can take the other one, which is null
   /// in rows that have no partner, and the plan does not know that they are gone.
@@ -1381,13 +1474,14 @@ private:
     case Grouping::Array: return "in an array";
     case Grouping::Shared: return "in an array that all workers share";
     case Grouping::Local: return "in an array for each worker";
+    case Grouping::Partitioned: return "in a hash table, after all rows were divided by their keys";
     default: return "in a hash table";
     }
   }
 
   /// The last join, if the groups can be in its table: then there is one for each entry, and those who find it add to it.
   const Tree* fusible(const Joins& j, const Tree& t, const Exs& keys) {
-    if (!options_.fuse || !t.probe || keys.empty()) return nullptr;
+    if (!t.probe) return nullptr;
     const auto setOf = [&](const Tree& tree) {
       uint64_t set = 0;
       for (uint64_t s = tree.set; s; s &= s - 1) set |= j.inner[static_cast<size_t>(std::countr_zero(s))]->bit();
@@ -1433,7 +1527,6 @@ private:
 
   Pipe* planGroups(Block& block) {
     Joins j = prepare(block);
-    const Tree* t = chooseOrder(j);
     const Exs& keys = block.keys;
     const bool dropped = keys.size() < block.groupBy.size();
     const bool array = !dropped && fitArray(keys);
@@ -1449,8 +1542,10 @@ private:
     for (const Ex* e : block.having) collect(e);
     for (const Sort& o : block.orderBy) collect(o.value);
 
+    const bool canFuse = options_.fuse && !keys.empty() && !array && !different && std::ranges::all_of(aggregates, canBeInEntry);
+    const Tree* t = noted(j, findOrder(j, canFuse ? &keys : nullptr));
     Pipe* groups = newPipe();
-    if (const Tree* last = array || different || !std::ranges::all_of(aggregates, canBeInEntry) ? nullptr : fusible(j, *t, keys)) {
+    if (const Tree* last = canFuse ? fusible(j, *t, keys) : nullptr) {
       Tree rest = *t;
       if (last == t) rest = *t->probe;
       else rest = *without(*t, last);
@@ -1485,12 +1580,12 @@ private:
       if (!std::ranges::contains(inner, different)) inner.push_back(different);
       Pipe* first = newPipe();
       first->rows = groupsOf(inner, p->rows);
-      first->node = plan_.add(Aggregate{p->node, valuesOf(*p, inner), Grouping::Hash});
+      first->node = plan_.add(Aggregate{p->node, valuesOf(*p, inner), inHashTable(*p, inner, first->rows)});
       first->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = first->node, .inner = p, .keys = keep(inner), .determined = determined});
       p = first;
     }
     groups->rows = groupsOf(keys, p->rows), groups->perGroup = p->rows / groups->rows;
-    const Grouping grouping = dropped ? Grouping::Hash : chooseGrouping(*p, keys, aggregates, groups->rows, different != nullptr);
+    const Grouping grouping = dropped ? inHashTable(*p, keys, groups->rows) : chooseGrouping(*p, keys, aggregates, groups->rows, different != nullptr);
     groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), grouping});
     if (isDirect(grouping)) groups->groups = groups->node;
     groups->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = groups->node, .inner = p, .keys = keep(keys), .determined = determined, .second = different != nullptr});
@@ -1698,7 +1793,7 @@ private:
       if (keys.empty()) keys.push_back(x_.constant(typeOf<Dec<0>>(), 0));
       Pipe* groups = newPipe();
       groups->rows = groupsOf(keys, p->rows);
-      groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), fitArray(keys) ? Grouping::Array : Grouping::Hash});
+      groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), fitArray(keys) ? Grouping::Array : inHashTable(*p, keys, groups->rows)});
       groups->sources.push_back({.kind = Source::Kind::Groups, .relations = ~uint64_t{0}, .node = groups->node, .inner = p, .keys = keep(keys)});
       p = groups;
     }

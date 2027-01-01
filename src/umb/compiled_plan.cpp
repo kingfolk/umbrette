@@ -1437,6 +1437,7 @@ private:
                                    },
                                    [&](const GroupJoin& join) UMB_INLINE {
                                      const Pipe& filling = pipeOf(join.build);
+                                     if (const NodeId before = foundBefore(p, join); before.index != kNone) return aggregate(p, nodes_[p.sink.index].entry = nodes_[before.index].entry);
                                      if (isDirect(node(join.build))) {
                                        const ir::ValueId present = findDirect(p.sink, filling, join.keys, false);
                                        fn.filter(std::span(&present, 1));
@@ -1454,6 +1455,13 @@ private:
                                    [](const auto&) UMB_INLINE {}});
   }
 
+  /// The probe of this pipeline that has found the entries of the group join already, if there is one.
+  NodeId foundBefore(const Pipe& p, const GroupJoin& join) const {
+    const auto keys = items(plan_.exprLists, join.keys);
+    for (NodeId id : chain(p))
+      if (const auto* probe = std::get_if<HashProbe>(&node(id)); probe && probe->build == join.build && (probe->join == Join::Inner || probe->join == Join::Semi) && std::ranges::equal(items(plan_.exprLists, probe->keys), keys)) return id;
+    return {kNone};
+  }
   void translate(NodeId id, const HashProbe& probe) {
     const Pipe& filling = pipeOf(tableOf(probe.build));
     const bool keeps = probe.join != Join::Inner && probe.join != Join::Semi; // rows without an entry
@@ -1668,7 +1676,7 @@ private:
         if (s.kind == Kind::Any) f(s.argument, encodingOf(exprs_[s.argument.index]), s.field);
     };
     forEachCopy([&](ExprId e, const Encoding& encoding, const Handle&) { values_.push_back(encode(e, encoding)); });
-    const ir::ValueId row = fn_->upsert(rows.offset, rows.row.stride(), std::span(words).first(count));
+    const ir::ValueId row = fn_->upsert(rows.offset, rows.row.stride(), std::span(words).first(count), a.grouping == Grouping::Partitioned);
     size_t i = 0;
     forEachCopy([&](ExprId, const Encoding& encoding, const Handle& field) {
       // More would not fit the registers, and writing them again does no harm.

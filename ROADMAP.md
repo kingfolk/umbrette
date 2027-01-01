@@ -194,7 +194,7 @@ as fast as by hand, but for Q21, which is 6% slower at SF10, and Q16, which take
   like any other for the generated code, but costs one pass over the rows.
 - A join passes on its matches in an inner loop of the generated code. There are no batches of pairs of rows, because no profile asked for them.
 - Plans say how to group and where to put tables. That SQL makes use of direct tables, shared groups and probes into
-  groups is part of M6. The choice that Q16 lacks, for groups that have hardly more than one row each, is still missing.
+  groups is part of M6. The choice that Q16 lacked, for groups that have hardly more than one row each, came later.
 - Keys of a hashed join have at most 64 bits together, and those of groups in a hash table four words. Text and doubles cannot be keys.
 
 ### M5 SQL to native code
@@ -239,9 +239,8 @@ a reference. All 22 queries run from SQL. The results are in [docs/measurements.
 
 - **There is no streaming aggregation.** Rows in the order of a dense key go to an array, whose accesses are then
   sequential. Keys that are in order but far apart still go to a hash table.
-- **Some queries are still slower than by hand.** Q11 and Q16 take about twice as long with eight workers, Q10 and Q2 more than 1.5 times. Q16,
-  Q10 and Q11 put groups with hardly more than one row each into hash tables that are merged. (At first Q21 read lineitem once for each
-  of its two subqueries, and Q11 joined twice, for the groups and for their total. Both were done later: Q21 is now as fast as by hand.)
+- **Some queries are still slower than by hand.** With eight workers at SF1, Q11 takes 1.9 times as long and Q16 1.4 times; with one worker Q12,
+  Q18 and Q9 take 1.3 to 1.4 times as long. (At first more of them were: Q21, Q2, Q7 and Q10 are about as fast as by hand since later changes.)
 - **Q3 groups in its join whenever that is correct**, without comparing costs. This needs a quarter of the memory and is as fast with eight
   workers, but with one worker a join and then groups takes half the time at SF10 (85 and 172 ms).
 - **Estimates know nothing about correlation.** They come from ranges and from how many different values a column has.

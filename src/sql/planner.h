@@ -22,10 +22,13 @@ struct PlannerOptions {
   bool arrays = true;         // one for each worker, if there are few combinations of keys
   Use shared = Use::IfFaster; // one array for all workers
   Use own = Use::IfFaster;    // instead of that, one of sums for each worker, which are added to it at the end
+  Use partition = Use::IfFaster; // rows in a hash table by their key before anybody looks for their groups
   // Groups and joins.
   bool fuse = true;                   // a join and the GROUP BY of its key
+  Use orderToFuse = Use::IfFaster;    // joins in an order that is slower, but ends with such a join
   bool lookUpGroups = true;           // look at groups where they are, without another table
   Use restrictGroups = Use::IfFaster; // of a subquery to those that somebody looks for
+  Use restrictEarly = Use::IfFaster;  // and that before its other joins
   bool groupEarly = true;             // before an outer join, if each group has one row of the other side
   bool shareReads = true;             // one pass over a table for several subqueries, and one join for groups and their total
 

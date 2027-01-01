@@ -285,13 +285,13 @@ ValueId Function::newRow(uint32_t storeOffset, uint32_t rowBytes) {
   return append({.op = Op::Append, .offset = fieldOffset(rowBytes), .b = access}, {0, kMax});
 }
 
-ValueId Function::upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<const ValueId> keys) {
-  const uint32_t access = addTable({.stateOffset = storeOffset, .entryBytes = rowBytes, .rows = true, .keys = static_cast<uint8_t>(keys.size())});
+ValueId Function::upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<const ValueId> keys, bool parted) {
+  const uint32_t access = addTable({.stateOffset = storeOffset, .entryBytes = rowBytes, .rows = true, .keys = static_cast<uint8_t>(keys.size()), .parted = parted});
   if (keys.empty() || keys.size() > 4) throw CompileError("a group needs one to four keys");
   if (unreachable_) return constant(0);
   const auto first = static_cast<uint32_t>(operands_.size());
   operands_.insert(operands_.end(), keys.begin(), keys.end());
-  return append({.op = Op::Upsert, .bytes = static_cast<uint8_t>(keys.size()), .offset = fieldOffset(rowBytes), .a = first, .b = access}, {0, kMax});
+  return append({.op = Op::Upsert, .bytes = static_cast<uint8_t>(keys.size() | (parted ? kParted : 0)), .offset = fieldOffset(rowBytes), .a = first, .b = access}, {0, kMax});
 }
 
 void Function::init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
@@ -591,7 +591,7 @@ std::string Function::dump() const {
     case Op::Param: out += std::format("%{} = param [state + {}]  ; [{}, {}]", n, i.b, r.lo, r.hi); break;
     case Op::Append: out += std::format("%{} = append rows{}", n, i.b); break;
     case Op::Upsert:
-      out += std::format("%{} = upsert rows{}", n, i.b);
+      out += std::format("%{} = upsert{} rows{}", n, i.bytes & kParted ? ".parted" : "", i.b);
       for (ValueId k : keysOf(i)) out += std::format(", %{}", k.index);
       break;
     case Op::Init: out += std::format("init.u{} [%{} + {}], %{}", i.bytes * 8, i.b, i.offset, i.a); break;

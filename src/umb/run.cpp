@@ -267,7 +267,7 @@ public:
       : code_(code), state_(state), pool_(pool), frames_(code, pool.size()) {
     for (const ir::Table& t : code_.tables) {
       if (t.rows) {
-        rowStore(t).open(t.entryBytes, t.keys, pool.size());
+        rowStore(t).open(t.entryBytes, t.keys, pool.size(), t.parted, code_.rowMerges);
         continue;
       }
       if (sumBound(t) > t.room) throw std::logic_error("sums in a table may be larger than the pipeline was compiled for");
@@ -316,7 +316,7 @@ public:
     for (const ir::Table& t : code_.tables) {
       if (fills(t)) hashTable(t).build(pool_);
       if (!t.rows) continue;
-      if (const Status s = rowStore(t).finish(code_.rowMerges, pool_); s != Status::Ok) return s;
+      if (const Status s = rowStore(t).finish(pool_); s != Status::Ok) return s;
     }
     return Status::Ok;
   }

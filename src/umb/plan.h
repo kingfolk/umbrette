@@ -290,6 +290,13 @@ std::string toString(const Plan& plan);
 /// A type of constants.
 template <class L>
 concept Literal = requires { typeOf<L>(); };
+template <Literal L>
+Constant constantOf(L v) {
+  Constant c{typeOf<L>(), {}};
+  if constexpr (std::same_as<L, ShortString>) c.raw = v.words();
+  else c.raw[0] = v.raw;
+  return c;
+}
 
 /// An expression, for writing others with operators. Whether the types fit is checked with the plan.
 class Value {
@@ -332,10 +339,7 @@ private:
   Value with(UnaryOp op, uint32_t amount = 0) const { return {plan_, plan_->add(Expr(Unary{op, id_, amount}))}; }
   template <class L>
   Value constant(L v) const {
-    Constant c{typeOf<L>(), {}};
-    if constexpr (std::same_as<L, ShortString>) c.raw = v.words();
-    else c.raw[0] = v.raw;
-    return {plan_, plan_->add(Expr(c))};
+    return {plan_, plan_->add(Expr(constantOf(v)))};
   }
   Plan* plan_;
   ExprId id_;
@@ -362,6 +366,23 @@ public:
   };
   template <class Table>
   ScanOf<Table> scan() { return {plan_, plan_->add(Scan{kTableNumber<Table>})}; }
+
+  /// Whether a text column of the table that the pipeline scans matches the pattern.
+  Value like(Value text, std::string_view pattern) {
+    const uint32_t index = plan_->add(TextPattern{TextFilter::Test::Like, LikePattern(pattern)});
+    return {plan_, plan_->add(Expr(TextTest{std::get<ColumnRef>(plan_->exprs[text.id().index]).column, index}))};
+  }
+  /// bytes[v - first] as a value of the type, or null for other values.
+  Value mapped(Value v, int64_t first, std::span<const uint8_t> bytes, Type type) {
+    return {plan_, plan_->add(Expr(Mapped{v.id(), first, plan_->list(bytes), type}))};
+  }
+  /// test(x) for a value from `first` to `last`, asked for all of them now.
+  template <class F>
+  Value where(Value v, uint8_t first, uint8_t last, F&& test) {
+    std::array<uint8_t, 256> results;
+    for (unsigned x = first; x <= last; ++x) results[x - first] = test(x);
+    return mapped(v, first, std::span(results).first(last - first + 1u), typeOf<bool>());
+  }
 
   NodeId filter(NodeId input, std::span<const Value> predicates) { return plan_->add(Filter{input, list(predicates)}); }
   NodeId filter(NodeId input, std::initializer_list<Value> predicates) { return filter(input, std::span(predicates)); }
@@ -396,6 +417,9 @@ public:
   ColumnId average(NodeId node, Value v) { return aggregated(node, Function::Average, v); }
   ColumnId aggregated(NodeId node, Function function, Value v) { return plan_->add(Column{node, Aggregated{function, v.id()}}); }
   ColumnId found(NodeId node) { return plan_->add(Column{node, Found{}}); }
+  template <Literal L>
+  Value constant(L v) { return {plan_, plan_->add(Expr(constantOf(v)))}; }
+  Value null(Type type) { return {plan_, plan_->add(Expr(Constant{.type = type, .raw = {}, .null = true}))}; }
   /// The column in an expression.
   Value value(ColumnId column) { return {plan_, plan_->add(Expr(ColumnRef{column}))}; }
 

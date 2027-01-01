@@ -120,4 +120,49 @@ GROUP BY o_year ORDER BY o_year)", q.nation.view(), q.region.view(), q.type.view
 
 Query q8() { return makeQuery<Q8>(); }
 
+namespace {
+struct Q8Plan : Q8 {
+  static constexpr std::string_view kName = "q8-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto region = b.scan<Region>();
+    const auto regions = b.directBuild(b.filter(region, {region[Region::name] == q.region}), region[Region::regionkey]);
+    const auto nation = b.scan<Nation>();
+    const auto nations = b.directBuild(b.hashProbe(nation, regions, nation[Nation::regionkey], plan::Join::Semi), nation[Nation::nationkey]);
+    const auto customer = b.scan<Customer>();
+    const auto customers = b.directBuild(b.hashProbe(customer, nations, customer[Customer::nationkey], plan::Join::Semi), customer[Customer::custkey]);
+
+    const auto other = b.scan<Nation>();
+    const auto others = b.directBuild(other, other[Nation::nationkey]);
+    const auto supplier = b.scan<Supplier>();
+    const auto from = b.hashProbe(supplier, others, supplier[Supplier::nationkey]);
+    const auto suppliers = b.directBuild(from, supplier[Supplier::suppkey]);
+    const auto isWanted = b.fromEntry(from, b.computed(others, other[Nation::name] == q.nation));
+
+    const auto part = b.scan<Part>();
+    const auto parts = b.directBuild(b.filter(part, {part[Part::type] == q.type}), part[Part::partkey]);
+    const auto order = b.scan<Orders>();
+    const auto orderdate = order[Orders::orderdate];
+    const auto inTime = b.filter(order, {orderdate >= date(1995, 1, 1), orderdate <= date(1996, 12, 31)});
+    const auto orders = b.directBuild(b.hashProbe(inTime, customers, order[Orders::custkey], plan::Join::Semi), order[Orders::orderkey]);
+
+    const auto line = b.scan<Lineitem>();
+    const auto wantedParts = b.hashProbe(line, parts, line[Lineitem::partkey], plan::Join::Semi);
+    const auto ordered = b.hashProbe(wantedParts, orders, line[Lineitem::orderkey]);
+    const auto supplied = b.hashProbe(ordered, suppliers, line[Lineitem::suppkey]);
+    const auto year = b.value(b.fromEntry(ordered, b.computed(orders, orderdate.year())));
+    const auto wanted = b.value(b.fromEntry(supplied, b.computed(suppliers, b.value(isWanted))));
+    const auto volume = line[Lineitem::extendedprice] * (1.00_dec - line[Lineitem::discount]);
+    const auto years = b.aggregate(supplied, {year});
+    const auto ofNation = b.sum(years, wanted.choose(volume, b.constant(Dec<4>{0}))), all = b.sum(years, volume);
+
+    const auto shares = b.collect(years);
+    const auto first = b.computed(shares, b.value(b.groupKey(years, 0)));
+    const auto share = b.computed(shares, b.value(ofNation).toDouble() / b.value(all).toDouble());
+    b.output(b.topK(shares, UINT32_MAX, {{first}}), {first, share});
+  }
+};
+} // namespace
+
+Query q8Plan() { return makePlanQuery<Q8Plan>(); }
+
 } // namespace umb

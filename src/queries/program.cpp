@@ -27,7 +27,7 @@ Tpch TpchFiles::view() const {
 
 std::array<TableData, kTables.size()> tableData(const Tpch& t) {
   std::array<TableData, kTables.size()> all;
-  const auto add = [&]<class Table>(const TableView<Table>& view) { all[kTableNumber<Table>] = {view.pointers(), view.rows(), &kTables[kTableNumber<Table>]}; };
+  const auto add = [&]<class Table>(const TableView<Table>& view) { all[kTableNumber<Table>] = {view.pointers(), view.rows(), &kTables[kTableNumber<Table>], view.largest()}; };
   add(t.region), add(t.nation), add(t.supplier), add(t.customer), add(t.part), add(t.partsupp), add(t.orders), add(t.lineitem);
   return all;
 }
@@ -44,7 +44,7 @@ std::span<const Query> layoutQueries() {
 }
 
 std::span<const Query> planQueries() {
-  static const Query kQueries[]{q1Plan(), q3Plan(), q6Plan()};
+  static const Query kQueries[]{q1Plan(), q3Plan(), q6Plan(), q8Plan(), q13Plan(), q16Plan(), q21Plan()};
   return kQueries;
 }
 

@@ -74,15 +74,17 @@ private:
     DenseSlot direct;
   };
   /// Setup: makes the entries of a dense table before the pipeline that fills it. How many is known while compiling, or
-  /// depends on the largest number in rows that an earlier pipeline has left.
+  /// depends on the largest number in rows that an earlier pipeline has left or in a column of a table.
   struct Reserve {
+    enum class By : uint8_t { Count, Rows, Column };
     uint32_t pipeline;
     DenseSlot table;
     uint32_t stride;
     uint64_t count;       // at most
-    bool measured = false;
+    By by = By::Count;
     RowSource source = {}; // the rows with the number,
-    uint32_t field = 0;    // where it is there,
+    uint32_t from = 0;     // or the table,
+    uint32_t field = 0;    // where it is there, or the number of the column,
     uint64_t atLeast = 0;  // if it is not less than this,
     uint64_t more = 0;     // and how much larger the number of entries is
   };

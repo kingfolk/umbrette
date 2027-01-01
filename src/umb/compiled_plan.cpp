@@ -223,8 +223,10 @@ private:
     RowsSlot store;                         // Aggregate with a hash table, Collect
     DenseSlot direct;                       // direct HashBuild or Aggregate:
     uint64_t entries = 0;                   // so many at most,
-    ColumnId measured{kNone};               // or as many as the largest of these numbers says,
+    ColumnId measured{kNone};               // or as many as the largest of these counts says,
+    uint32_t ofTable = kNone, ofColumn = 0; // or the largest value of this column in the whole table,
     uint64_t atLeast = 0;                   // but enough for this one
+    bool isMeasured() const { return measured.index != kNone || ofTable != kNone; }
     Handle present;                         // a field that is zero where there is no row
     uint8_t presentBytes = 8;
     uint64_t presentLargest = 1;            // and what it can be at most
@@ -757,7 +759,10 @@ private:
           }
           p.keyCount = build.keys.count;
           if (!p.keyCount) fail("there is no key");
-          if (isDirect(node(p.sink))) countEntries(p);
+          if (isDirect(node(p.sink))) {
+            if (p.keyCount == 1) measure(p, items(plan_.exprLists, build.keys)[0]);
+            countEntries(p);
+          }
           forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); });
         },
         [&](const Collect&) UMB_INLINE { forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); }); },
@@ -823,36 +828,50 @@ private:
       count = multiply(count, width);
       part.width = static_cast<uint64_t>(std::min(width, kPowers - 1));
     }
-    if (count > Int{kMaxEntries} && p.measured.index == kNone) fail("the keys have too many values for a direct table");
+    if (count > Int{kMaxEntries} && !p.isMeasured()) fail("the keys have too many values for a direct table");
     p.entries = static_cast<uint64_t>(std::min(count, kPowers - 1));
     p.rowsOut = std::min(p.rowsOut, p.entries);
   }
-  /// If the key is how many rows an earlier pipeline has counted, its largest value is known before this one begins.
+  /// If the key is how many rows an earlier pipeline has counted, or comes from a column whose largest value is only known
+  /// with the data, the largest key is known before this pipeline begins.
   void measure(Pipe& p, ExprId id) {
     constexpr Int kFew = 1 << 12;
     if (keys(p)[0].hi - keys(p)[0].lo < kFew) return;
-    const auto fits = [&](auto&& self, ExprId e) -> bool { // all its values are constants or counts from one column
+    // Whether all values are constants or come from the same counts or column. The rows with the counts have to be there.
+    const auto fits = [&](auto&& self, ExprId e, bool rowsAreThere) -> bool {
+      const auto fromColumn = [&](auto&& again, ColumnId id, bool near) -> bool {
+        const Column& c = plan_.columns[id.index];
+        return match(c.value, Overloaded{
+            [&](const TableColumn& t) UMB_INLINE {
+              const uint32_t table = std::get<Scan>(node(c.node)).table;
+              if (!tables_[table].largest || tables_[table].schema->columns[t.index].base > 0) return false;
+              if (p.measured.index != kNone || (p.ofTable != kNone && (p.ofTable != table || p.ofColumn != t.index))) return false;
+              p.ofTable = table, p.ofColumn = t.index;
+              return true;
+            },
+            [&](const Computed& x) UMB_INLINE { return self(self, x.value, near && std::holds_alternative<Project>(node(c.node))); },
+            [&](const FromEntry& x) UMB_INLINE { return again(again, x.kept, near && std::holds_alternative<Aggregated>(plan_.columns[x.kept.index].value)); },
+            [&](const GroupKey& k) UMB_INLINE { return self(self, items(plan_.exprLists, std::get<Aggregate>(node(c.node)).keys)[k.index], false); },
+            [&](const Aggregated& a) UMB_INLINE {
+              if (a.function == Function::Min || a.function == Function::Max || a.function == Function::Any) return self(self, a.argument, false);
+              if (!near || (a.function != Function::Count && a.function != Function::CountRows)) return false;
+              if (p.ofTable != kNone || (p.measured.index != kNone && p.measured != id)) return false;
+              p.measured = id;
+              return true;
+            },
+            [](const Found&) UMB_INLINE { return false; }});
+      };
       return match(plan_.exprs[e.index], Overloaded{
           [&](const Constant& c) UMB_INLINE {
             p.atLeast = std::max(p.atLeast, c.null ? 0 : c.raw[0]);
             return c.null || static_cast<int64_t>(c.raw[0]) >= 0;
           },
-          [&](const ColumnRef& r) UMB_INLINE {
-            const Column& c = plan_.columns[r.column.index];
-            if (std::holds_alternative<Project>(node(c.node))) return self(self, std::get<Computed>(c.value).value);
-            const auto* kept = std::get_if<FromEntry>(&c.value);
-            const ColumnId counted = kept ? kept->kept : r.column; // both are still there when the pipeline begins
-            const auto* a = std::get_if<Aggregated>(&plan_.columns[counted.index].value);
-            if (!a || (a->function != Function::Count && a->function != Function::CountRows)) return false;
-            if (p.measured.index != kNone && p.measured != counted) return false;
-            p.measured = counted;
-            return true;
-          },
-          [&](const Unary& u) UMB_INLINE { return u.op == UnaryOp::Rescale && !u.amount && self(self, u.a); },
-          [&](const Case& c) UMB_INLINE { return self(self, c.then) && self(self, c.otherwise); },
+          [&](const ColumnRef& r) UMB_INLINE { return fromColumn(fromColumn, r.column, rowsAreThere); },
+          [&](const Unary& u) UMB_INLINE { return u.op == UnaryOp::Rescale && !u.amount && self(self, u.a, rowsAreThere); },
+          [&](const Case& c) UMB_INLINE { return self(self, c.then, rowsAreThere) && self(self, c.otherwise, rowsAreThere); },
           [](const auto&) UMB_INLINE { return false; }});
     };
-    if (!fits(fits, id)) p.measured = {};
+    if (!fits(fits, id, true)) p.measured = {kNone}, p.ofTable = kNone;
   }
 
   void checkKeys(List<ExprId> list, NodeId build, bool keepsNulls) {
@@ -1087,7 +1106,7 @@ private:
     } else if (smallest) p.present = smallest->field, p.presentBytes = smallest->encoding.bytes, p.presentLargest = static_cast<uint64_t>(smallest->hi - smallest->encoding.base);
     else p.present = entry.addField(1, 1), p.presentBytes = 1;
     entry.freeze();
-    if (p.measured.index == kNone && multiplySaturating(p.entries, entry.stride()) > memoryLimit() / 2) fail("the keys have too many values for a direct table");
+    if (!p.isMeasured() && multiplySaturating(p.entries, entry.stride()) > memoryLimit() / 2) fail("the keys have too many values for a direct table");
     p.direct = result_.layout_.addDense(std::move(entry), p.entries);
   }
 
@@ -1155,13 +1174,15 @@ private:
       if (!isDirect(node(p.sink))) continue;
       const StateLayout::Dense& table = result_.layout_[p.direct];
       Reserve r{number, p.direct, table.entry.stride(), p.entries};
-      if (p.measured.index != kNone) {
+      if (p.isMeasured()) r.atLeast = p.atLeast, r.more = static_cast<uint64_t>(1 - keys(p)[0].lo);
+      if (p.ofTable != kNone) {
+        r.by = CompiledPlan::Reserve::By::Column;
+        r.from = p.ofTable, r.field = p.ofColumn;
+      } else if (p.isMeasured()) {
         const Pipe& from = pipeOf(plan_.columns[p.measured.index].node);
-        r.measured = true;
+        r.by = CompiledPlan::Reserve::By::Rows;
         r.source = sourceOf(from);
         r.field = offsetOf(from, countOf(from, columns_[p.measured.index]).field);
-        r.atLeast = p.atLeast;
-        r.more = static_cast<uint64_t>(1 - keys(p)[0].lo);
       }
       result_.reserves_.push_back(r);
     }
@@ -1491,7 +1512,7 @@ private:
     predicates_.clear();
     const auto need = [&](ir::ValueId p) { if (p != kNever) predicates_.push_back(p); };
     for (ExprId e : mine) need(valueOf(e).valid);
-    bool inside = filling.measured.index == kNone;
+    bool inside = !filling.isMeasured();
     values_.clear();
     for (size_t i = 0; i < mine.size(); ++i) {
       const KeyPart& part = parts[i];
@@ -1547,12 +1568,12 @@ private:
         fn_->assume(key, {0, parts[i].width - 1});
         position = i ? fn_->add(fn_->mul(position, fn_->constant(parts[i].width)), key) : key;
       }
-      const int place = (p.measured.index == kNone ? ir::kInside : 0) | (a->grouping == Grouping::Local ? ir::kOwn : 0);
+      const int place = (p.isMeasured() ? 0 : ir::kInside) | (a->grouping == Grouping::Local ? ir::kOwn : 0);
       return aggregate(p, fn_->at(table.offset, table.entry.stride(), position, place));
     }
     const auto& build = std::get<HashBuild>(node(p.sink));
     const ir::ValueId position = positionOf(p, build.keys, false).first;
-    const ir::ValueId entry = fn_->at(table.offset, table.entry.stride(), position, ir::kInside);
+    const ir::ValueId entry = fn_->at(table.offset, table.entry.stride(), position, p.isMeasured() ? 0 : ir::kInside);
     const auto put = [&](const Handle& field, uint8_t bytes, ir::ValueId v) {
       if (field != p.present || build.duplicates != Duplicates::Refuse) return fn_->store(entry, table.entry.offsetOf(field), bytes, v);
       fn_->assume(v, {1, UINT64_MAX});
@@ -2317,7 +2338,13 @@ Result CompiledPlan::run(std::span<const TableData> tables, WorkerPool& pool) co
     const Pipeline& p = pipelines_[i];
     for (const Reserve& r : reserves_) {
       if (r.pipeline != i) continue;
-      const uint64_t count = r.measured ? std::min(r.count, std::max(r.source.largest(state.memory(), r.field, pool), r.atLeast) + r.more) : r.count;
+      uint64_t count = r.count;
+      if (r.by != Reserve::By::Count) {
+        uint64_t largest;
+        if (r.by == Reserve::By::Rows) largest = r.source.largest(state.memory(), r.field, pool);
+        else largest = tables[r.from].largest ? tables[r.from].largest[r.field] : tables[r.from].schema->columns[r.field].max;
+        count = std::min(count, ir::addSaturating(std::max(largest, r.atLeast), r.more));
+      }
       if (multiplySaturating(count, r.stride) > memoryLimit() - std::min(memoryInUse(), memoryLimit())) throw std::runtime_error("the query needs too much memory");
       state[r.table].reserve(count, r.stride, pool);
     }

@@ -111,4 +111,35 @@ GROUP BY p_brand, p_type, p_size ORDER BY supplier_cnt DESC, p_brand, p_type, p_
 
 Query q16() { return makeQuery<Q16>(); }
 
+namespace {
+struct Q16Plan : Q16 {
+  static constexpr std::string_view kName = "q16-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto supplier = b.scan<Supplier>();
+    const auto complaints = b.directBuild(b.filter(supplier, {b.like(supplier[Supplier::comment], "%Customer%Complaints%")}), supplier[Supplier::suppkey]);
+
+    const auto part = b.scan<Part>();
+    const auto brand = part[Part::brand], type = part[Part::type], size = part[Part::size];
+    const auto wanted = b.filter(part, {brand != q.brand,
+                                        b.where(type, 0, PartType::kMax, [&](unsigned t) { return !PartType::at(t).view().starts_with(q.type); }),
+                                        b.where(size, 1, Size::kMax, [&](unsigned s) { return std::ranges::contains(q.sizes, s); })});
+    const auto parts = b.directBuild(wanted, part[Part::partkey]);
+
+    const auto offer = b.scan<Partsupp>();
+    const auto offered = b.hashProbe(offer, parts, offer[Partsupp::partkey]);
+    const auto good = b.hashProbe(offered, complaints, offer[Partsupp::suppkey], plan::Join::Anti);
+    const auto kept = [&](plan::Value v) { return b.value(b.fromEntry(offered, b.computed(parts, v))); };
+    const auto distinct = b.aggregate(good, {kept(brand), kept(type), kept(size), offer[Partsupp::suppkey]}, plan::Grouping::Hash);
+
+    const auto key = [&](uint32_t i) { return b.value(b.groupKey(distinct, i)); };
+    const auto groups = b.aggregate(distinct, {key(0), key(1), key(2)}, plan::Grouping::Local);
+    const auto suppliers = b.countRows(groups);
+    const std::array keys{b.groupKey(groups, 0), b.groupKey(groups, 1), b.groupKey(groups, 2)};
+    b.output(b.topK(groups, UINT32_MAX, {{.column = suppliers, .descending = true}, {keys[0]}, {keys[1]}, {keys[2]}}), {keys[0], keys[1], keys[2], suppliers});
+  }
+};
+} // namespace
+
+Query q16Plan() { return makePlanQuery<Q16Plan>(); }
+
 } // namespace umb

@@ -87,6 +87,8 @@ public:
       return fromRaw<L>(values[row.raw]);
     }
   }
+  /// The same for all columns by position. Anything for text.
+  const uint64_t* largest() const { return largest_.data(); }
   /// The largest value in the column, 0 if there are no rows.
   template <class L, class T>
   uint64_t largest(const Column<Table, L, T>& c) const {

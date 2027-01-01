@@ -1827,8 +1827,12 @@ void testTinyTpch(Strategy strategy, WorkerPool& pool) {
     for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()}) {
       for (const Query& query : queries) {
         const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
+        Lines expected = results->at(query.name.substr(0, query.name.find('-')));
+        if (query.name == "q8-plan") // in C++ zero divided by zero is no number, and in plans it is null
+          for (std::string& line : expected)
+            if (const size_t at = line.find("nan"); at != line.npos) line.replace(at, 3, "NULL");
         for (WorkerPool* p : {&WorkerPool::serial(), &pool})
-          check(compiled->run(*p) == results->at(query.name.substr(0, query.name.find('-'))),
+          check(compiled->run(*p) == expected,
                 std::format("{} on the tiny database{}", query.name, results == &want ? "" : " without prices"));
       }
     }

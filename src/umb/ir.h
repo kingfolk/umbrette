@@ -179,8 +179,10 @@ public:
   Function(std::pmr::memory_resource* arena, uint64_t maxRows, uint32_t headBytes = kHeadBytes)
       : maxRows_(maxRows), rowBound_(maxRows), maxHeadBytes_(headBytes), insts_(arena), ranges_(arena), intervals_(arena), operands_(arena), tables_(arena), ownSums_(arena),
         arrays_(arena), merges_(arena), rowMerges_(arena), mapBytes_(arena), texts_(arena) {
-    insts_.reserve(32); // enough for most pipelines
-    ranges_.reserve(32);
+    insts_.reserve(64); // enough for most pipelines
+    ranges_.reserve(64);
+    intervals_.reserve(8);
+    operands_.reserve(8);
   }
 
   ValueId constant(uint64_t v);

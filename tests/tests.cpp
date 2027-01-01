@@ -2278,7 +2278,7 @@ void testEngine(WorkerPool& pool) {
 int main(int argc, char** argv) {
   const std::string_view part = argc > 1 ? argv[1] : "";
   WorkerPool pool(6);
-  if (part.empty() || part == "engine") testEngine(pool);
+  if (part.empty() || part == "engine") testEmitter(), testEngine(pool);
   if (part.empty() || part == "plans") testPlans(pool);
   if (part.empty() || part == "typed") testTypedPlans(pool, argc > 3 ? std::stoull(argv[2]) : 0, argc > 3 ? std::stoull(argv[3]) : 400);
   if (failures) std::println(stderr, "{} checks failed", failures);

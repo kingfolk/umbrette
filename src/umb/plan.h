@@ -260,6 +260,9 @@ struct Plan {
   std::pmr::vector<uint8_t> bytes;
   std::pmr::vector<TextPattern> patterns;
   NodeId output; // an Output
+
+private:
+  std::pmr::vector<uint32_t> exprHashes_, columnHashes_;
 };
 /// For people to read. A column is a number after #, and each node names those that it adds.
 std::string toString(const Plan& plan);

@@ -20,6 +20,7 @@
 #include <optional>
 
 #include "umb/codegen.h"
+#include "umb/emitter_a64.h"
 #include "umb/row_store.h"
 
 #if !defined(__aarch64__)
@@ -59,13 +60,14 @@ private:
 
 class Lowering {
 public:
-  Lowering(const ir::Function& fn, Strategy strategy, a64::Assembler& a, std::pmr::memory_resource* arena)
+  Lowering(const ir::Function& fn, Strategy strategy, Emitter& a, std::pmr::memory_resource* arena)
       : fn_(fn), strategy_(canRun(strategy, fn)), a_(a), slots_(fn.insts().size(), Slot{}, arena), filters_(arena) {
-    for (uint32_t i = 0; i < slots_.size(); ++i) {
-      slots_[i].usesLeft = fn.insts()[i].uses;
-      const Op op = fn.insts()[i].op;
-      setsFlags_ |= op == Op::Bit || op == Op::Float || (op >= Op::AddChecked && op <= Op::Narrow);
+    Slot* s = slots_.data();
+    for (const Inst& i : fn.insts()) {
+      s++->usesLeft = i.uses;
+      used_ |= bitOf(i.op);
     }
+    setsFlags_ = uses({Op::Bit, Op::Float, Op::AddChecked, Op::SubChecked, Op::MulChecked, Op::Narrow});
   }
 
   /// Emits the function and returns its entry point.
@@ -73,7 +75,7 @@ public:
     const auto insts = fn_.insts();
     const asmjit::Label body = a_.new_label(), loop = a_.new_label(), done = a_.new_label(), exit = a_.new_label();
     a_.bind(body);
-    if (std::ranges::any_of(insts, hasEffect)) {
+    if (used_ >= bitOf(Op::Insert)) { // it has an effect
       if (strategy_ == Strategy::VectorFilter) pushDownFilter();
       emitSetup();
       a_.cmp(cursor_, end_);
@@ -116,7 +118,7 @@ public:
       forEachSaved(saved, [&](const Gp& l, const Gp& r, int32_t at) { a_.stp(l, r, a64::ptr(a64::sp, static_cast<int32_t>(spilled) + at)); });
       a_.b(body);
     }
-    if (mapsUsed_) {
+    if (maps_.is_valid()) {
       codeBytes_ = a_.offset();
       a_.bind(maps_);
       a_.embed(fn_.mapBytes().data(), fn_.mapBytes().size());
@@ -168,7 +170,10 @@ private:
     };
     return s == Strategy::Branchless && (!fn.tables().empty() || std::ranges::any_of(fn.insts(), needsBranch)) ? Strategy::MergedBranch : s;
   }
-  static bool hasEffect(const Inst& i) { return i.op >= Op::Insert; }
+  static constexpr uint64_t bitOf(Op op) { return uint64_t{1} << static_cast<unsigned>(op); }
+  bool uses(std::initializer_list<Op> ops) const {
+    return std::ranges::any_of(ops, [&](Op op) { return used_ & bitOf(op); });
+  }
   static a64::Mem cursorField(const Inst& i) { // of an Insert, or of an Append or Upsert
     return a64::ptr(a64::x1, static_cast<int32_t>(i.b + (i.op == Op::Insert ? offsetof(HashTableAccess, cursor) : offsetof(RowAccess, cursor))));
   }
@@ -251,13 +256,14 @@ private:
       freeTemp(arrays);
     }
     uint8_t state = kNone;
-    if (std::ranges::any_of(insts, [](const Inst& i) { return i.op == Op::Param && i.uses; })) {
+    if (uses({Op::Param}) && std::ranges::any_of(insts, [](const Inst& i) { return i.op == Op::Param && i.uses; })) {
       state = allocTemp();
       a_.ldr(x(state), a64::ptr(morsel_, offsetof(Morsel, state)));
     }
     a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
-    for (uint32_t i = 0; i < insts.size(); ++i)
-      if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
+    if (uses({Op::Add, Op::Mul}))
+      for (uint32_t i = 0; i < insts.size(); ++i)
+        if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
     for (uint32_t i = 0; i < insts.size(); ++i) {
       const Inst& inst = insts[i];
       Slot& s = slots_[i];
@@ -300,7 +306,7 @@ private:
         a_.ldr(x(s.fixed), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
       case Op::Map: {
-        mapsUsed_ = true;
+        if (!maps_.is_valid()) maps_ = a_.new_label();
         if (!hasRoom()) break;
         mapAddress(inst, s.fixed = allocFixed());
         break;
@@ -1090,7 +1096,8 @@ private:
       const Inst& load = insts[fn_[p].a];
       if (fn_[p].op != Op::InRange || load.op != Op::Load || load.bytes > 4 || filters_.size() == PipelineCode::kMaxFilters) continue;
       if (std::ranges::contains(fn_.texts(), load.a, &TextFilter::into)) continue; // the runtime makes this column afterwards
-      if (std::ranges::any_of(insts, [&](const Inst& i) { return i.op == Op::Bit && i.uses && i.a == p.index; })) continue; // something computes with it
+      const auto needs = [&](const Inst& i) { return i.op == Op::Bit && i.uses && i.a == p.index; };
+      if (fn_[p].uses > 1 && std::ranges::any_of(insts, needs)) continue; // something computes with it
       const Range want = fn_.interval(fn_[p]);
       filters_.push_back({load.a, load.bytes, static_cast<uint32_t>(want.lo), static_cast<uint32_t>(want.hi - want.lo)});
       // Every selected row passes, so later filters need not test it either.
@@ -1363,7 +1370,7 @@ private:
 
   const ir::Function& fn_;
   const Strategy strategy_;
-  a64::Assembler& a_;
+  Emitter& a_;
   std::pmr::vector<Slot> slots_;
   std::pmr::vector<ColumnFilter> filters_;
   const Gp morsel_ = a64::x0, frame_ = a64::x1, cursor_ = a64::x2, end_ = a64::x3;
@@ -1376,12 +1383,12 @@ private:
   uint8_t selection_ = kNone;
   bool columns_ = false, bases_ = false;       // some column has no register for its address; or for the vector's first row
   uint8_t columnsAt_ = kNone, base_ = kNone;   // what it is computed from then
+  uint64_t used_ = 0;                          // one bit for each Op that occurs
   bool setsFlags_ = false;                     // computing a value can change the flags
   uint32_t spilled_ = 0, clock_ = 0;
   std::pmr::vector<Growth> growths_{filters_.get_allocator()};
   uint8_t hashFactor_ = kNone, tags_ = kNone; // set if there is a lookup
-  const asmjit::Label maps_ = a_.new_label();
-  bool mapsUsed_ = false;
+  asmjit::Label maps_; // if there is one
   size_t codeBytes_ = 0;
   uint32_t freeRegs_ = kFixedFirst | kTempFirst | kCalleeSaved, usedRegs_ = 0;
 };
@@ -1398,7 +1405,7 @@ struct Compiler::Backend {
   asmjit::JitRuntime& runtime = memory->runtime;
   asmjit::CodeHolder code;
   FirstError errors;
-  a64::Assembler assembler;
+  Emitter emitter;
   size_t entry = 0, codeBytes = 0; // of the last function
 };
 
@@ -1406,7 +1413,7 @@ Compiler::Compiler() : backend_(std::make_unique<Backend>()) {
   Backend& b = *backend_;
   b.code.init(b.runtime.environment(), b.runtime.cpu_features());
   b.code.set_error_handler(&b.errors);
-  b.code.attach(&b.assembler);
+  b.code.attach(&b.emitter.assembler);
 }
 
 Compiler::~Compiler() = default;
@@ -1415,14 +1422,14 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   Backend& b = *backend_;
   b.errors.clear();
   b.code.reinit(); // keeps buffers and the attached assembler
-  Lowering lowering(fn, strategy, b.assembler, &arena_);
+  Lowering lowering(fn, strategy, b.emitter, &arena_);
   const asmjit::Label entry = lowering.run();
   b.errors.rethrow();
   PipelineCode result;
   result.filterCount = static_cast<uint32_t>(lowering.filters().size());
   std::ranges::copy(lowering.filters(), result.filters.begin());
-  result.texts.assign(fn.texts().begin(), fn.texts().end());
-  result.rowMerges.assign(fn.rowMerges().begin(), fn.rowMerges().end());
+  if (!fn.texts().empty()) result.texts.assign(fn.texts().begin(), fn.texts().end());
+  if (!fn.rowMerges().empty()) result.rowMerges.assign(fn.rowMerges().begin(), fn.rowMerges().end());
   const auto reads = [&](uint32_t column) {
     if (column >= PipelineCode::kMaxColumns) throw CompileError("pipeline reads a column with too large a number");
     result.columns[column / 64] |= uint64_t{1} << column % 64;

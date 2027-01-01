@@ -16,9 +16,12 @@ struct Overloaded : F... {
   using F::operator()...;
 };
 
+/// For the cases of a `match`. Otherwise each call would put references to everything that they use on the stack.
+#define UMB_INLINE __attribute__((always_inline))
+
 /// f of what the variant holds. std::visit does the same with a call that cannot be inlined.
 template <size_t I = 0, class... T, class F>
-decltype(auto) match(const std::variant<T...>& v, F&& f) {
+UMB_INLINE inline decltype(auto) match(const std::variant<T...>& v, F&& f) {
   if constexpr (I + 1 == sizeof...(T)) return f(*std::get_if<I>(&v));
   else if (v.index() == I) return f(*std::get_if<I>(&v));
   else return match<I + 1>(v, std::forward<F>(f));
@@ -54,6 +57,7 @@ constexpr Int kLargest = INT64_MAX, kSmallest = -kLargest; // one less would lea
 constexpr Int kPowers = Int{1} << 64;
 
 Int multiply(Int a, Int b) {
+  if (a == static_cast<int64_t>(a) && b == static_cast<int64_t>(b)) return Int{static_cast<int64_t>(a)} * static_cast<int64_t>(b); // one instruction instead of a call
   Int r;
   if (!__builtin_mul_overflow(a, b, &r)) return r;
   return (a < 0) == (b < 0) ? kPowers << 62 : -(kPowers << 62);
@@ -106,11 +110,13 @@ public:
   Planner(CompiledPlan& result, const Plan& plan, std::span<const TableData> tables, std::pmr::memory_resource* scratch)
       : result_(result), plan_(plan), tables_(tables), nodes_(plan.nodes.size(), scratch), exprs_(plan.exprs.size(), scratch),
         columns_(plan.columns.size(), scratch), pipes_(scratch), chain_(scratch), states_(scratch), keys_(scratch), predicates_(scratch), values_(scratch), bytes_(scratch) {
-    if (std::max({plan.nodes.size(), plan.exprs.size(), plan.columns.size()}) > kMaxItems) throw CompileError("the plan is too large");
+    if (std::max({nodes_.size(), exprs_.size(), columns_.size()}) > kMaxItems) throw CompileError("the plan is too large");
+    nodeCount_ = static_cast<uint32_t>(nodes_.size()), exprCount_ = static_cast<uint32_t>(exprs_.size()), columnCount_ = static_cast<uint32_t>(columns_.size());
     pipes_.reserve(8);
     chain_.reserve(plan.nodes.size());
     states_.reserve(16);
     keys_.reserve(8);
+    predicates_.reserve(8);
   }
 
   void compile(Compiler& compiler, Strategy strategy) {
@@ -137,6 +143,7 @@ private:
   static constexpr uint64_t kMaxMap = 1 << 16;
   static constexpr size_t kMaxInits = 4;
   static constexpr uint32_t kNone = UINT32_MAX;
+  static constexpr uint32_t kRows = kNone - 1; // for ColumnInfo::count: that of all rows of the group
   static constexpr ir::ValueId kNever{UINT32_MAX}; // for Number::valid of a value that is never null
 
   enum class State : uint8_t { New, Open, Done };
@@ -159,11 +166,14 @@ private:
     State state = State::New; // Done if somebody needs it
     bool nullable = false;
     bool split = false;       // a condition of which both sides are needed, or a value with a null that a map adds
+    bool overflows = false;   // the exact result may take more than 64 bits
     uint32_t depth = 0;
     Type type;
     Int lo = 0, hi = 0;
     uint32_t seenIn = 0, madeIn = 0; // passes that have checked it and that have made `number`
-    uint32_t heldIn[2] = {0, 0};     // and `holds`
+    uint32_t heldIn[2] = {0, 0};     // and `holds`,
+    uint32_t testedIn = 0;           // and `test`
+    ir::ValueId test{kNone};         // TextTest: the outcome as the runtime writes it down
     ir::ValueId holds[2] = {{kNone}, {kNone}}; // conditions: whether it is false, and whether it is true
     Number number;
   };
@@ -204,6 +214,7 @@ private:
     GroupsSlot array;                       // Aggregate with an array of groups
     RowsSlot store;                         // Aggregate with a hash table, Collect
     Handle single;                          // the only row in the state
+    const Layout* fields = nullptr;         // of an entry, a group or a row; none if they are in the state
     uint32_t words = 0;                     // keys of a group in `store`, 64 bits each
     uint32_t rowBytes = 0;                  // in `store`
   };
@@ -223,13 +234,19 @@ private:
   [[noreturn]] void fail(const std::string& what) const {
     throw CompileError(at_.index < plan_.nodes.size() ? std::format("node {} ({}): {}", at_.index, nameOf(plan_.nodes[at_.index]), what) : what);
   }
-  template <class T, class Id>
-  const T& get(const std::pmr::vector<T>& all, Id id) const {
-    if (id.index >= all.size()) [[unlikely]] missing(id.index);
-    return all[id.index];
-  }
   [[noreturn]] void missing(uint32_t index) const { fail(std::format("there is no number {} in the plan", index)); }
-  const Node& node(NodeId id) const { return get(plan_.nodes, id); }
+  const Node& node(NodeId id) const {
+    if (id.index >= nodeCount_) [[unlikely]] missing(id.index);
+    return plan_.nodes[id.index];
+  }
+  const Expr& expression(ExprId id) const {
+    if (id.index >= exprCount_) [[unlikely]] missing(id.index);
+    return plan_.exprs[id.index];
+  }
+  const Column& column(ColumnId id) const {
+    if (id.index >= columnCount_) [[unlikely]] missing(id.index);
+    return plan_.columns[id.index];
+  }
   template <class T>
   std::span<const T> items(const std::pmr::vector<T>& all, List<T> list) const {
     if (list.first > all.size() || list.count > all.size() - list.first) fail("a list ends behind the plan");
@@ -262,7 +279,7 @@ private:
   void findPipelines() {
     for (const Expr& e : plan_.exprs) // in the order in which they were added, so one in another comes first
       if (const auto* s = std::get_if<Scalar>(&e)) {
-        const NodeId from = get(plan_.columns, s->column).node;
+        const NodeId from = column(s->column).node;
         const Node& n = node(from);
         at_ = from;
         if (!asSingle(n) && !std::holds_alternative<Collect>(n)) fail("does not have a single row");
@@ -292,8 +309,8 @@ private:
     info.state = State::Open;
     const NodeId* input = nullptr;
     const NodeId* build = nullptr;
-    match(n, Overloaded{[](const Scan&) {},
-                          [&](const auto& x) {
+    match(n, Overloaded{[](const Scan&) UMB_INLINE {},
+                          [&](const auto& x) UMB_INLINE {
                             input = &x.input;
                             if constexpr (requires { x.build; }) build = &x.build;
                           }});
@@ -402,7 +419,7 @@ private:
         }
       }
       at_ = p.sink;
-      match(node(p.sink), Overloaded{[&](const Collect&) {}, [&](const auto& sink) {
+      match(node(p.sink), Overloaded{[&](const Collect&) UMB_INLINE {}, [&](const auto& sink) UMB_INLINE {
                                        if constexpr (requires { sink.keys; })
                                          for (ExprId e : items(plan_.exprLists, sink.keys)) resolveKey(e);
                                      }});
@@ -415,7 +432,7 @@ private:
     }
   }
   void resolveResult(ColumnId id, NodeId from) {
-    if (get(plan_.columns, id).node != from) fail(std::format("column {} is not in the rows of node {}", id.index, from.index));
+    if (column(id).node != from) fail(std::format("column {} is not in the rows of node {}", id.index, from.index));
     resolve(id);
   }
   void resolveOrder(NodeId top, NodeId from) {
@@ -447,26 +464,37 @@ private:
   }
 
   const Info& resolve(ExprId id) {
-    const Expr& expr = get(plan_.exprs, id);
+    const Expr& expr = expression(id);
     Info& info = exprs_[id.index];
-    if (info.state == State::Done) return info;
+    if (info.state != State::Done) resolve(expr, info);
+    return info;
+  }
+  void resolve(const Expr& expr, Info& info) {
+    if (const auto* c = std::get_if<Constant>(&expr)) { // most expressions are one of these two, and need no care
+      info.type = c->type, info.nullable = c->null, info.depth = 1, info.state = State::Done;
+      if (c->type.kind == Type::Kind::Double) isDouble(info);
+      else if (!c->null && c->type.kind != Type::Kind::String) info.lo = info.hi = static_cast<int64_t>(c->raw[0]);
+      return;
+    }
+    if (const auto* r = std::get_if<ColumnRef>(&expr)) {
+      const Info& from = resolve(r->column); // which notices if it needs itself
+      info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.nullable = from.nullable, info.depth = from.depth;
+      info.state = State::Done;
+      return;
+    }
     open(info);
     uint32_t depth = 0;
     const auto take = [&](const Info& from) { info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.nullable = from.nullable, depth = from.depth; };
     const auto isCondition = [&] { info.type = typeOf<bool>(), info.lo = 0, info.hi = 1; };
     match(expr, Overloaded{
-        [&](const Constant& c) {
-          info.type = c.type, info.nullable = c.null;
-          if (c.type.kind == Type::Kind::Double) return isDouble(info);
-          if (!c.null && c.type.kind != Type::Kind::String) info.lo = info.hi = static_cast<int64_t>(c.raw[0]);
-        },
-        [&](const ColumnRef& r) { take(resolve(r.column)); },
-        [&](const Binary& b) {
+        [](const Constant&) UMB_INLINE {},
+        [](const ColumnRef&) UMB_INLINE {},
+        [&](const Binary& b) UMB_INLINE {
           const Info &x = resolve(b.a), &y = resolve(b.b);
           resolve(b, x, y, info);
           depth = std::max(x.depth, y.depth);
         },
-        [&](const Unary& u) {
+        [&](const Unary& u) UMB_INLINE {
           const Info& x = resolve(u.a);
           take(x);
           const auto expect = [&](bool fits) {
@@ -493,7 +521,7 @@ private:
             if (info.hi - info.lo > 250) fail("the dates are too far from each other to know their years");
           }
         },
-        [&](const Case& c) {
+        [&](const Case& c) UMB_INLINE {
           const Info &condition = resolve(c.condition), &x = resolve(c.then), &y = resolve(c.otherwise);
           if (condition.type.kind != Type::Kind::Bool) fail(std::format("a {} is not a condition", toString(condition.type)));
           if (x.type != y.type || x.type.kind == Type::Kind::String) fail(std::format("there is no choice between {} and {}", toString(x.type), toString(y.type)));
@@ -503,7 +531,7 @@ private:
           info.nullable = x.nullable || y.nullable;
           depth = std::max({condition.depth, x.depth, y.depth});
         },
-        [&](const Mapped& m) {
+        [&](const Mapped& m) UMB_INLINE {
           const Info& x = resolve(m.value);
           take(x);
           const auto bytes = items(plan_.bytes, m.bytes);
@@ -516,24 +544,24 @@ private:
           if (info.split && hi == UINT8_MAX) fail("a map with gaps has no room for 255");
           if (m.type.kind == Type::Kind::Bool && hi > 1) fail("a condition is 0 or 1");
         },
-        [&](const TextTest& t) {
+        [&](const TextTest& t) UMB_INLINE {
           const Info& x = resolve(t.column);
           if (x.type.kind != Type::Kind::Text || t.pattern >= plan_.patterns.size()) fail(std::format("a {} has no text to test", toString(x.type)));
           take(x);
           isCondition();
         },
-        [&](const Scalar& s) {
+        [&](const Scalar& s) UMB_INLINE {
           take(resolve(s.column));
           info.nullable = true;
         }});
     close(info, depth);
-    return info;
   }
 
   static void isDouble(Info& info) { info.type = typeOf<double>(), info.lo = 0, info.hi = UINT64_MAX; }
   /// Numbers outside of 64 bits end the query, so no value has them.
   static void limit(Info& info) {
-    info.lo = std::clamp(info.lo, kSmallest, kLargest), info.hi = std::clamp(info.hi, kSmallest, kLargest);
+    info.overflows = info.lo < kSmallest || info.hi > kLargest;
+    if (info.overflows) info.lo = std::clamp(info.lo, kSmallest, kLargest), info.hi = std::clamp(info.hi, kSmallest, kLargest);
   }
   static int64_t powerOfTen(uint32_t n) {
     int64_t p = 1;
@@ -573,6 +601,8 @@ private:
       info.lo = x.lo + y.lo, info.hi = x.hi + y.hi;
     } else if (b.op == BinaryOp::Sub) {
       info.lo = x.lo - y.hi, info.hi = x.hi - y.lo;
+    } else if (x.lo >= 0 && y.lo >= 0) {
+      info.lo = multiply(x.lo, y.lo), info.hi = multiply(x.hi, y.hi);
     } else {
       const Int corners[]{multiply(x.lo, y.lo), multiply(x.lo, y.hi), multiply(x.hi, y.lo), multiply(x.hi, y.hi)};
       info.lo = std::ranges::min(corners), info.hi = std::ranges::max(corners);
@@ -581,9 +611,12 @@ private:
   }
 
   const Info& resolve(ColumnId id) {
-    const Column& column = get(plan_.columns, id);
+    const Column& c = column(id);
     ColumnInfo& info = columns_[id.index];
-    if (info.state == State::Done) return info;
+    if (info.state != State::Done) resolve(c, id, info);
+    return info;
+  }
+  void resolve(const Column& column, ColumnId id, ColumnInfo& info) {
     open(info);
     const Node& from = node(column.node);
     uint32_t depth = 0;
@@ -594,7 +627,7 @@ private:
       if (!fits) fail(std::format("column {} does not suit node {}, a {}", id.index, column.node.index, nameOf(from)));
     };
     match(column.value, Overloaded{
-        [&](const TableColumn& c) {
+        [&](const TableColumn& c) UMB_INLINE {
           const auto* scan = std::get_if<Scan>(&from);
           expect(scan && scan->table < tables_.size() && tables_[scan->table].schema && c.index < tables_[scan->table].schema->columns.size());
           const ColumnSchema& schema = tables_[scan->table].schema->columns[c.index];
@@ -607,11 +640,11 @@ private:
             if (info.hi < info.lo) info.hi = info.lo; // there are only nulls
           }
         },
-        [&](const Computed& c) {
+        [&](const Computed& c) UMB_INLINE {
           expect(std::holds_alternative<Project>(from) || std::holds_alternative<HashBuild>(from) || std::holds_alternative<Collect>(from));
           take(resolveStored(c.value));
         },
-        [&](const FromEntry& c) {
+        [&](const FromEntry& c) UMB_INLINE {
           const NodeId* build = nullptr;
           if (const auto* probe = std::get_if<HashProbe>(&from)) {
             build = &probe->build;
@@ -619,23 +652,23 @@ private:
           }
           if (const auto* join = std::get_if<GroupJoin>(&from)) build = &join->build;
           expect(build);
-          const Column& kept = get(plan_.columns, c.kept);
+          const Column& kept = this->column(c.kept);
           if (kept.node != *build || !std::holds_alternative<Computed>(kept.value))
             fail(std::format("the entries of node {} do not keep column {}", build->index, c.kept.index));
           take(resolve(c.kept));
           if (const auto* probe = std::get_if<HashProbe>(&from)) info.nullable |= probe->join == Join::Outer;
         },
-        [&](const Found&) {
+        [&](const Found&) UMB_INLINE {
           const auto* probe = std::get_if<HashProbe>(&from);
           expect(probe && probe->join == Join::Mark);
           info.type = typeOf<bool>(), info.lo = 0, info.hi = 1;
         },
-        [&](const GroupKey& c) {
+        [&](const GroupKey& c) UMB_INLINE {
           const auto* aggregate = std::get_if<Aggregate>(&from);
           expect(aggregate && c.index < aggregate->keys.count);
           take(resolveKey(items(plan_.exprLists, aggregate->keys)[c.index]));
         },
-        [&](const Aggregated& c) {
+        [&](const Aggregated& c) UMB_INLINE {
           expect(std::holds_alternative<Aggregate>(from) || std::holds_alternative<GroupJoin>(from));
           const uint64_t rows = pipeOf(column.node).rowBound;
           if (c.function == Function::CountRows) {
@@ -663,7 +696,6 @@ private:
           info.type = x.type, info.lo = x.lo, info.hi = x.hi;
         }});
     close(info, depth);
-    return info;
   }
 
   // ---- What is available where --------------------------------------------------------------------
@@ -683,7 +715,7 @@ private:
     }
     at_ = p.sink;
     match(node(p.sink), Overloaded{
-        [&](const HashBuild& build) {
+        [&](const HashBuild& build) UMB_INLINE {
           p.firstKey = static_cast<uint32_t>(keys_.size());
           for (ExprId e : items(plan_.exprLists, build.keys)) {
             see(e);
@@ -694,17 +726,17 @@ private:
           if (!p.keyCount) fail("there is no key");
           forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); });
         },
-        [&](const Collect&) { forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); }); },
-        [&](const GroupJoin& join) {
+        [&](const Collect&) UMB_INLINE { forEachColumn(p.sink, [&](const Column& c, ColumnInfo&) { see(std::get<Computed>(c.value).value); }); },
+        [&](const GroupJoin& join) UMB_INLINE {
           checkKeys(join.keys, join.build, false);
           nodes_[p.sink.index].reachedIn = pass_; // what the entry keeps can be aggregated, too
           collectAggregates(p);
         },
-        [&](const Aggregate& aggregate) {
+        [&](const Aggregate& aggregate) UMB_INLINE {
           checkGroups(p, aggregate);
           collectAggregates(p);
         },
-        [](const auto&) {}});
+        [](const auto&) UMB_INLINE {}});
   }
 
   void checkGroups(Pipe& p, const Aggregate& aggregate) {
@@ -769,7 +801,7 @@ private:
     forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
       const auto* a = std::get_if<Aggregated>(&c.value);
       if (!a) return;
-      if (a->function == Function::CountRows) return void(needsRows = true);
+      if (a->function == Function::CountRows) return void((needsRows = true, info.count = kRows));
       see(a->argument);
       const Info& x = exprs_[a->argument.index];
       if (a->function == Function::Sum || a->function == Function::Average) info.aggregate = stateOf(Kind::Sum, a->argument);
@@ -782,21 +814,15 @@ private:
       const bool counts = a->function == Function::Count || a->function == Function::Average || (a->function == Function::Sum && (x.nullable || asSingle(sink)));
       if (!counts) return;
       if (x.nullable) info.count = stateOf(Kind::Values, a->argument);
-      else needsRows = true;
+      else needsRows = true, info.count = kRows;
     });
     if (needsRows) {
       p.count = static_cast<uint32_t>(states_.size());
       states_.push_back({.kind = Kind::Rows, .argument = {}, .field = {}});
     }
     p.stateCount = static_cast<uint32_t>(states_.size()) - p.firstState;
-    forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) {
-      const auto* a = std::get_if<Aggregated>(&c.value);
-      if (!a) return;
-      if (a->function == Function::CountRows) info.count = p.count;
-      const bool counts = a->function == Function::Count || a->function == Function::Average || (a->function == Function::Sum && asSingle(sink));
-      if (counts && info.count == kNone) info.count = p.count;
-    });
   }
+  const State_& countOf(const Pipe& p, const ColumnInfo& info) const { return states_[info.count == kRows ? p.count : info.count]; }
   /// How to add up values of this argument so that the sum is right for sure.
   static Form formOf(Kind kind, const Info& x, uint64_t rows) {
     if (kind != Kind::Sum) return Form::Plain;
@@ -808,17 +834,17 @@ private:
   void see(ExprId id) {
     if (std::exchange(exprs_[id.index].seenIn, pass_) == pass_) return;
     match(plan_.exprs[id.index], Overloaded{
-        [](const Constant&) {},
-        [&](const ColumnRef& r) { see(r.column); },
-        [&](const Binary& b) { see(b.a), see(b.b); },
-        [&](const Unary& u) { see(u.a); },
-        [&](const Case& c) { see(c.condition), see(c.then), see(c.otherwise); },
-        [&](const Mapped& m) { see(m.value); },
-        [&](const TextTest& t) {
+        [](const Constant&) UMB_INLINE {},
+        [&](const ColumnRef& r) UMB_INLINE { see(r.column); },
+        [&](const Binary& b) UMB_INLINE { see(b.a), see(b.b); },
+        [&](const Unary& u) UMB_INLINE { see(u.a); },
+        [&](const Case& c) UMB_INLINE { see(c.condition), see(c.then), see(c.otherwise); },
+        [&](const Mapped& m) UMB_INLINE { see(m.value); },
+        [&](const TextTest& t) UMB_INLINE {
           see(t.column);
           if (!std::holds_alternative<Scan>(node(plan_.columns[t.column.index].node))) fail("text can only be tested where its table is scanned");
         },
-        [&](const Scalar& s) {
+        [&](const Scalar& s) UMB_INLINE {
           const uint32_t made = nodes_[plan_.columns[s.column.index].node.index].pipe;
           const uint32_t here = (pass_ - 1) % static_cast<uint32_t>(pipes_.size());
           if (made >= here) fail("needs a value that is not there yet");
@@ -836,18 +862,19 @@ private:
   void layOut() {
     for (Pipe& p : pipes_) {
       at_ = p.sink;
-      match(node(p.sink), Overloaded{[&](const HashBuild& build) { layOutEntry(p, build); },
-                                     [&](const Collect&) { layOutRows(p); },
-                                     [&](const Aggregate& a) {
+      match(node(p.sink), Overloaded{[&](const HashBuild& build) UMB_INLINE { layOutEntry(p, build); },
+                                     [&](const Collect&) UMB_INLINE { layOutRows(p); },
+                                     [&](const Aggregate& a) UMB_INLINE {
                                        if (!a.keys.count) layOutStates(p, result_.layout_);
                                        else if (a.grouping == Grouping::Array) layOutGroups(p);
                                        else layOutRows(p);
                                      },
-                                     [](const auto&) {}});
+                                     [](const auto&) UMB_INLINE {}});
     }
     for (Pipe& p : pipes_)
       if (p.scalar && std::holds_alternative<Collect>(node(p.sink))) p.single = result_.layout_.addBlock(p.rowBytes);
     result_.layout_.freeze();
+    for (Pipe& p : pipes_) p.fields = fieldsOf(p);
     planReleases();
     planFinishes();
   }
@@ -1034,12 +1061,12 @@ private:
   RowSource sourceOf(const Pipe& p) const {
     RowSource s;
     const StateLayout& layout = result_.layout_;
-    match(node(p.sink), Overloaded{[&](const GroupJoin& join) {
+    match(node(p.sink), Overloaded{[&](const GroupJoin& join) UMB_INLINE {
                                      s.kind = RowSource::Kind::Entries;
                                      s.offset = layout[pipeOf(join.build).entries].offset;
                                      s.rowsAt = offsetOf(p, states_[p.count].field);
                                    },
-                                   [&](const Aggregate& a) {
+                                   [&](const Aggregate& a) UMB_INLINE {
                                      if (!a.keys.count) return;
                                      if (a.grouping == Grouping::Array) {
                                        const StateLayout::Groups& groups = layout[p.array];
@@ -1048,21 +1075,22 @@ private:
                                        s.kind = RowSource::Kind::Rows, s.offset = layout[p.store].offset;
                                      }
                                    },
-                                   [&](const auto&) { s.kind = RowSource::Kind::Rows, s.offset = layout[p.store].offset; }});
+                                   [&](const auto&) UMB_INLINE { s.kind = RowSource::Kind::Rows, s.offset = layout[p.store].offset; }});
     return s;
   }
 
-  /// Where a field lies in a row of this pipeline: in the group, in the entry or, if it is a single one, in the state.
-  uint32_t offsetOf(const Pipe& p, const Handle& field) const {
+  const Layout* fieldsOf(const Pipe& p) const {
     const StateLayout& layout = result_.layout_;
-    return match(node(p.sink), Overloaded{[&](const GroupJoin& join) { return layout[pipeOf(join.build).entries].entry.offsetOf(field); },
-                                          [&](const HashBuild&) { return layout[p.entries].entry.offsetOf(field); },
-                                          [&](const Aggregate& a) {
-                                            if (!a.keys.count) return layout.offsetOf(field);
-                                            return a.grouping == Grouping::Array ? layout[p.array].group.offsetOf(field) : layout[p.store].row.offsetOf(field);
+    return match(node(p.sink), Overloaded{[&](const GroupJoin& join) UMB_INLINE -> const Layout* { return &layout[pipeOf(join.build).entries].entry; },
+                                          [&](const HashBuild&) UMB_INLINE -> const Layout* { return &layout[p.entries].entry; },
+                                          [&](const Aggregate& a) UMB_INLINE -> const Layout* {
+                                            if (!a.keys.count) return nullptr;
+                                            return a.grouping == Grouping::Array ? &layout[p.array].group : &layout[p.store].row;
                                           },
-                                          [&](const auto&) { return layout[p.store].row.offsetOf(field); }});
+                                          [&](const auto&) UMB_INLINE -> const Layout* { return &layout[p.store].row; }});
   }
+  /// Where a field lies in a row of this pipeline: in the group, in the entry or, if it is a single one, in the state.
+  uint32_t offsetOf(const Pipe& p, const Handle& field) const { return p.fields ? p.fields->offsetOf(field) : result_.layout_.offsetOf(field); }
 
   OutputStep::Field fieldOf(const Pipe& p, ColumnId id) const {
     const ColumnInfo& info = columns_[id.index];
@@ -1072,8 +1100,8 @@ private:
       field.bytes = e.bytes, field.nullable = e.nullable, field.base = static_cast<int64_t>(e.base), field.offset = offsetOf(from, handle);
     };
     match(plan_.columns[id.index].value, Overloaded{
-        [&](const Aggregated& c) {
-          const auto count = [&] { return offsetOf(p, states_[info.count].field); };
+        [&](const Aggregated& c) UMB_INLINE {
+          const auto count = [&] { return offsetOf(p, countOf(p, info).field); };
           if (c.function == Function::CountRows || c.function == Function::Count) {
             field.offset = count();
             return;
@@ -1092,12 +1120,12 @@ private:
             field.kind = OutputStep::Field::Kind::Average;
             field.bytes = s.bytes;
             field.real = s.form == Form::Real;
-            field.unit = field.real ? 1 : std::pow(10.0, x.type.scale);
+            field.unit = field.real ? 1 : static_cast<double>(powerOfTen(x.type.scale));
           } else if (s.form == Form::Wide) {
             field.kind = OutputStep::Field::Kind::Wide;
           }
         },
-        [&](const GroupKey& c) {
+        [&](const GroupKey& c) UMB_INLINE {
           if (!asArray(node(p.sink))) return stored(p, info.encoding, info.field);
           field.kind = OutputStep::Field::Kind::GroupKey;
           field.nullable = info.nullable;
@@ -1105,9 +1133,9 @@ private:
           field.width = keys(p)[c.index].width;
           for (const KeyPart& below : keys(p).subspan(c.index + 1)) field.below *= below.width;
         },
-        [&](const FromEntry& c) { stored(pipeOf(plan_.columns[c.kept.index].node), columns_[c.kept.index].encoding, columns_[c.kept.index].field); },
-        [&](const Computed&) { stored(p, info.encoding, info.field); },
-        [](const auto&) {}});
+        [&](const FromEntry& c) UMB_INLINE { stored(pipeOf(plan_.columns[c.kept.index].node), columns_[c.kept.index].encoding, columns_[c.kept.index].field); },
+        [&](const Computed&) UMB_INLINE { stored(p, info.encoding, info.field); },
+        [](const auto&) UMB_INLINE {}});
     return field;
   }
 
@@ -1140,8 +1168,8 @@ private:
       }
     }
     at_ = p.sink;
-    match(node(p.sink), Overloaded{[&](const HashBuild& build) { fill(p, build); },
-                                   [&](const Collect&) {
+    match(node(p.sink), Overloaded{[&](const HashBuild& build) UMB_INLINE { fill(p, build); },
+                                   [&](const Collect&) UMB_INLINE {
                                      values_.clear();
                                      forEachColumn(p.sink, [&](const Column& c, ColumnInfo& info) { values_.push_back(encode(std::get<Computed>(c.value).value, info.encoding)); });
                                      const StateLayout::Rows& rows = result_.layout_[p.store];
@@ -1149,18 +1177,18 @@ private:
                                      size_t i = 0;
                                      forEachColumn(p.sink, [&](const Column&, ColumnInfo& info) { fn.store(row, rows.row.offsetOf(info.field), info.encoding.bytes, values_[i++]); });
                                    },
-                                   [&](const GroupJoin& join) {
+                                   [&](const GroupJoin& join) UMB_INLINE {
                                      const Pipe& filling = pipeOf(join.build);
                                      const StateLayout::Table& table = result_.layout_[filling.entries];
                                      const ir::ValueId key = keyOf(filling, join.keys, false);
                                      aggregate(p, nodes_[p.sink.index].entry = fn.lookup(table.offset, table.entry.stride(), key, table.keyBytes));
                                    },
-                                   [&](const Aggregate& a) {
+                                   [&](const Aggregate& a) UMB_INLINE {
                                      if (!a.keys.count) aggregate(p, {ir::kFrame});
                                      else if (a.grouping == Grouping::Array) aggregate(p, findGroup(p, a));
                                      else aggregate(p, upsertGroup(p, a));
                                    },
-                                   [](const auto&) {}});
+                                   [](const auto&) UMB_INLINE {}});
   }
 
   void translate(NodeId id, const HashProbe& probe) {
@@ -1367,7 +1395,7 @@ private:
       return bothOf(compareWith(ir::Relation::Equal, n.ir, Int{wanted} - n.base), n.valid);
     };
     const ir::ValueId result = match(plan_.exprs[id.index], Overloaded{
-        [&](const Binary& b) {
+        [&](const Binary& b) UMB_INLINE {
           if (b.op >= BinaryOp::And) {
             const ir::ValueId x = holds(b.a, wanted), y = holds(b.b, wanted);
             return (b.op == BinaryOp::And) == wanted ? bothOf(x, y) : fn_->either(bitOf(x), bitOf(y));
@@ -1376,31 +1404,31 @@ private:
           if (exprs_[b.a.index].type.kind == Type::Kind::String && !wanted) return fn_->either(bitOf(parts[0]), bitOf(parts[1]));
           return bothOf(bothOf(parts[0], parts[1]), parts[2]);
         },
-        [&](const Unary& u) {
+        [&](const Unary& u) UMB_INLINE {
           if (u.op == UnaryOp::Not) return holds(u.a, !wanted);
           const ir::ValueId valid = valueOf(u.a).valid; // IsNull; no other one is a condition
           if (valid == kNever) return fn_->constant(!wanted);
           return wanted ? opposite(valid) : valid;
         },
-        [&](const ColumnRef& r) {
+        [&](const ColumnRef& r) UMB_INLINE {
           if (const auto projected = projectedBy(r.column)) return holds(*projected, wanted);
           return ofValue();
         },
-        [&](const TextTest& t) {
+        [&](const TextTest& t) UMB_INLINE {
           if (!wanted) {
             const ir::ValueId valid = valueOf(t.column).valid;
             return bothOf(opposite(passes(id, t)), valid);
           }
           return bothOf(passes(id, t), valueOf(t.column).valid);
         },
-        [&](const auto&) { return ofValue(); }});
+        [&](const auto&) UMB_INLINE { return ofValue(); }});
     return info.holds[wanted] = result;
   }
   /// The outcome of the test as the runtime writes it down for all rows.
   ir::ValueId passes(ExprId id, const TextTest& t) {
     Info& info = exprs_[id.index];
-    if (std::exchange(info.madeIn, pass_) != pass_) info.number.ir = fn_->derive(textFilter(t, true), derived_++);
-    return info.number.ir;
+    if (std::exchange(info.testedIn, pass_) != pass_) info.test = fn_->derive(textFilter(t, true), derived_++);
+    return info.test;
   }
 
   /// Up to three predicates. All have to hold so that the comparison is true, or false. One of them has to hold if a
@@ -1520,26 +1548,30 @@ private:
 
   /// Computes each value when it is needed first. Nothing in a pipeline jumps over what follows other than to the next
   /// row or match, so it is there from then on.
-  Number valueOf(ExprId id) {
+  const Number& valueOf(ExprId id) {
     Info& info = exprs_[id.index];
-    const Expr& e = plan_.exprs[id.index];
-    if (std::holds_alternative<TextTest>(e)) return condition(id, info); // `number` is in use, see `passes`
-    if (std::exchange(info.madeIn, pass_) == pass_) return info.number;
-    const Number n = match(e, Overloaded{
-        [&](const Constant& c) -> Number {
+    if (info.madeIn != pass_) {
+      info.number = make(id, info);
+      info.madeIn = pass_;
+    }
+    return info.number;
+  }
+  Number make(ExprId id, const Info& info) {
+    return match(plan_.exprs[id.index], Overloaded{
+        [&](const Constant& c) UMB_INLINE -> Number {
           if (c.null) return {.ir = fn_->constant(0), .valid = fn_->constant(0), .zeroIfNull = true};
           const auto v = static_cast<int64_t>(c.raw[0]);
           if (v < 0 && c.type.kind != Type::Kind::Double) return {.ir = fn_->constant(0), .base = v};
           return {.ir = fn_->constant(c.raw[0])};
         },
-        [&](const ColumnRef& r) { return valueOf(r.column); },
-        [&](const Binary& b) -> Number {
+        [&](const ColumnRef& r) UMB_INLINE -> Number { return valueOf(r.column); },
+        [&](const Binary& b) UMB_INLINE -> Number {
           if (b.op >= BinaryOp::Less) return condition(id, info);
           const Number x = valueOf(b.a), y = valueOf(b.b);
           if (info.type.kind == Type::Kind::Double) return compute(b.op, x, y);
           return compute(b.op, x, exprs_[b.a.index], y, exprs_[b.b.index], info);
         },
-        [&](const Unary& u) -> Number {
+        [&](const Unary& u) UMB_INLINE -> Number {
           const Info& x = exprs_[u.a.index];
           switch (u.op) {
           case UnaryOp::Not:
@@ -1561,8 +1593,8 @@ private:
           }
           std::unreachable();
         },
-        [&](const Case& c) { return choose(c, info); },
-        [&](const Mapped& m) {
+        [&](const Case& c) UMB_INLINE { return choose(c, info); },
+        [&](const Mapped& m) UMB_INLINE {
           const auto bytes = items(plan_.bytes, m.bytes);
           Number n = throughMap(valueOf(m.value), exprs_[m.value.index], [&](Int value) {
             const Int i = value - m.first;
@@ -1574,9 +1606,8 @@ private:
           }
           return n;
         },
-        [&](const TextTest&) -> Number { std::unreachable(); },
-        [&](const Scalar& s) { return valueOfScalar(s); }});
-    return exprs_[id.index].number = n;
+        [&](const TextTest&) UMB_INLINE { return condition(id, info); },
+        [&](const Scalar& s) UMB_INLINE { return valueOfScalar(s); }});
   }
 
   /// A predicate that always holds is none.
@@ -1607,7 +1638,7 @@ private:
   /// Integers. `result` has the range, cut to what 64 bits can hold.
   Number compute(BinaryOp op, const Number& x, const Info& ofX, const Number& y, const Info& ofY, const Info& result) {
     Number n{.valid = bothOf(x.valid, y.valid)};
-    if (ofX.hi - ofX.lo >= kPowers || !fitsExactly(op, ofX, ofY)) {
+    if (ofX.hi - ofX.lo >= kPowers || result.overflows) {
       // Nulls could be anything, and must not end the query.
       const ir::ValueId a = masked(withSign(x), x.valid), b = masked(withSign(y), y.valid);
       return withChecks(fn_->checked(op == BinaryOp::Add ? ir::Op::AddChecked : op == BinaryOp::Sub ? ir::Op::SubChecked : ir::Op::MulChecked, a, b), result, n.valid);
@@ -1651,12 +1682,6 @@ private:
   }
   static bool isZero(ir::Range r) { return r == ir::Range{0, 0}; }
   /// Whether the result is in the range of 64 bits with a sign, for all values that these can have.
-  static bool fitsExactly(BinaryOp op, const Info& x, const Info& y) {
-    const auto fits = [](Int v) { return v >= kSmallest && v <= kLargest; };
-    if (op == BinaryOp::Add) return fits(x.lo + y.lo) && fits(x.hi + y.hi);
-    if (op == BinaryOp::Sub) return fits(x.lo - y.hi) && fits(x.hi - y.lo);
-    return fits(multiply(x.lo, y.lo)) && fits(multiply(x.lo, y.hi)) && fits(multiply(x.hi, y.lo)) && fits(multiply(x.hi, y.hi));
-  }
   /// n = x * factor, if the steps fit.
   Number times(const Number& x, Int factor, Number n) {
     const ir::Range r = fn_->range(x.ir);
@@ -1732,10 +1757,15 @@ private:
     return n;
   }
 
-  Number valueOf(ColumnId id) {
+  const Number& valueOf(ColumnId id) {
     ColumnInfo& info = columns_[id.index];
-    if (std::exchange(info.madeIn, pass_) == pass_) return info.number;
-    const Column& column = plan_.columns[id.index];
+    if (info.madeIn != pass_) {
+      info.number = make(plan_.columns[id.index], info);
+      info.madeIn = pass_;
+    }
+    return info.number;
+  }
+  Number make(const Column& column, const ColumnInfo& info) {
     const auto inEntry = [&](const Pipe& from, const ColumnInfo& kept, bool optional) {
       Number n = decode(kept, kept.encoding, optional, [&](ir::Range r) {
         return fn_->field(nodes_[column.node.index].entry, offsetOf(from, kept.field), kept.encoding.bytes, r);
@@ -1743,8 +1773,8 @@ private:
       n.valid = normal(n.valid);
       return n;
     };
-    const Number n = match(column.value, Overloaded{
-        [&](const TableColumn& c) -> Number {
+    return match(column.value, Overloaded{
+        [&](const TableColumn& c) UMB_INLINE -> Number {
           const TableSchema& table = *tables_[std::get<Scan>(node(column.node)).table].schema;
           const ColumnSchema& schema = table.columns[c.index];
           if (schema.type.kind == Type::Kind::Text) {
@@ -1756,25 +1786,24 @@ private:
           if (schema.nullable) n.valid = normal(fn_->inRange(n.ir, {1, UINT64_MAX})), n.zeroIfNull = true;
           return n;
         },
-        [&](const Computed& c) {
+        [&](const Computed& c) UMB_INLINE -> Number {
           if (std::holds_alternative<Project>(node(column.node))) return valueOf(c.value);
           return inEntry(pipeOf(column.node), info, false);
         },
-        [&](const FromEntry& c) {
+        [&](const FromEntry& c) UMB_INLINE {
           const auto* probe = std::get_if<HashProbe>(&node(column.node));
           const bool optional = probe && probe->join == Join::Outer;
           Number n = inEntry(pipeOf(plan_.columns[c.kept.index].node), columns_[c.kept.index], optional);
           if (optional && !columns_[c.kept.index].encoding.nullable) n.valid = foundBy(column.node);
           return n;
         },
-        [&](const Found&) -> Number { return {.ir = foundBy(column.node)}; },
-        [&](const GroupKey&) { return inEntry(pipeOf(column.node), info, false); },
-        [&](const Aggregated& c) {
+        [&](const Found&) UMB_INLINE -> Number { return {.ir = foundBy(column.node)}; },
+        [&](const GroupKey&) UMB_INLINE { return inEntry(pipeOf(column.node), info, false); },
+        [&](const Aggregated& c) UMB_INLINE {
           const Pipe& from = pipeOf(column.node);
           const ir::ValueId row = nodes_[column.node.index].entry;
           return ofAggregate(from, c, info, [&](const Handle& field, uint32_t more, uint8_t bytes, ir::Range r) { return fn_->field(row, offsetOf(from, field) + more, bytes, r); });
         }});
-    return columns_[id.index].number = n;
   }
 
   Number valueOfScalar(const Scalar& s) {
@@ -1791,7 +1820,7 @@ private:
   /// `fetch` reads a field of the finished aggregate.
   template <class Fetch>
   Number ofAggregate(const Pipe& p, const Aggregated& c, const ColumnInfo& info, Fetch&& fetch) {
-    const auto count = [&](uint64_t largest) { return fetch(states_[info.count].field, 0, 8, ir::Range{0, largest}); };
+    const auto count = [&](uint64_t largest) { return fetch(countOf(p, info).field, 0, 8, ir::Range{0, largest}); };
     if (c.function == Function::CountRows || c.function == Function::Count) return {.ir = count(static_cast<uint64_t>(info.hi))};
     const State_& s = states_[info.aggregate];
     const Info& x = exprs_[s.argument.index];
@@ -1848,6 +1877,7 @@ private:
   std::pmr::vector<NodeInfo> nodes_;
   std::pmr::vector<Info> exprs_;
   std::pmr::vector<ColumnInfo> columns_;
+  uint32_t nodeCount_, exprCount_, columnCount_; // of these three
   std::pmr::vector<Pipe> pipes_;
   std::pmr::vector<NodeId> chain_;
   std::pmr::vector<State_> states_;

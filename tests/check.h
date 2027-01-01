@@ -25,6 +25,7 @@ void checkThrows(F&& f, const std::string& what, std::source_location at = std::
 namespace umb {
 class WorkerPool;
 }
+void testEmitter();                    // emitter_tests.cpp
 void testPlans(umb::WorkerPool& pool); // plan_tests.cpp
 /// With the random plans [first, last). typed_plan_tests.cpp
 void testTypedPlans(umb::WorkerPool& pool, uint64_t first, uint64_t last);

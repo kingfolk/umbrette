@@ -17,7 +17,7 @@ void HashTableBase::reserve(uint64_t rows, uint32_t entryBytes, unsigned workers
   stride = entryBytes;
   runs = std::vector<Run>(workers);
   reservedBytes = workers * bytes;
-  memory = takeMemory(reservedBytes).data;
+  memory = reserveMemory(reservedBytes).data;
   for (unsigned w = 0; w < workers; ++w) runs[w].begin = runs[w].end = memory + w * bytes;
 }
 
@@ -43,6 +43,7 @@ inline bool HashTableBase::link(EntryHeader& entry) noexcept {
 
 void HashTableBase::build(WorkerPool& pool) {
   const uint64_t count = size();
+  countMemory(usedBytes = count * stride);
   slots = std::bit_ceil(std::max<uint64_t>(count, kPartitions)); // a partition has at least one slot
   access.directory = reinterpret_cast<uint64_t*>(takeMemory(slots * sizeof(uint64_t)).data);
   access.shift = 64 - static_cast<uint64_t>(std::countr_zero(slots));
@@ -75,7 +76,7 @@ void HashTableBase::build(WorkerPool& pool) {
 }
 
 void HashTableBase::free() noexcept {
-  giveMemory(memory, reservedBytes);
+  giveReserved(memory, reservedBytes, usedBytes);
   if (access.directory) giveMemory(access.directory, slots * sizeof(uint64_t));
 }
 

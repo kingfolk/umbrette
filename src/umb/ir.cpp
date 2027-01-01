@@ -22,6 +22,19 @@ uint16_t fieldOffset(uint32_t offset) {
 }
 } // namespace
 
+Range sumOf(Range x, Range y) {
+  if (x.hi > kMax - y.hi) throw CompileError("sum may exceed 64 bits");
+  return {x.lo + y.lo, x.hi + y.hi};
+}
+Range differenceOf(Range x, Range y) {
+  if (x.lo < y.hi) throw CompileError("difference may be negative");
+  return {x.lo - y.hi, x.hi - y.lo};
+}
+Range productOf(Range x, Range y) {
+  if (!productFits(x.hi, y.hi)) throw CompileError("product may exceed 64 bits");
+  return {x.lo * y.lo, x.hi * y.hi};
+}
+
 ValueId Function::append(Inst inst, Range range) {
   insts_.push_back(inst);
   ranges_.push_back(range);
@@ -82,26 +95,20 @@ ValueId Function::compare(Relation relation, ValueId a, ValueId b) {
 
 ValueId Function::add(ValueId a, ValueId b) {
   if (range(a).isPoint()) std::swap(a, b);
-  const Range x = range(a), y = range(b);
-  if (x.hi > kMax - y.hi) throw CompileError("sum may exceed 64 bits");
-  const Range r{x.lo + y.lo, x.hi + y.hi};
+  const Range r = sumOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
   return append({.op = Op::Add, .a = a.index, .b = b.index}, r);
 }
 
 ValueId Function::sub(ValueId a, ValueId b) {
-  const Range x = range(a), y = range(b);
-  if (x.lo < y.hi) throw CompileError("difference may be negative");
-  const Range r{x.lo - y.hi, x.hi - y.lo};
+  const Range r = differenceOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
   return append({.op = Op::Sub, .a = a.index, .b = b.index}, r);
 }
 
 ValueId Function::mul(ValueId a, ValueId b) {
   if (range(a).isPoint()) std::swap(a, b);
-  const Range x = range(a), y = range(b);
-  if (!productFits(x.hi, y.hi)) throw CompileError("product may exceed 64 bits");
-  const Range r{x.lo * y.lo, x.hi * y.hi};
+  const Range r = productOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
   return append({.op = Op::Mul, .a = a.index, .b = b.index}, r);
 }

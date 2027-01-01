@@ -6,6 +6,7 @@
 //   Place<T>            a T in runtime memory, chosen by the current row, such as its group
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <functional>
 #include <limits>
@@ -483,30 +484,39 @@ std::byte* memoryOf(State& state) {
 class Compiler;
 
 /// Executable code of one pipeline. Must not outlive the Compiler that made it.
-template <class Table, class State>
-class Pipeline {
+class CompiledPipeline {
 public:
-  Pipeline(Pipeline&& o) noexcept : owner_(o.owner_), code_(o.code_), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
-  Pipeline& operator=(Pipeline&&) = delete;
-  inline ~Pipeline();
+  CompiledPipeline(CompiledPipeline&& o) noexcept : owner_(o.owner_), code_(o.code_), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
+  CompiledPipeline& operator=(CompiledPipeline&&) = delete;
+  inline ~CompiledPipeline();
 
-  /// Runs over the whole table and adds to `state`. Several pipelines may add to the same fields. If sums in the
-  /// entries of a table could then exceed 64 bits without a check, this throws; see `compile`.
-  Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
-    static_assert(columnCount<Table> <= 32);
-    for (uint32_t i = 0; table.rows() && i < columnCount<Table>; ++i)
-      if (code_.columns >> i & 1 && !table.pointers()[i]) throw std::logic_error("a column that the pipeline reads is not loaded");
-    if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
-    return runPipeline(code_, table.pointers(), table.rows(), memoryOf(state), pool);
+  /// Runs over all rows of the table and adds to the state at `state`. Several pipelines may add to the same fields. If
+  /// sums in the entries of a table could then exceed 64 bits without a check, this throws; see Compiler::compile.
+  Status run(const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool) const {
+    for (uint32_t left = rows ? code_.columns : 0; left; left &= left - 1)
+      if (!columns[std::countr_zero(left)]) throw std::logic_error("a column that the pipeline reads is not loaded");
+    if (rows > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
+    return runPipeline(code_, columns, rows, state, pool);
   }
   const PipelineCode& code() const { return code_; }
 
 private:
   friend class Compiler;
-  Pipeline(Compiler* owner, const PipelineCode& code, uint64_t maxRows) : owner_(owner), code_(code), maxRows_(maxRows) {}
+  inline CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy);
   Compiler* owner_;
   PipelineCode code_;
   uint64_t maxRows_;
+};
+
+/// The same with the C++ types of the table and the state.
+template <class Table, class State>
+class Pipeline : public CompiledPipeline {
+public:
+  explicit Pipeline(CompiledPipeline&& p) : CompiledPipeline(std::move(p)) {}
+  Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
+    static_assert(columnCount<Table> <= 32);
+    return CompiledPipeline::run(table.pointers(), table.rows(), memoryOf(state), pool);
+  }
 };
 
 /// Reusable compilation context. All IR lives in one arena that is dropped after each compilation.
@@ -521,15 +531,20 @@ public:
   /// Further arguments go to the Scan.
   template <class Table, class State, class Plan, class... Args>
   Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan, ir::SumBounds* bounds = nullptr, const Args&... args) {
+    return Pipeline<Table, State>(build(Table::kName, maxRows, strategy, bounds, [&](ir::Function& fn) { plan(Scan<Table, State>(&fn, args...)); }));
+  }
+  /// The same for a pipeline over a table with any name, whose IR is made by build(ir::Function&).
+  template <class Build>
+  CompiledPipeline build(const char* table, uint64_t maxRows, Strategy strategy, ir::SumBounds* bounds, Build&& build) {
     arena_.release();
     ir::Function fn(&arena_, maxRows);
-    plan(Scan<Table, State>(&fn, args...));
+    build(fn);
     fn.boundSums(bounds ? *bounds : ir::SumBounds{});
     fn.countUses();
-    const PipelineCode code = publish(fn, strategy);
+    CompiledPipeline pipeline(this, fn, strategy);
     if (bounds) bounds->add(fn.tables());
-    if (onCompile) onCompile(Table::kName, fn);
-    return {this, code, maxRows};
+    if (onCompile) onCompile(table, fn);
+    return pipeline;
   }
 
   /// Called after each compilation with the name of the scanned table, for looking at the code.
@@ -541,6 +556,7 @@ public:
   void release(const PipelineCode& code) noexcept;
 
 private:
+  friend class CompiledPipeline;
   PipelineCode publish(const ir::Function& fn, Strategy strategy);
   struct Backend;
   std::array<std::byte, 8192> buffer_;
@@ -548,8 +564,9 @@ private:
   std::unique_ptr<Backend> backend_;
 };
 
-template <class Table, class State>
-Pipeline<Table, State>::~Pipeline() {
+CompiledPipeline::CompiledPipeline(Compiler* owner, const ir::Function& fn, Strategy strategy)
+    : owner_(owner), code_(owner->publish(fn, strategy)), maxRows_(fn.maxRows()) {}
+CompiledPipeline::~CompiledPipeline() {
   if (code_.fn) owner_->release(code_);
 }
 

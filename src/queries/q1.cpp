@@ -181,4 +181,22 @@ struct Q1Layout : Q1 {
 
 Query q1Layout() { return makeQuery<Q1Layout>(); }
 
+namespace {
+struct Q1Plan : Q1 {
+  static constexpr std::string_view kName = "q1-plan";
+  static void plan(plan::Builder b, const Params& q) {
+    const auto lineitem = b.scan<Lineitem>();
+    const auto rows = b.filter(lineitem, {lineitem[Lineitem::shipdate] <= q.to});
+    const auto quantity = lineitem[Lineitem::quantity], price = lineitem[Lineitem::extendedprice], discount = lineitem[Lineitem::discount];
+    const auto discounted = price * (1.00_dec - discount);
+    const auto groups = b.aggregate(rows, {lineitem[Lineitem::returnflag], lineitem[Lineitem::linestatus]});
+    b.output(groups, {b.groupKey(groups, 0), b.groupKey(groups, 1), b.sum(groups, quantity), b.sum(groups, price), b.sum(groups, discounted),
+                      b.sum(groups, discounted * (1.00_dec + lineitem[Lineitem::tax])), b.average(groups, quantity), b.average(groups, price),
+                      b.average(groups, discount), b.countRows(groups)});
+  }
+};
+} // namespace
+
+Query q1Plan() { return makePlanQuery<Q1Plan>(); }
+
 } // namespace umb

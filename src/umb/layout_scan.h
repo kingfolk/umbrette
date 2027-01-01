@@ -6,12 +6,6 @@
 
 namespace umb {
 
-enum class Access : uint8_t {
-  Read,   // entries that other workers read, too
-  Update, // and add to. Aggregates change by atomic instructions
-  Write,  // a new entry or a group of the worker, which nobody else knows
-};
-
 /// An entry of a table or a group, chosen by the current row.
 template <Access A>
 class EntryRef {

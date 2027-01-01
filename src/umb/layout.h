@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <memory_resource>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -22,6 +23,13 @@
 #include "umb/types.h"
 
 namespace umb {
+
+/// What a pipeline does with the entries of a table.
+enum class Access : uint8_t {
+  Read,   // entries that other workers read, too
+  Update, // and add to. Aggregates change by atomic instructions
+  Write,  // a new entry or a group of the worker, which nobody else knows
+};
 
 /// An aggregate function with a state of 64 bits. Generated code updates it with an Input through a Ref.
 template <class A>
@@ -77,7 +85,7 @@ struct AggregateReader {
 
 class Layout {
 public:
-  Layout();
+  explicit Layout(std::pmr::memory_resource* memory = std::pmr::get_default_resource());
   /// Handles stay with the fields. There are no copies, because two layouts would have the same number.
   Layout(Layout&& o) noexcept
       : number_(std::exchange(o.number_, UINT64_MAX)), bytes_(o.bytes_), alignment_(o.alignment_),
@@ -94,6 +102,10 @@ public:
   AggregateField<A> aggregate(uint32_t alignment = alignof(uint64_t)) {
     return handle<AggregateField<A>>(append(sizeof(uint64_t), alignment, &A::kKind));
   }
+
+  /// The same for types that are data.
+  Handle addField(uint32_t bytes, uint32_t alignment) { return handle<Handle>(append(bytes, alignment)); }
+  Handle addAggregate(const Aggregation& kind) { return handle<Handle>(append(sizeof(uint64_t), alignof(uint64_t), &kind)); }
 
   /// Ends the list of fields. Entries then follow each other at a distance that is a multiple of their alignment,
   /// which is that of the fields or the given one if that is larger.
@@ -128,7 +140,7 @@ private:
   uint64_t number_;
   uint32_t bytes_ = 0, alignment_ = 1;
   bool frozen_ = false;
-  std::vector<Entry> fields_;
+  std::pmr::vector<Entry> fields_;
 };
 
 /// Entries of a hash table with keys K, which are kept as N. They begin with an EntryHeader or a WideHeader.
@@ -149,6 +161,7 @@ private:
 
 /// An array with a group for every combination of keys.
 class GroupsSlot : public Handle {};
+/// K is void if the type of the keys is data.
 template <class K>
 class HashTableSlot : public Handle {};
 
@@ -164,6 +177,8 @@ public:
     Layout entry;
   };
 
+  explicit StateLayout(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) : slots_(memory), groups_(memory), tables_(memory) {}
+
   template <Aggregate A>
   AggregateField<A> aggregate() { return slots_.aggregate<A>(); }
   /// The groups can hold nothing but aggregates.
@@ -171,12 +186,18 @@ public:
   template <class K, class N>
   HashTableSlot<K> hashTable(HashEntryLayout<K, N> entry) { return slots_.handle<HashTableSlot<K>>(addTable(std::move(entry), sizeof(N))); }
 
+  /// The same for types that are data. The entry has to begin like an EntryHeader or a WideHeader.
+  Handle addAggregate(const Aggregation& kind) { return slots_.addAggregate(kind); }
+  HashTableSlot<void> addHashTable(Layout entry, uint8_t keyBytes) {
+    return slots_.handle<HashTableSlot<void>>(addTable(std::move(entry), keyBytes));
+  }
+
   void freeze() { slots_.freeze(kCacheLine); }
 
   // These need a frozen layout.
   uint32_t bytes() const { return slots_.stride(); }
-  template <class A>
-  uint32_t offsetOf(AggregateField<A> slot) const { return slots_.offsetOf(slot); }
+  /// Of a single aggregate.
+  uint32_t offsetOf(const Handle& slot) const { return slots_.offsetOf(slot); }
   const Groups& operator[](GroupsSlot slot) const;
   template <class K>
   const Table& operator[](HashTableSlot<K> slot) const { return table(slot); }
@@ -187,8 +208,8 @@ private:
   const Table& table(const Handle& slot) const;
 
   Layout slots_;
-  std::vector<Groups> groups_;
-  std::vector<Table> tables_;
+  std::pmr::vector<Groups> groups_;
+  std::pmr::vector<Table> tables_;
 };
 
 /// What one execution owns: the tables and the final aggregates. The layout has to outlive it.
@@ -207,6 +228,9 @@ public:
   const HashTableBase& operator[](HashTableSlot<K> slot) const {
     return *reinterpret_cast<const HashTableBase*>(memory_ + layout_[slot].offset);
   }
+
+  /// Gives the memory of the table back when no pipeline needs it any more.
+  void release(HashTableSlot<void> slot) { reinterpret_cast<HashTableBase*>(memory_ + layout_[slot].offset)->release(); }
 
   const StateLayout& layout() const { return layout_; }
   std::byte* memory() { return memory_; }

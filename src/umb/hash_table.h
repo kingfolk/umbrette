@@ -75,6 +75,13 @@ public:
   constexpr ~HashTableBase() {
     if (memory) free();
   }
+  /// Gives the memory back before the table itself goes. It is then as if it had never been filled, so lookups fail.
+  void release() noexcept {
+    if (memory) free();
+    memory = nullptr;
+    access = {};
+    runs.clear();
+  }
 
   /// Makes room for `rows` entries per worker, with any content. A table can be filled only once.
   void reserve(uint64_t rows, uint32_t entryBytes, unsigned workers = 1);

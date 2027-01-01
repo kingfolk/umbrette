@@ -195,6 +195,66 @@ void testSumOfJoinedKey(WorkerPool& pool) {
   db.expect("select g, sum(id), sum(w), sum(v) from f, d where n = id group by g", want);
 }
 
+/// Subqueries with one value for each row around them, which have a value also if they read no rows: each says the same as its
+/// other form with the function around the subquery.
+void testEmptyInput(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table c (k bigint not null unique)", "1\n2\n3\n4\n5\n");
+  // 1 has a sum, 2 only nulls, 3 a sum of zero from a zero, 4 one from two values, and 5 has no rows.
+  db.create("create table o (k bigint not null, v bigint, w bigint not null)", "1,7,1\n1,,1\n2,,1\n2,,2\n3,0,1\n4,5,1\n4,-5,2\n");
+  struct Case {
+    std::string_view value, rest, want; // the rest of the condition after the value
+  };
+  constexpr Case cases[] = {
+      {"coalesce(sum(v), 0)", "= 0", "2\n3\n4\n5\n"},
+      {"coalesce(sum(v), 9)", "= 9", "2\n5\n"},
+      {"coalesce(sum(v), 0) + 1", "= 1", "2\n3\n4\n5\n"},
+      {"coalesce(max(v), min(v), 3)", "= 3", "2\n5\n"},
+      {"case when sum(v) is null then 1 else 2 end", "= 1", "2\n5\n"},
+      {"case when sum(v) = 0 then 1 else 2 end", "= 2", "1\n2\n5\n"},
+      {"case when sum(v) is null then null else 2 end", "= 2", "1\n3\n4\n"},
+      {"case when sum(v) is null then null else 2 end", "is null", "2\n5\n"},
+      {"sum(v) is null", "", "2\n5\n"},
+      {"sum(v) is not null", "", "1\n3\n4\n"},
+      {"sum(v)", "is null", "2\n5\n"},
+      {"sum(v)", "= 0", "3\n4\n"},
+      {"count(v)", "= 0", "2\n5\n"},
+      {"count(*)", "= 0", "5\n"},
+      {"coalesce(sum(v), count(*))", "= 0", "3\n4\n5\n"},
+      {"sum(v) + count(*)", "is null", "2\n5\n"},
+      {"coalesce(sum(v), 0)", "< 1", "2\n3\n4\n5\n"},
+      {"coalesce(sum(v), 0)", "> 0", "1\n"},
+  };
+  for (const Case& c : cases) db.expect(std::format("select k from c where (select {} from o where o.k = c.k) {} order by k", c.value, c.rest), c.want);
+  const std::pair<std::string_view, std::string_view> forms[] = {
+      {"(select coalesce(sum(v), 0) from o where o.k = c.k{})", "coalesce((select sum(v) from o where o.k = c.k{}), 0)"},
+      {"(select case when sum(v) is null then 1 else 2 end from o where o.k = c.k{})", "case when (select sum(v) from o where o.k = c.k{}) is null then 1 else 2 end"},
+  };
+  for (const auto& [inside, outside] : forms)
+    for (const std::string_view also : {"", " and w = 1", " and w = 2", " and w > 5"})
+      for (const int limit : {0, 1, 2, 7}) {
+        const auto put = [&](std::string_view form) {
+          const size_t at = form.find("{}");
+          return std::format("select k from c where {}{}{} = {} order by k", form.substr(0, at), also, form.substr(at + 2), limit);
+        };
+        std::string want;
+        for (const std::string& line : sql::runInAllWays(db.compiler(), db.catalog(), put(outside), pool)) want += line + "\n";
+        db.expect(put(inside), want);
+      }
+  // An aggregate makes one row of all, also if the value is the same without it.
+  for (const std::string_view value : {"case when count(*) > 1 then 3 else 3 end", "coalesce(3, sum(v))"})
+    for (const std::string_view where : {"", " where w = 1", " where w > 5"}) {
+      db.expect(std::format("select {} from o{}", value, where), "3\n");
+      db.expect(std::format("select x, count(*) from (select {} as x from o{}) t group by x", value, where), "3|1\n");
+      db.expect(std::format("select 3 from o{} order by {}", where, value), "3\n");
+      db.expect(std::format("select k from c where k < (select {} from o{}) order by k", value, where), "1\n2\n");
+      db.expect(std::format("select k from c where (select {} from o where o.k = c.k{}) = 3 order by k", value, where.empty() ? "" : std::format(" and {}", where.substr(7))), "1\n2\n3\n4\n5\n");
+    }
+  // Without an aggregate there is no row, and so no value.
+  db.expect("select k from c where (select coalesce(v, 0) from o where o.k = c.k and w = 2) = 0 order by k", "2\n");
+  db.expect("select k from c where (select coalesce(v, 0) from o where o.k = c.k and w = 2) is null order by k", "1\n3\n5\n");
+}
+
 /// A subquery with a join and groups of which a few are needed: it looks for these where it reads their keys.
 void testFewGroups(WorkerPool& pool) {
   struct Row {
@@ -539,6 +599,7 @@ void testSql(WorkerPool& pool) {
   testQueries(pool);
   testManyMatches(pool);
   testSumOfJoinedKey(pool);
+  testEmptyInput(pool);
   testFewGroups(pool);
   testSharedReads(pool);
   testGroupsInJoin(pool);

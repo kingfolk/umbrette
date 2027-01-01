@@ -254,6 +254,15 @@ class Queries:
         made = [("k", next(c for c in t["f"].columns if c.name == "f_d")), ("v", Column("v", kind, "", True))]
         return f"d, (select f_d as k, {value} as v from {tables}{self.condition(inner)} group by f_d) g", Scope(columns("d") + made), ["k = d_id"]
 
+    def wrapped(self, a):
+        """An aggregate, or something made of it that has a value also without rows."""
+        r = self.r
+        if r.random() < .5:
+            return a
+        n = r.randint(-9, 9)
+        return r.choice([f"coalesce({a}, {r.randint(-1, 3)})", f"case when {a} is null then {n} else {r.choice([n, r.randint(-9, 9)])} end",
+                         f"case when {a} > 0 then 1 else {r.choice(['0', 'null'])} end"])
+
     def subquery(self, s):
         r = self.r
         t = self.tables
@@ -281,10 +290,12 @@ class Queries:
             joined = r.choice(["", "", ", e y", ", d y"])
             on = {"": "", ", e y": " and x.f_d = y.e_d and x.f_n = y.e_n", ", d y": " and x.f_n = y.d_id"}[joined]
             if kind in ("int", "dec", "double") and (a.startswith("count") or a.startswith("sum") or a.startswith("avg")):
+                a = self.wrapped(a)
                 return f"{self.number(s, 0)[0]} {r.choice(['<', '>='])} (select {a} from f x{joined} where x.f_d = {k}{on}{also})"
         if p < .95:
             a, kind = self.aggregate(f)
             if kind in ("int", "dec", "double") and not a.startswith("m"):
+                a = self.wrapped(a)
                 return f"{self.number(s, 0)[0]} {r.choice(['<', '>='])} (select {a} from f x where {self.condition(f)})"
         return f"({k} in (select x.f_d from f x where {self.condition(f)}) or {self.condition(s, 0)})" if k != "f_d" else None
 

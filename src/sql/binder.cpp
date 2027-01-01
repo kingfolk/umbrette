@@ -51,6 +51,7 @@ private:
     std::pmr::vector<Visible> visible;
     Phase phase = Phase::From;
     bool inAggregate = false;
+    bool hasAggregates = false; // also if what is made of them turned out to be the same without them
   };
 
   [[noreturn]] void fail(const ast::Expr* e, const std::string& what) const { failAt(text_, e->position, what); }
@@ -138,7 +139,7 @@ private:
     if (s->offset) block->offset = count(s->offset);
 
     block->distinct = s->distinct;
-    block->groups = s->having || s->groupByAll || !s->groupBy.empty() || std::ranges::any_of(block->select, &Ex::aggregates) || std::ranges::any_of(block->orderBy, [](const Sort& o) { return o.value->aggregates; });
+    block->groups = s->having || s->groupByAll || !s->groupBy.empty() || scope.hasAggregates;
     if (block->groups && block->relations.size() != relations) failAt(text_, s->position, "a subquery that depends on a group is not supported");
     if (block->groups) {
       const auto require = [&](const Ex* e, uint32_t position) {
@@ -509,15 +510,14 @@ private:
     }
     if (groups) block->keys = q_.neededKeys(*block);
     const Ex* found = columnOf(r, 0);
-    // Without rows there is no group, but a count would still be 0.
-    bool counts = false;
+    if (!groups) return found;
+    // Without rows there is no group, but the subquery still has a row: its counts are 0 and its other aggregates are null. So
+    // the value can be anything, and the column that the join leaves null says the same only if this is null for sure.
     const Ex* missing = x_.replace(value, [&](const Ex* part) -> const Ex* {
       if (part->kind != Ex::Kind::Aggregate) return nullptr;
-      const bool isCount = part->function == Function::Count || part->function == Function::CountRows;
-      counts |= isCount;
-      return isCount ? x_.constant(part->type, 0) : x_.null(part->type);
+      return part->function == Function::Count || part->function == Function::CountRows ? x_.constant(part->type, 0) : x_.null(part->type);
     });
-    if (!counts) return found;
+    if (isNullWith(missing, 0)) return found;
     return x_.choose(x_.unary(UnaryOp::IsNull, r->on[0]->a), missing, found);
   }
 
@@ -970,6 +970,7 @@ private:
       if (scope.phase != Phase::After) fail(e, "there cannot be an aggregate here");
       if (scope.inAggregate) fail(e, "an aggregate cannot be in another one");
       arguments(function == Function::Count ? 0 : 1, 1);
+      scope.hasAggregates = true;
       if (e->list.empty() || e->list[0]->kind == Node::Star) {
         if (function != Function::Count || e->distinct) fail(e, std::format("{}(*) has no meaning", name));
         return x_.aggregate(Function::CountRows, nullptr, false);

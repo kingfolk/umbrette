@@ -2,6 +2,139 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M6, 2027-01-01
+
+All 22 queries from SQL, with the plans that the planner chooses for eight workers. The machine is the same as for M0.
+
+### From SQL to code, and how fast that is
+
+`scripts/bench_sql.py 1 9`: P50 of 2,000 runs in us for each step, and medians in ms at SF1 next to the handwritten plans. The
+targets are 100 us in all, and 10, 15, 45 and 15 us for the four steps. Q8 needs the most, 42 us, half of it to
+find the order in which to join its eight tables.
+
+| Query | Parse | Bind | Plan | Compile | SQL to code, P50 | P99 | SQL, 1 worker | Handwritten | SQL, 8 workers | Handwritten |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 2.2 | 1.5 | 1.8 | 2.8 | 8.4 | 8.8 | 15.85 | 17.74 | 3.10 | 3.56 |
+| Q2 | 2.6 | 5.6 | 12.2 | 14.8 | 35.3 | 39.4 | 2.39 | 1.23 | 0.60 | 0.40 |
+| Q3 | 1.6 | 2.5 | 2.9 | 4.2 | 11.2 | 13.9 | 8.37 | 9.64 | 2.36 | 2.72 |
+| Q4 | 1.2 | 1.3 | 1.1 | 3.3 | 6.9 | 7.2 | 22.58 | 20.14 | 4.32 | 3.89 |
+| Q5 | 1.8 | 2.8 | 17.8 | 7.7 | 30.0 | 32.9 | 7.82 | 7.37 | 2.00 | 1.85 |
+| Q6 | 0.8 | 0.8 | 0.8 | 1.6 | 3.9 | 4.3 | 1.41 | 1.37 | 0.68 | 0.68 |
+| Q7 | 2.7 | 4.5 | 9.7 | 11.0 | 27.9 | 30.2 | 7.36 | 6.10 | 2.21 | 1.83 |
+| Q8 | 2.8 | 4.0 | 22.4 | 13.0 | 42.3 | 50.4 | 8.88 | 8.90 | 2.24 | 2.28 |
+| Q9 | 2.2 | 3.9 | 17.8 | 9.2 | 33.2 | 35.4 | 18.73 | 14.74 | 4.72 | 4.37 |
+| Q10 | 2.1 | 5.2 | 6.0 | 7.4 | 20.7 | 22.6 | 8.01 | 5.75 | 3.05 | 1.83 |
+| Q11 | 1.9 | 2.3 | 4.5 | 7.8 | 16.5 | 18.0 | 2.13 | 0.99 | 0.86 | 0.33 |
+| Q12 | 2.0 | 1.9 | 2.4 | 4.2 | 10.6 | 11.3 | 6.31 | 4.48 | 1.62 | 1.29 |
+| Q13 | 1.3 | 1.2 | 1.5 | 3.2 | 7.2 | 8.5 | 21.05 | 21.22 | 4.15 | 4.13 |
+| Q14 | 1.3 | 2.4 | 2.5 | 5.1 | 11.4 | 12.2 | 1.77 | 1.68 | 0.72 | 0.64 |
+| Q15 | 1.8 | 1.5 | 2.6 | 4.4 | 10.3 | 11.2 | 1.43 | 1.37 | 1.11 | 1.07 |
+| Q16 | 2.0 | 3.7 | 2.6 | 6.8 | 15.1 | 16.1 | 5.45 | 4.63 | 3.08 | 1.77 |
+| Q17 | 1.1 | 1.4 | 2.2 | 5.3 | 10.1 | 12.8 | 9.89 | 9.77 | 1.99 | 1.94 |
+| Q18 | 1.9 | 3.3 | 3.6 | 5.2 | 14.0 | 15.4 | 20.08 | 15.63 | 4.10 | 3.35 |
+| Q19 | 3.8 | 5.4 | 3.8 | 7.7 | 20.8 | 23.5 | 2.28 | 1.68 | 0.91 | 0.73 |
+| Q20 | 2.0 | 2.5 | 3.2 | 7.7 | 15.4 | 16.2 | 3.75 | 4.70 | 1.68 | 1.34 |
+| Q21 | 2.7 | 3.2 | 6.4 | 13.0 | 25.1 | 27.1 | 57.50 | 21.95 | 13.07 | 5.45 |
+| Q22 | 3.0 | 3.1 | 1.4 | 4.5 | 12.0 | 12.7 | 1.83 | 2.91 | 1.18 | 0.87 |
+
+The same at SF10. Q11 has no result there by hand, because its fraction is fixed.
+
+| Query | SQL, 1 worker | Handwritten | | SQL, 8 workers | Handwritten | |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 161.9 | 178.2 | 0.91 | 31.1 | 35.5 | 0.88 |
+| Q2 | 25.8 | 15.8 | 1.63 | 5.5 | 3.6 | 1.52 |
+| Q3 | 167.6 | 181.4 | 0.92 | 41.8 | 47.5 | 0.88 |
+| Q4 | 263.0 | 207.1 | 1.27 | 50.2 | 38.1 | 1.32 |
+| Q5 | 84.9 | 76.1 | 1.12 | 21.9 | 18.3 | 1.20 |
+| Q6 | 13.1 | 12.8 | 1.03 | 7.2 | 7.2 | 1.00 |
+| Q7 | 111.4 | 66.9 | 1.66 | 29.7 | 18.4 | 1.62 |
+| Q8 | 104.5 | 108.0 | 0.97 | 25.8 | 26.8 | 0.96 |
+| Q9 | 354.6 | 299.1 | 1.19 | 82.0 | 71.7 | 1.14 |
+| Q10 | 146.7 | 96.4 | 1.52 | 41.2 | 27.7 | 1.49 |
+| Q11 | 24.2 |  |  | 6.7 |  |  |
+| Q12 | 63.1 | 45.3 | 1.39 | 16.0 | 14.7 | 1.09 |
+| Q13 | 216.1 | 216.0 | 1.00 | 46.0 | 47.4 | 0.97 |
+| Q14 | 18.9 | 19.0 | 0.99 | 7.1 | 7.2 | 0.98 |
+| Q15 | 15.3 | 15.8 | 0.97 | 11.6 | 12.0 | 0.97 |
+| Q16 | 64.2 | 27.2 | 2.36 | 25.4 | 9.4 | 2.71 |
+| Q17 | 117.4 | 116.5 | 1.01 | 22.8 | 22.7 | 1.00 |
+| Q18 | 199.5 | 158.0 | 1.26 | 41.7 | 34.1 | 1.22 |
+| Q19 | 22.3 | 17.6 | 1.27 | 8.5 | 7.8 | 1.10 |
+| Q20 | 53.6 | 57.5 | 0.93 | 16.6 | 14.1 | 1.17 |
+| Q21 | 761.9 | 370.3 | 2.06 | 165.6 | 96.3 | 1.72 |
+| Q22 | 25.2 | 31.0 | 0.81 | 12.6 | 7.1 | 1.76 |
+
+- **Slower than by hand**: Q21 reads lineitem once for each of its two subqueries, where the handwritten plan reads it once for both.
+  Q11 computes its join twice, for the groups and for their total. Q16 and Q10 put groups with one or two rows each
+  into tables of the workers that are merged at the end.
+- **What made the difference.** At the end of M5, before the planner compared costs, Q13 took 26.9 ms with eight workers at SF1, Q17 45.6, Q18
+  25.4, Q20 14.7, Q21 88 and Q22 6.7.
+
+Compiling the plans that are data still takes what it did: 1.45 us for Q6, 2.37 for Q1 and 3.67 for Q3, with targets of 1.5, 2.5 and 5.
+The machine code of the 112 dumps of the handwritten queries is the same byte for byte as for M4.
+
+### Choices against their alternatives
+
+`umbrette choices` forces everything that the planner could have done instead. Medians in ms with one and with eight workers,
+all alternatives of a query taking turns, so that each one finds the caches as another one left them. Only those that say
+something are here.
+
+| Query | SF | Chosen | | Alternative | |
+|---|---:|---|---:|---|---:|
+| Q1 | 1 | an array for each worker, one branch | 15.8 / 3.10 | one array, atomic updates | 34.0 / 343 |
+| | | | | hash tables | 19.3 / 3.85 |
+| | | | | vectors select the rows | 17.7 / 3.53 |
+| Q6 | 1 | vectors select the rows | 1.41 / 0.70 | a branch for each condition | 9.97 / 1.74 |
+| | | | | one branch for all | 5.55 / 1.18 |
+| | | | | no branch | 4.44 / 0.95 |
+| Q13 | 1 | an array for each worker | 21.4 / 4.14 | one array, atomic updates | 21.9 / 13.7 |
+| | | | | hash tables | 34.3 / 12.3 |
+| | | | | grouped after the outer join | 108 / 26.1 |
+| Q13 | 10 | an array for each worker | 216 / 46.1 | one array, atomic updates | 250 / 116 |
+| | | | | hash tables | 780 / 290 |
+| Q15 | 10 | an array for each worker | 15.4 / 12.1 | one array, atomic updates | 15.7 / 14.7 |
+| | | | | hash tables | 31.8 / 22.4 |
+| Q18 | 1 | one array, atomic updates | 20.4 / 4.1 | an array for each worker | 28.9 / 25.8 |
+| | | | | hash tables | 75.5 / 25.1 |
+| Q18 | 10 | one array, atomic updates | 200 / 40.7 | hash tables | 682 / 284 |
+| Q22 | 1 | a table with an entry for each key | 1.88 / 1.18 | hash tables | 14.6 / 6.9 |
+| Q3 | 1 | hash tables | 10.4 / 2.5 | tables with an entry for each key | 24.1 / 8.9 |
+| Q9 | 10 | joins with derived equalities | 356 / 83 | only those in the text | 535 / 119 |
+| Q17 | 10 | the groups that somebody looks for | 117 / 22.8 | all | 254 / 350 |
+| Q20 | 10 | the groups that somebody looks for | 55 / 16.3 | all | 438 / 198 |
+
+Q13 and Q15 have ten and twenty rows for each group, in no order, so sums of its own for each worker pay although they have to be added up in
+the end: three times as fast for Q13 with eight workers, and a fifth for Q15, which has only 2.2 million rows for 100,000
+groups. Q18 has four rows for each of its groups, next to each other, so there is nothing to win and seven more arrays to clear.
+
+### Groups in the entries of a join
+
+Q3 groups by the key of its join with orders and by two columns that follow from it. Since the key is unique, the sums are in the entries
+of that table:
+
+| Q3 | 1 worker | 8 workers | Memory (MB) |
+|---|---:|---:|---:|
+| SF1, groups in the join | 10.4 | 2.5 | 7.0 |
+| SF1, a join and then groups | 7.9 | 3.0 | 25.1 |
+| SF10, groups in the join | 172 | 42.3 | 65.1 |
+| SF10, a join and then groups | 84.8 | 43.6 | 246 |
+
+**The planner takes the first one whenever it is correct, without comparing costs.** That is right for the eight workers that it plans for,
+and needs a quarter of the memory. With one worker it is the wrong choice: lineitem is in the order of its orders, so the
+groups on their own would lie next to each other, while the entries of a hash table do not.
+
+With the same orders twice, the key is not unique, and the query takes the general path: a unit test compares both with a
+reference, and checks which path it was.
+
+### Correctness
+
+- All 22 queries match DuckDB 2.0.1 from SQL with all 772 parameter sets at SF0.01, also where nearly all prices are zero, and at SF1, and
+  Q2, Q5, Q9, Q13, Q15, Q17, Q18 and Q20 to Q22 also at SF10. Each ran with all 17 alternatives, with one and with eight workers.
+- About 112,000 random queries match DuckDB in the same way, and eight on which it contradicts itself are left out. 1,200 of them ran
+  under the address sanitizer.
+- 15,000 more random plans match the interpreter. The unit tests passed under the address, undefined behavior and thread sanitizers.
+
+
 ## M4, 2027-01-01
 
 Direct tables, groups that workers share, probes into groups, and plans without limits for columns and sums. The machine is

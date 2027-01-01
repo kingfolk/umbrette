@@ -2,6 +2,63 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## Shared reads, 2027-01-01
+
+The planner reads and joins less often what it needs more than once. The machine is the same as for M0.
+
+- **One pass for several subqueries.** Q21 asks twice whether an order has another supplier, once for any and once for a late one. Both read
+  lineitem with the same key, so one pass finds the smallest and the largest supplier of each, as in the handwritten plan.
+- **A total of groups.** Q11 compares the groups of a join with the total of the same join. Now that is the sum of the groups.
+- **Conditions after a join.** Vectors cannot compare two columns of a row, so that takes a branch for each row, which is hard to predict if it
+  is true half of the time. If the next join keeps few rows and its table is small, it comes first: in Q21, 4% of the rows of
+  lineitem have a supplier of the nation, and 63% were late. Reading it took 22 ms in one order and 5.7 ms in the other one.
+
+Medians in ms with the code before and after, in turns, with one and with eight workers. The other 19 queries are as fast as they were,
+and the machine code of the handwritten queries is the same.
+
+| Query | SF | Before | After | By hand |
+|---|---:|---:|---:|---:|
+| Q11 | 1 | 2.18 / 0.78 | 1.41 / 0.71 | 0.98 / 0.30 |
+| Q11 | 10 | 24.2 / 7.53 | 17.3 / 5.79 | 8.81 / 3.25 |
+| Q19 | 1 | 2.33 / 0.94 | 1.58 / 0.80 | 1.64 / 0.75 |
+| Q19 | 10 | 22.8 / 8.79 | 15.3 / 7.66 | 18.4 / 7.96 |
+| Q21 | 1 | 59.0 / 13.4 | 19.9 / 5.77 | 22.8 / 5.60 |
+| Q21 | 10 | 786 / 174 | 371 / 96.4 | 388 / 103 |
+
+What is left of Q11 is the problem of Q16 and Q10: groups with one or two rows each, in tables of the workers that are merged at the end.
+
+### SQL, and the handwritten plans before and after the roadmap
+
+*Original* is commit 7ceb2d0, before any plan was data, and *today* are the same plans with the engine as it is. Both are medians in ms with filters
+in vectors, the smaller one of two for the original. SQL takes 1.10 and 1.18 times as long as the original at SF1 with one and eight workers and
+1.17 and 1.18 times at SF10, as the geometric mean of all queries. Before the changes above it was 1.20, 1.25, 1.26 and 1.24. Text to code
+takes another 4 to 44 us, which is not in the table. Q11 has no result at SF10 in any of them, because its fraction is fixed.
+
+| Query | SF1, 1 worker: original | today | SQL | 8 workers: original | today | SQL | SF10, 1 worker: original | today | SQL | 8 workers: original | today | SQL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 17.7 | 17.8 | 15.9 | 3.60 | 3.55 | 3.14 | 179 | 179 | 160 | 35.7 | 35.7 | 31.4 |
+| Q2 | 1.25 | 1.24 | 2.47 | 0.40 | 0.41 | 0.61 | 15.9 | 15.8 | 25.9 | 3.74 | 3.64 | 5.64 |
+| Q3 | 10.2 | 10.2 | 8.99 | 2.79 | 2.84 | 2.41 | 187 | 187 | 174 | 50.6 | 50.1 | 45.2 |
+| Q4 | 20.4 | 20.3 | 23.3 | 3.89 | 3.94 | 4.36 | 211 | 212 | 268 | 42.8 | 44.5 | 52.3 |
+| Q5 | 7.34 | 7.39 | 8.01 | 1.84 | 2.00 | 2.14 | 76.0 | 77.3 | 88.5 | 18.7 | 19.2 | 22.8 |
+| Q6 | 1.30 | 1.30 | 1.33 | 0.70 | 0.69 | 0.76 | 12.8 | 12.7 | 13.1 | 7.37 | 7.31 | 7.28 |
+| Q7 | 6.12 | 6.10 | 7.70 | 1.89 | 1.91 | 2.35 | 67.0 | 67.1 | 115 | 18.8 | 18.9 | 30.1 |
+| Q8 | 8.38 | 8.56 | 8.89 | 2.15 | 2.27 | 2.26 | 103 | 104 | 104 | 25.3 | 26.1 | 23.6 |
+| Q9 | 14.9 | 14.9 | 19.2 | 4.47 | 4.39 | 4.88 | 319 | 337 | 378 | 76.4 | 76.1 | 87.3 |
+| Q10 | 6.07 | 5.99 | 8.42 | 1.88 | 1.92 | 3.11 | 102 | 101 | 155 | 29.0 | 29.0 | 43.5 |
+| Q11 | 0.98 | 0.99 | 1.41 | 0.32 | 0.30 | 0.71 | 8.82 | 8.81 | 17.3 | 3.28 | 3.25 | 5.79 |
+| Q12 | 4.51 | 4.58 | 6.47 | 1.35 | 1.39 | 1.66 | 45.7 | 45.8 | 65.4 | 15.1 | 15.2 | 16.7 |
+| Q13 | 20.8 | 21.1 | 21.6 | 4.17 | 4.16 | 4.25 | 213 | 217 | 218 | 50.4 | 50.7 | 48.8 |
+| Q14 | 1.65 | 1.65 | 1.79 | 0.70 | 0.67 | 0.72 | 20.1 | 20.5 | 20.2 | 7.24 | 7.18 | 7.06 |
+| Q15 | 1.36 | 1.37 | 1.46 | 1.11 | 1.07 | 1.08 | 15.9 | 16.1 | 15.7 | 12.6 | 12.7 | 12.0 |
+| Q16 | 4.74 | 4.73 | 5.60 | 1.67 | 1.76 | 3.11 | 28.8 | 29.4 | 66.0 | 10.0 | 10.4 | 26.5 |
+| Q17 | 10.0 | 9.82 | 10.2 | 1.99 | 1.99 | 2.05 | 117 | 117 | 118 | 23.2 | 23.8 | 23.4 |
+| Q18 | 15.9 | 15.9 | 20.6 | 3.34 | 3.57 | 4.24 | 161 | 161 | 203 | 35.3 | 35.0 | 42.6 |
+| Q19 | 1.64 | 1.67 | 1.58 | 0.75 | 0.78 | 0.80 | 18.4 | 19.9 | 15.3 | 7.96 | 7.97 | 7.66 |
+| Q20 | 5.21 | 4.67 | 3.95 | 1.53 | 1.45 | 1.70 | 65.1 | 59.1 | 55.8 | 14.8 | 14.6 | 16.7 |
+| Q21 | 22.8 | 23.0 | 19.9 | 5.60 | 5.74 | 5.77 | 388 | 399 | 371 | 103 | 105 | 96.4 |
+| Q22 | 2.93 | 2.92 | 1.97 | 0.88 | 0.93 | 1.12 | 31.2 | 31.1 | 25.8 | 7.17 | 7.75 | 10.5 |
+
 ## M7, 2027-01-01
 
 Queries whose literals became parameters, and a cache for their code. The machine is the same as for M0.
@@ -119,7 +176,7 @@ find the order in which to join its eight tables.
 | Q21 | 2.7 | 3.2 | 6.4 | 13.0 | 25.1 | 27.1 | 57.50 | 21.95 | 13.07 | 5.45 |
 | Q22 | 3.0 | 3.1 | 1.4 | 4.5 | 12.0 | 12.7 | 1.83 | 2.91 | 1.18 | 0.87 |
 
-The same at SF10. Q11 has no result there by hand, because its fraction is fixed.
+The same at SF10. Nobody has timed Q11 by hand there: it has no result, because its fraction is fixed.
 
 | Query | SQL, 1 worker | Handwritten | | SQL, 8 workers | Handwritten | |
 |---|---:|---:|---:|---:|---:|---:|
@@ -146,7 +203,7 @@ The same at SF10. Q11 has no result there by hand, because its fraction is fixed
 | Q21 | 761.9 | 370.3 | 2.06 | 165.6 | 96.3 | 1.72 |
 | Q22 | 25.2 | 31.0 | 0.81 | 12.6 | 7.1 | 1.76 |
 
-- **Slower than by hand**: Q21 reads lineitem once for each of its two subqueries, where the handwritten plan reads it once for both.
+- **Slower than by hand** (see [above](#shared-reads-2027-01-01) for what has changed since): Q21 reads lineitem once for each of its two subqueries, where the handwritten plan reads it once for both.
   Q11 computes its join twice, for the groups and for their total. Q16 and Q10 put groups with one or two rows each
   into tables of the workers that are merged at the end.
 - **What made the difference.** At the end of M5, before the planner compared costs, Q13 took 26.9 ms with eight workers at SF1, Q17 45.6, Q18

@@ -118,6 +118,8 @@ std::span<const Way> allWays() {
       {"joins: no derived equalities", {.planner = {.deriveEqualities = false}}},
       {"joins: only hash tables", {.planner = {.direct = Use::Never}}},
       {"joins: direct tables", {.planner = {.direct = Use::IfPossible}}},
+      {"joins: after all filters", {.planner = {.lateFilters = Use::Never}}},
+      {"joins: before filters of columns", {.planner = {.lateFilters = Use::IfPossible}}},
       {"groups: none in arrays of workers", {.planner = {.arrays = false}}},
       {"groups: only hash tables", {.planner = {.arrays = false, .shared = Use::Never}}},
       {"groups: shared arrays", {.planner = {.arrays = false, .shared = Use::IfPossible, .own = Use::Never}}},
@@ -127,6 +129,7 @@ std::span<const Way> allWays() {
       {"groups: all of subqueries", {.planner = {.restrictGroups = Use::Never}}},
       {"groups: those that are looked for", {.planner = {.restrictGroups = Use::IfPossible}}},
       {"groups: after outer joins", {.planner = {.groupEarly = false}}},
+      {"reads: one for each subquery", {.planner = {.shareReads = false}}},
       {"literals: as parameters", {.hideLiterals = true}},
   });
   return ways;

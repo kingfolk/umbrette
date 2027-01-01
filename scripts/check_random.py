@@ -295,6 +295,12 @@ class Queries:
             sub = self.subquery(s)
             if sub:
                 conditions.append(sub)
+        if r.random() < .06 and any(n == "f_id" for n, _ in s.columns):  # several that can read their table at once
+            x = Scope([("x." + c.name, c) for c in self.tables["f"].columns])
+            for _ in range(r.randint(2, 3)):
+                value = r.choice(["f_id", "f_id", "f_n", "f_d"])
+                also = "".join(f" and {self.condition(x, r.randint(0, 1))}" for _ in range(r.randint(0, 2)))
+                conditions.append(f"{r.choice(['', 'not '])}exists (select * from f x where x.f_d = f_d and x.{value} {r.choice(['<>', '<>', '<', '>='])} {value}{also})")
         where = f" where {' and '.join(conditions)}" if conditions else ""
         p = r.random()
         having = ""
@@ -320,10 +326,13 @@ class Queries:
                 if c.kind != "double":
                     items.append((f"count(distinct {n})", "int"))
             group = f" group by {', '.join(v for v, _ in keys)}" if keys else ""
+            total = lambda kinds: next((f"(select {a} from {source}{where})", k) for a, k in iter(lambda: self.aggregate(s), None) if k in kinds)
+            if keys and r.random() < .1:  # of the same rows
+                items.append(total(NUMBERS + ("double",)))
             if r.random() < .25:
                 a, k = self.aggregate(s)
                 if k in NUMBERS:
-                    having = f" having {a} {r.choice(['>', '<=', '<>'])} {r.randint(-5, 50)}"
+                    having = f" having {a} {r.choice(['>', '<=', '<>'])} {r.randint(-5, 50) if r.random() < .6 else total(NUMBERS)[0]}"
         names = [f"c{i}" for i in range(len(items))]
         text_ = f"select {distinct}{', '.join(f'{v} as {n}' for (v, _), n in zip(items, names))} from {source}{where}{group}{having}"
         exact = [n for n, (_, k) in zip(names, items) if k != "double"]

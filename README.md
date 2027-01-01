@@ -138,16 +138,19 @@ and how many different values it has, which columns are unique, and whether neig
 | Join and `GROUP BY` of its key | the groups in the entries of the join, as in the handwritten Q3, or one after the other | the key of the join has to decide the group, and no row may have two partners |
 | `GROUP BY` over an outer join | before or after the join | before, if each group has a single row of the other side |
 | Groups of a subquery | all, or only those that somebody looks for | how many rows look for one, and how many the subquery reads |
+| Subqueries with `<>` or `<` | one pass over a table for all that compare the same key, or one for each | one pass |
+| A total next to its groups | the sum of the groups, or the same joins again | the groups, if the subquery has the same tables and conditions |
 | Filters | vectors that select rows first, or a branch in the loop | vectors, unless nearly all rows stay |
+| Conditions between columns | before the first join, or after it | a branch that is hard to predict costs more than a look into a small table |
 
 Two checks stand behind this. `scripts/check.sh` runs the 22 queries with all parameter sets. `scripts/check_random.py`
 makes tables with random types, scales, orders of columns and nulls, and random queries over them. Both run each query with
 every choice forced the other way, serial and parallel, and compare all results with DuckDB. `build/umbrette choices data/sf1`
 times the same alternatives.
 
-With eight workers, 15 of the 22 queries take at most 1.25 times as long as the handwritten plans at SF1, and Q1 and Q3 less. Q21
-and Q11 take about 2.5 times as long, because they read or join something twice that the handwritten plans do once. From text to
-code it is 4 to 42 us. All numbers are in [docs/measurements.md](docs/measurements.md).
+With eight workers, 16 of the 22 queries take at most 1.25 times as long as the handwritten plans at SF1, and Q1 and Q3 less. Q11
+and Q16 take about twice as long, because their groups have one or two rows each. The geometric mean of all
+queries is 1.1 to 1.2 times as long. From text to code it is 4 to 44 us. All numbers are in [docs/measurements.md](docs/measurements.md).
 
 What is not there: outer joins to both sides or without an equal key, set operations, window functions, `ROLLUP`,
 `CUBE` and `GROUPING SETS`, `FILTER`, two different `DISTINCT` aggregates in one query, rounding, queries without

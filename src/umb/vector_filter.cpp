@@ -83,6 +83,26 @@ const char* findText(const char* p, const char* end, std::string_view needle) {
   return nullptr;
 }
 
+/// mask[i] = all ones if string i begins with the same as the pattern, and rest(i) holds or nothing else matters. `Word` has
+/// at most as many bytes as the prefix: its first and last ones are compared at once.
+template <class Word, class F>
+void filterPrefix(const char* base, const uint32_t* begins, uint32_t rows, const LikePattern& pattern, uint8_t* mask, F&& rest) {
+  const auto load = [](const char* p) {
+    Word w;
+    std::memcpy(&w, p, sizeof w);
+    return w;
+  };
+  const std::string_view prefix = pattern.prefix();
+  const size_t n = prefix.size(), tail = n - sizeof(Word);
+  const Word first = load(prefix.data()), last = load(prefix.data() + tail);
+  const bool all = pattern.isPrefix() && n <= 2 * sizeof(Word);
+  for (uint32_t i = 0; i < rows; ++i) {
+    const char* const s = base + begins[i];
+    const bool same = begins[i + 1] - begins[i] >= n && load(s) == first && load(s + tail) == last;
+    mask[i] = same && (all || rest(i)) ? 0xff : 0;
+  }
+}
+
 /// mask[i] = all ones if string i matches the filter, else zero
 void filterText(const void* column, uint64_t begin, uint32_t rows, const TextFilter& f, uint8_t* mask) {
   const char* const base = static_cast<const char*>(column);
@@ -90,6 +110,14 @@ void filterText(const void* column, uint64_t begin, uint32_t rows, const TextFil
   const uint8_t yes = f.wanted ? 0xff : 0, no = static_cast<uint8_t>(~yes);
   const auto text = [&](uint32_t from, uint32_t row) { return std::string_view(base + from, begins[row + 1] - from); };
   const std::string_view needle = f.test == TextFilter::Test::Like ? f.pattern.floating() : std::string_view();
+  if (const size_t prefix = f.test == TextFilter::Test::Like ? f.pattern.prefix().size() : 0) {
+    const auto matches = [&](uint32_t i) { return f.pattern.matches(text(begins[i], i)); };
+    if (prefix >= 8) filterPrefix<uint64_t>(base, begins, rows, f.pattern, mask, matches);
+    else if (prefix >= 4) filterPrefix<uint32_t>(base, begins, rows, f.pattern, mask, matches);
+    else filterPrefix<char>(base, begins, rows, f.pattern, mask, matches);
+    for (uint32_t i = 0; i < rows && !f.wanted; ++i) mask[i] = static_cast<uint8_t>(~mask[i]);
+    return;
+  }
   if (needle.empty()) {
     for (uint32_t i = 0; i < rows; ++i) mask[i] = f.matches(text(begins[i], i)) ? 0xff : 0;
     return;

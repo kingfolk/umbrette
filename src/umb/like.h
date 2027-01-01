@@ -21,6 +21,9 @@ public:
   std::string_view floating() const {
     return ends_.size() > 2 && ends_[0] == 0 && !anyCharacter_ ? piece(1) : std::string_view();
   }
+  /// What every match begins with, or empty, and whether nothing else matters.
+  std::string_view prefix() const { return anyCharacter_ ? std::string_view() : piece(0); }
+  bool isPrefix() const { return !anyCharacter_ && ends_.size() == 2 && ends_[0] + 1 == ends_[1]; }
   const std::string& text() const { return text_; }
 
 private:

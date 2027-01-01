@@ -1108,6 +1108,30 @@ void testLikePattern() {
   check(LikePattern("%ab%c%").floating() == "ab" && LikePattern("ab%c%").floating().empty() && LikePattern("%ab").floating().empty(), "floating text");
 }
 
+/// Prefixes are compared several characters at a time, and each of them has to count.
+void testPrefixes() {
+  const std::string letters = "abcdefghijklmnopqrst";
+  for (size_t n = 1; n <= letters.size(); ++n) {
+    const std::string prefix = letters.substr(0, n);
+    std::vector<std::string> texts{prefix + "z", "", prefix + "yz"};
+    for (size_t i = 0; i < n; ++i) {
+      texts.push_back(prefix + "z");
+      texts.back()[i] = '-';
+      texts.push_back(prefix.substr(0, i));
+    }
+    texts.push_back(prefix);
+    const auto column = textColumn(texts);
+    const void* const columns[] = {column.data()};
+    for (const std::string& pattern : {prefix + "%", prefix, prefix + "%z", prefix + "%y%", prefix + "_"})
+      for (const bool wanted : {true, false}) {
+        std::vector<uint8_t> got(texts.size());
+        const TextFilter filter{.column = 0, .wanted = wanted, .pattern = LikePattern(pattern)};
+        testRows(columns, 0, static_cast<uint32_t>(texts.size()), filter, got.data());
+        for (size_t i = 0; i < texts.size(); ++i) check(got[i] == filter.matches(texts[i]), std::format("'{}' {} '{}'", texts[i], wanted ? "like" : "not like", pattern));
+      }
+  }
+}
+
 void testText(Strategy strategy, WorkerPool& pool) {
   Compiler compiler;
   for (size_t rows : {0, 1, 1023, 1025, 30'000}) {
@@ -2228,6 +2252,7 @@ void testEngine(WorkerPool& pool) {
   testParallelBuild();
   testSqlTypes();
   testLikePattern();
+  testPrefixes();
   testMissingColumns();
   testLayout();
   for (Strategy s : kStrategies) {

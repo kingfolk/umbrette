@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "queries/common.h"
 #include "queries/q1.h"
 #include "queries/q3.h"
 #include "queries/q6.h"
@@ -476,6 +477,36 @@ void testWorkerPool() {
       });
     for (std::thread& t : callers) t.join();
     check(sum == 4 * 200 * 160, "a pool that is busy");
+  }
+}
+
+/// What the result of a query is made with.
+void testRows() {
+  std::mt19937_64 random(83);
+  for (unsigned size : {1u, 2u, 3u, 8u}) {
+    WorkerPool pool(size);
+    for (uint64_t items : {0, 1, 2, 2047, 2048, 2049, 4096, 4097, 6145, 12'289, 100'000}) {
+      const std::string what = std::format("{} rows, {} workers", items, size);
+      std::vector<uint64_t> values(items);
+      for (uint64_t& v : values) v = random();
+      const auto isWanted = [](uint64_t v) { return v % 3 != 0; };
+      std::vector<uint64_t> want;
+      std::ranges::copy_if(values, std::back_inserter(want), isWanted);
+      std::ranges::sort(want);
+
+      auto rows = collect<uint64_t>(pool, items, [&](uint64_t begin, uint64_t end, std::vector<uint64_t>& found) {
+        for (uint64_t i = begin; i < end; ++i)
+          if (isWanted(values[i])) found.push_back(values[i]);
+      });
+      sortRows(pool, rows);
+      check(rows == want, what + ": sorted");
+      sortRows(pool, rows, std::greater{});
+      std::ranges::reverse(want);
+      check(rows == want, what + ": the other way round");
+
+      const Lines lines = printLines(pool, rows, [](uint64_t v) { return std::to_string(v); });
+      check(std::ranges::equal(lines, want, {}, {}, [](uint64_t v) { return std::to_string(v); }), what + ": printed");
+    }
   }
 }
 
@@ -1558,6 +1589,7 @@ int main() {
   testHashTable();
   testShortString();
   testWorkerPool();
+  testRows();
   testParallelBuild();
   testSqlTypes();
   testLikePattern();

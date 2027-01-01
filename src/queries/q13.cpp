@@ -17,13 +17,11 @@ struct Q13 {
   };
   struct Group {
     using Key = Count; // of orders
-    WideHeader header;
     Count customers;
-    static void merge(Group& into, const Group& from) { into.customers.raw += from.customers.raw; }
   };
   struct State {
     DenseTable<CustomerEntry> customers;
-    HashTable<Group> groups;
+    DenseTable<Group> groups;
   };
 
   static void plan(Program<State>& p, const Tpch& t, const Params& q) {
@@ -32,15 +30,27 @@ struct Q13 {
       s.notLike(Orders::comment, std::format("%{}%{}%", q.first, q.second));
       ++s.own(&State::customers, s[Orders::custkey])[&CustomerEntry::orders];
     });
+    // Nobody has many orders, so the groups need no hash table.
+    p.then([](State& state, WorkerPool& pool) {
+      const auto customers = state.customers.entries();
+      const auto most = collect<uint64_t>(pool, customers.size(), [&](uint64_t begin, uint64_t end, std::vector<uint64_t>& found) {
+        uint64_t orders = 0;
+        for (const CustomerEntry& c : customers.subspan(begin, end - begin)) orders = std::max(orders, c.orders.raw);
+        found.push_back(orders);
+      });
+      state.groups.reserve(std::ranges::max(most));
+    });
     p.scan(t.customer, [](auto s) {
       const auto orders = s.at(&State::customers, s[Customer::custkey]).get(&CustomerEntry::orders);
-      s.insert(&State::groups, orders).set(&Group::customers, Count{1});
+      ++s.own(&State::groups, orders)[&Group::customers];
     });
   }
 
   static Lines result(const State& state, const Tpch&, const Params&) {
     std::vector<std::pair<uint64_t, uint64_t>> rows;
-    state.groups.forEach([&](const Group& g) { rows.emplace_back(g.customers.raw, g.header.key); });
+    const auto groups = state.groups.entries();
+    for (uint64_t orders = 0; orders < groups.size(); ++orders)
+      if (groups[orders].customers.raw) rows.emplace_back(groups[orders].customers.raw, orders);
     std::ranges::sort(rows, std::greater{});
     Lines lines;
     for (const auto& [customers, orders] : rows) lines.push_back(std::format("{}|{}", orders, customers));

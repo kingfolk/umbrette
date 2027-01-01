@@ -64,7 +64,9 @@ public:
   uint64_t rows() const { return rows_; }
   /// Every table has another one.
   uint64_t version() const { return version_; }
-  const TableSchema& schema() const { return schema_; }
+  const TableSchema& schema() const { return *schema_; }
+  /// The same object, which stays when the table is gone. But then only its address says something.
+  std::shared_ptr<const TableSchema> identity() const { return schema_; }
   /// Also those without a name, which belong to other columns.
   uint32_t columns() const { return static_cast<uint32_t>(schemas_.size()); }
   std::optional<uint32_t> find(std::string_view column) const;
@@ -76,6 +78,9 @@ public:
   /// possible, also if there are too many such columns already.
   uint32_t part(uint32_t text, uint32_t from, uint32_t length) const;
   std::span<const std::vector<uint32_t>> uniques() const { return uniques_; }
+  /// The column here that is made in the same way as one of another table: the one with the same name, or if that has no
+  /// name, what belongs to the one with the same name. Can take time, like `part`.
+  std::optional<uint32_t> counterpart(const Table& other, uint32_t column) const;
 
   /// The column as it is in memory. Loads it if nobody has needed it before, also while other threads do so. Throws
   /// std::runtime_error if its values are not what the schema says. The schema of a column is complete only afterwards.
@@ -113,22 +118,43 @@ private:
   mutable std::mutex partsMutex_;
   mutable std::vector<Part> parts_;
   mutable std::vector<ColumnSchema> schemas_;
-  TableSchema schema_;
+  const std::shared_ptr<TableSchema> schema_ = std::make_shared<TableSchema>();
   const std::vector<std::vector<uint32_t>> uniques_;
 };
 
 /// A table as a query sees it, with the columns that it needs. They stay where they are while this exists.
 class PinnedTable {
 public:
-  explicit PinnedTable(std::shared_ptr<const Table> table) : table_(std::move(table)), columns_(table_->columns()) {}
+  explicit PinnedTable(std::shared_ptr<const Table> table) : table_(std::move(table)), schema_(table_->identity()), columns_(table_->columns()) {}
   const std::shared_ptr<const Table>& table() const { return table_; }
   const ColumnSchema& need(uint32_t column);
   bool has(uint32_t column) const { return columns_[column]; }
-  TableData data() const { return {columns_.data(), table_->rows(), &table_->schema()}; }
+  TableData data() const { return {columns_.data(), table_->rows(), schema_.get(), largest_.empty() ? nullptr : largest_.data()}; }
+
+  /// Another table for code that was made for this one, with its columns where the code expects them. Nothing if the
+  /// code could be wrong for it, and then `why` gets the reason. So the columns that it needs have to be there, with the
+  /// same encodings and strings, without values outside of the ranges that they had when the code was made, and with the
+  /// same promises. And there cannot be more than `maxRows` rows. Very many strings are not compared, and count as others.
+  std::optional<PinnedTable> replacedBy(std::shared_ptr<const Table> table, uint64_t maxRows, std::string* why = nullptr) const;
+  /// The dictionary that has taken the place of one from the first table, or the same.
+  const Dictionary* current(const Dictionary* names) const;
 
 private:
+  /// What the code knows about a column.
+  struct Needed {
+    uint32_t position, column; // for the code, and in table_
+    ColumnSchema schema;       // with the first range
+    const Dictionary* names;   // the first one
+  };
+  std::vector<Needed> needed() const;
+  static const void* need(const Table& table, uint32_t column); // never null
+
   std::shared_ptr<const Table> table_;
+  std::shared_ptr<const TableSchema> schema_; // of the first table
   std::vector<const void*> columns_;
+  // If this is not the first one:
+  std::vector<Needed> needed_;
+  std::vector<uint64_t> largest_; // for each of columns_
 };
 
 /// Can be used by several threads.
@@ -145,8 +171,12 @@ public:
   /// Null if there is none.
   std::shared_ptr<const Table> find(std::string_view name) const;
   std::vector<std::shared_ptr<const Table>> tables() const;
+  /// How often a table was added or removed so far. Whoever asks before looking at the tables can tell later whether
+  /// they are still the same.
+  uint64_t changes() const { return changes_.load(std::memory_order_acquire); }
 
 private:
+  std::atomic<uint64_t> changes_ = 0;
   mutable std::shared_mutex mutex_;
   std::map<std::string, std::shared_ptr<const Table>, std::less<>> tables_;
 };

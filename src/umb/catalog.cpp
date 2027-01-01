@@ -431,7 +431,7 @@ Table::Table(std::string name, uint64_t rows, std::vector<ColumnSource> columns,
     schemas_[i].name = columns_[i].source.name.c_str();
     if (const std::string& name = columns_[i].source.name; !name.empty()) names_.emplace(name, i);
   }
-  schema_ = {name_.c_str(), schemas_};
+  *schema_ = {name_.c_str(), schemas_};
 }
 
 std::optional<uint32_t> Table::find(std::string_view column) const {
@@ -534,12 +534,116 @@ bool Table::isClustered(uint32_t column) const {
   return is;
 }
 
+const void* PinnedTable::need(const Table& table, uint32_t column) {
+  static constexpr uint64_t kNothing = 0;
+  const void* data = table.load(column);
+  return data ? data : &kNothing; // without rows
+}
 const ColumnSchema& PinnedTable::need(uint32_t column) {
   if (columns_[column]) return table_->schema().columns[column];
-  columns_[column] = table_->load(column);
+  columns_[column] = need(*table_, column);
   const ColumnSchema& schema = table_->schema().columns[column];
   if (schema.type.kind == Kind::Text && schema.nullable) need(schema.validity);
   return schema;
+}
+
+std::optional<uint32_t> Table::counterpart(const Table& other, uint32_t column) const {
+  const ColumnSource& source = other.columns_[column].source;
+  if (!source.name.empty()) return find(source.name);
+  /// That of a column of texts which the other one belongs to.
+  const auto text = [&](uint32_t c) {
+    const auto mine = find(other.columns_[c].source.name);
+    return mine && schemas_[*mine].type.kind == Kind::Text ? mine : std::nullopt;
+  };
+  if (column >= other.firstPart_) {
+    Part part;
+    {
+      const std::scoped_lock lock(other.partsMutex_);
+      part = other.parts_[column - other.firstPart_];
+    }
+    const auto mine = text(part.text);
+    return mine ? std::optional(this->part(*mine, part.from, part.length)) : std::nullopt;
+  }
+  for (uint32_t c = 0; c < other.ranked_.size(); ++c) {
+    const ColumnSchema& s = other.schemas_[c];
+    if (s.type.kind != Kind::Text || (other.ranked_[c] != column && !(s.nullable && s.validity == column))) continue;
+    const auto mine = text(c);
+    if (!mine) return {};
+    if (other.ranked_[c] == column) return ranked_[*mine];
+    return schemas_[*mine].nullable ? std::optional<uint32_t>(schemas_[*mine].validity) : std::nullopt;
+  }
+  return {};
+}
+
+std::vector<PinnedTable::Needed> PinnedTable::needed() const {
+  if (!needed_.empty()) return needed_;
+  std::vector<Needed> all;
+  for (uint32_t c = 0; c < columns_.size(); ++c)
+    if (columns_[c]) all.push_back({c, c, table_->schema().columns[c], table_->schema().columns[c].type.names});
+  return all;
+}
+
+std::optional<PinnedTable> PinnedTable::replacedBy(std::shared_ptr<const Table> table, uint64_t maxRows, std::string* why) const {
+  const auto refuse = [&](std::string reason) {
+    if (why) *why = std::format("table {}: {}", table_->name(), reason);
+    return std::nullopt;
+  };
+  if (!table) return refuse("is not there any more");
+  if (table->rows() > maxRows) return refuse(std::format("has {} rows, and the code works for at most {}", table->rows(), maxRows));
+  PinnedTable other(table);
+  other.schema_ = schema_;
+  other.columns_.assign(columns_.size(), nullptr), other.largest_.assign(columns_.size(), 0);
+  other.needed_ = needed();
+  for (Needed& n : other.needed_) {
+    const std::string name = table_->schema().columns[n.column].name;
+    const auto refuseColumn = [&](std::string_view reason) { return refuse(std::format("column {} {}", name.empty() ? "of strings" : name, reason)); };
+    const auto column = table->counterpart(*table_, n.column);
+    if (!column) return refuseColumn("is not there any more");
+    const void* data = PinnedTable::need(*table, *column);
+    const ColumnSchema& was = n.schema;
+    const ColumnSchema& is = table->schema().columns[*column];
+    if (is.type.kind != was.type.kind || is.type.scale != was.type.scale) return refuseColumn("has another type");
+    if (is.bytes != was.bytes || is.base != was.base || is.nullable != was.nullable) return refuseColumn("has another encoding");
+    if (was.unique && !is.unique) return refuseColumn("is not unique any more");
+    if (const Dictionary *now = is.type.names, *then = was.type.names; now != then) {
+      // To make the code again takes less time than to compare more of them.
+      constexpr uint32_t kMaxCompared = 4096;
+      if (now->size != then->size) return refuseColumn("has other strings");
+      if (now->size > kMaxCompared) return refuseColumn(std::format("has {} strings, and they could be others", now->size));
+      if (!std::ranges::equal(std::span(now->names, now->size), std::span(then->names, then->size))) return refuseColumn("has other strings");
+    }
+    if (table->rows() && is.type.kind != Kind::Text && is.type.kind != Kind::Double) {
+      // Without any value but null, there is no range.
+      const bool hasValues = !is.nullable || is.max;
+      if (hasValues && (is.min < was.min || is.max > was.max)) return refuseColumn("has values outside of the range that the code was made for");
+      if (hasValues && was.nullable && !was.max) return refuseColumn("had only nulls");
+    }
+    other.columns_[n.position] = data, other.largest_[n.position] = is.max;
+    n.column = *column, n.schema.type.names = is.type.names;
+  }
+  // The planner leaves out what follows from a promise.
+  const auto positionsOf = [](const PinnedTable& t, const std::vector<uint32_t>& set) {
+    std::vector<uint32_t> positions;
+    for (uint32_t c : set)
+      for (const Needed& n : t.needed_)
+        if (n.column == c) positions.push_back(n.position);
+    std::ranges::sort(positions);
+    return positions;
+  };
+  PinnedTable before = *this;
+  before.needed_ = needed();
+  for (const auto& set : table_->uniques()) {
+    const auto positions = positionsOf(before, set);
+    if (positions.size() != set.size()) continue; // the code does not know all of them, so it cannot build on it
+    if (std::ranges::none_of(table->uniques(), [&](const auto& s) { return s.size() == set.size() && positionsOf(other, s) == positions; })) return refuse("a key is not one any more");
+  }
+  return other;
+}
+
+const Dictionary* PinnedTable::current(const Dictionary* names) const {
+  for (const Needed& n : needed_)
+    if (n.names == names) return n.schema.type.names;
+  return names;
 }
 
 // ---- Catalog -------------------------------------------------------------------------------------------
@@ -561,12 +665,14 @@ void Catalog::add(std::shared_ptr<const Table> table) {
   const std::unique_lock lock(mutex_);
   std::string name = table->name();
   tables_.insert_or_assign(std::move(name), std::move(table));
+  changes_.fetch_add(1, std::memory_order_release);
 }
 bool Catalog::remove(std::string_view name) {
   const std::unique_lock lock(mutex_);
   const auto it = tables_.find(name);
   if (it == tables_.end()) return false;
   tables_.erase(it);
+  changes_.fetch_add(1, std::memory_order_release);
   return true;
 }
 std::shared_ptr<const Table> Catalog::find(std::string_view name) const {

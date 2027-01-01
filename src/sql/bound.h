@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "sql/ast.h"
+#include "sql/parameters.h"
 #include "umb/catalog.h"
 #include "umb/plan.h"
 
@@ -39,6 +40,7 @@ struct Ex {
     Test,      // whether the text a passes `pattern`
     Aggregate, // function(a) over the rows of a group
     Scalar,    // the only row of `block`, which has one column
+    Parameter, // `column` is its position in Query::slots
   };
   /// For `column`: whether a relation with Join::Mark has a partner.
   static constexpr uint32_t kFound = UINT32_MAX;
@@ -125,6 +127,7 @@ public:
   const Ex* test(const Ex* text, TextFilter::Test test, LikePattern pattern);
   const Ex* aggregate(Function function, const Ex* value, bool distinct);
   const Ex* scalar(Block* block);
+  const Ex* parameter(uint32_t position, const Slot& slot);
 
   /// A decimal with this many digits behind the point.
   const Ex* rescale(const Ex* decimal, unsigned scale);
@@ -146,13 +149,13 @@ public:
 
 private:
   const Ex* intern(Ex e);
-  struct Slot {
+  struct Entry {
     uint32_t hash = 0;
     const Ex* e = nullptr;
   };
   std::pmr::memory_resource* arena_;
   std::pmr::vector<const Ex*> all_;
-  std::pmr::vector<Slot> slots_;
+  std::pmr::vector<Entry> slots_;
   std::pmr::vector<plan::TextPattern*> patterns_;
 };
 
@@ -164,7 +167,7 @@ void forEachPart(BinaryOp op, const Ex* e, F&& f) {
 }
 
 struct Query {
-  explicit Query(std::pmr::memory_resource* arena) : arena(arena), expressions(arena), tables(arena), relations(arena), owners(arena) {}
+  explicit Query(std::pmr::memory_resource* arena) : arena(arena), expressions(arena), tables(arena), relations(arena), owners(arena), slots(arena), expected(arena) {}
 
   std::pmr::memory_resource* arena;
   Expressions expressions;
@@ -172,6 +175,9 @@ struct Query {
   std::pmr::vector<Relation*> relations; // by number
   std::pmr::vector<std::shared_ptr<const void>> owners; // of dictionaries that only this query has
   Block* root = nullptr;
+  std::pmr::vector<Slot> slots;  // what the code gets for the parameters, each only once
+  std::pmr::vector<plan::ParameterValue> expected; // what these probably are, or empty if nobody knows
+  uint32_t parameters = 0;       // how many values the query needs
 
   Relation* addRelation(Block* block);
   /// A column of texts as one that can be compared with others and grouped.
@@ -195,7 +201,15 @@ inline bool canBeKey(const Ex* e) { return e->type.kind != Type::Kind::Double &&
 bool isMadeOf(std::span<const Ex* const> keys, const Ex* e);
 inline bool isEquality(const Ex* e) { return e->kind == Ex::Kind::Binary && e->binary == BinaryOp::Equal; }
 
+/// What becomes of the parameters in a query.
+struct BindOptions {
+  const std::vector<Argument>* constants = nullptr; // are put in their place, as if they were in the text
+  std::vector<Argument>* literals = nullptr;        // gets the values that others are compared with, which become parameters as well
+};
+/// The first number of a parameter that is a literal.
+constexpr uint32_t kLiterals = 1 << 16;
+
 /// Throws SqlError.
-void bind(Query& query, std::string_view text, const ast::Select* select, const Catalog& catalog);
+void bind(Query& query, std::string_view text, const ast::Select* select, const Catalog& catalog, const BindOptions& options = {});
 
 } // namespace umb::sql

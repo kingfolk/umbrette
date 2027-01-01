@@ -710,6 +710,9 @@ private:
     }
     if (e->b->kind == Node::Interval) return addInterval(e, scope);
     const Ex *a = bindExpr(e->a, scope), *b = bindExpr(e->b, scope);
+    if (a->type.kind == Kind::Date && b->type.kind == Kind::Date && e->op == Op::Sub) return x_.binary(BinaryOp::Sub, x_.unary(UnaryOp::Days, a), x_.unary(UnaryOp::Days, b));
+    if (a->type.kind == Kind::Date && b->type == typeOf<Dec<0>>() && b->kind == Ex::Kind::Constant && !b->isNull && std::abs(b->value) <= 100'000 && (e->op == Op::Add || e->op == Op::Sub))
+      return shifted(a, 0, static_cast<int32_t>(e->op == Op::Add ? b->value : -b->value), e);
     if (!isNumber(a) || !isNumber(b)) fail(e, std::format("there is no arithmetic for a {} and a {}", describe(a), describe(b)));
     if (e->op == Op::Div) return x_.binary(BinaryOp::Div, x_.toDouble(a), x_.toDouble(b)); // also of whole numbers, as in DuckDB
     if (a->type.kind == Kind::Double || b->type.kind == Kind::Double) {
@@ -725,13 +728,14 @@ private:
   const Ex* addInterval(const ast::Expr* e, Scope& scope) {
     const Ex* a = e->a->kind == Node::Parameter ? typedParameter(e->a, typeOf<Date>(), 0, e->a) : bindExpr(e->a, scope);
     const bool varies = a->kind == Ex::Kind::Parameter;
-    if (a->type.kind != Kind::Date || (a->kind != Ex::Kind::Constant && !varies) || (e->op != Op::Add && e->op != Op::Sub)) fail(e, "an interval can only be added to a date that is known");
+    if (a->type.kind != Kind::Date || (e->op != Op::Add && e->op != Op::Sub)) fail(e, "an interval can only be added to a date");
     if (a->isNull) return a;
     const int64_t n = e->op == Op::Add ? e->b->amount : -e->b->amount;
     if (n > 100'000 || n < -100'000) fail(e, "the interval is too long");
     const std::string_view unit = e->b->name;
     const auto months = static_cast<int32_t>(unit == "year" ? 12 * n : unit == "month" ? n : 0), days = static_cast<int32_t>(unit == "week" ? 7 * n : unit == "day" ? n : 0);
-    if (!varies) return x_.constant(a->type, addToDay(a->value, months, days));
+    if (a->kind == Ex::Kind::Constant) return x_.constant(a->type, addToDay(a->value, months, days));
+    if (!varies) return shifted(a, months, days, e);
     Slot slot = q_.slots[a->column];
     if (months && (slot.months || slot.days)) fail(e, "months can only be added to a parameter before anything else");
     slot.months += months, slot.days += days;
@@ -764,10 +768,34 @@ private:
       a = x_.rescale(a, scale), b = x_.rescale(b, scale);
       return x_.binary(op, narrowed(a, b), narrowed(b, a));
     }
-    if (a->type.kind == Kind::Text && b->type.kind == Kind::Text) a = q_.ranked(a), b = q_.ranked(b);
-    if (isString(a) && isString(b) && a->type != b->type) fail(at, "these strings have different dictionaries, so they cannot be compared yet");
+    if (isString(a) && isString(b)) {
+      a = q_.ranked(a), b = q_.ranked(b);
+      if (a->type != b->type) return compareStrings(op, a, b);
+    }
     if (a->type != b->type) fail(at, std::format("a {} cannot be compared with a {}", describe(a), describe(b)));
     return relate(op, narrowed(a, b), narrowed(b, a));
+  }
+  /// A comparison of positions in different dictionaries.
+  const Ex* compareStrings(BinaryOp op, const Ex* a, const Ex* b) {
+    using Change = StringChange::Kind;
+    const auto placed = [&](const Ex* x, const Ex* in, StringChange::Kind kind) { return translated(x, q_.changed(*x->type.names, {kind, in->type.names}).by, in->type); };
+    if (op == BinaryOp::Less) return relate(BinaryOp::LessEqual, placed(a, b, Change::After), b);
+    if (op == BinaryOp::LessEqual) return relate(BinaryOp::LessEqual, placed(a, b, Change::Before), b);
+    // A column without equal values stays as it is, because the planner knows that. Else the larger dictionary goes.
+    if (isUnique(a) || (!isUnique(b) && a->type.names->size < b->type.names->size)) return relate(op, a, placed(b, a, Change::Same));
+    return relate(op, placed(a, b, Change::Same), b);
+  }
+  bool isUnique(const Ex* e) const {
+    if (e->kind != Ex::Kind::Column || e->column == Ex::kFound) return false;
+    const Relation& r = *q_.relations[e->relation];
+    return !r.block && q_.tables[r.table].table()->schema().columns[e->column].unique;
+  }
+  const Ex* translated(const Ex* a, const plan::Translation* by, Type type) {
+    const auto numbers = by->numbers.subspan(1);
+    if (by->base || by->largest > UINT8_MAX || numbers.size() > 1 << 16) return x_.translated(a, by, type);
+    const auto bytes = array<uint8_t>(numbers.size());
+    std::ranges::transform(numbers, bytes.begin(), [](uint32_t n) { return static_cast<uint8_t>(n); });
+    return x_.map(a, by->first, bytes, type);
   }
   /// A comparison of two values of the same type. Plans only have some of them for conditions.
   const Ex* relate(BinaryOp op, const Ex* a, const Ex* b) {
@@ -926,7 +954,7 @@ private:
       } else if (!values[i]->isNull) {
         if (values[i]->type.kind == Kind::Text) values[i] = q_.ranked(values[i]);
         if (!typed) typed = values[i];
-        if (isNumber(typed) != isNumber(values[i]) || (!isNumber(typed) && typed->type != values[i]->type)) fail(at, std::format("the values are a {} and a {}", describe(typed), describe(values[i])));
+        if (isNumber(typed) != isNumber(values[i]) || (!isNumber(typed) && typed->type.kind != values[i]->type.kind)) fail(at, std::format("the values are a {} and a {}", describe(typed), describe(values[i])));
         doubles |= values[i]->type.kind == Kind::Double;
         scale = std::max<unsigned>(scale, values[i]->type.scale);
       }
@@ -934,6 +962,23 @@ private:
     Type type = typed ? typed->type : typeOf<Dec<0>>();
     if (!strings.empty() && typed && typed->type.kind != Kind::Enum) fail(at, std::format("the values are a {} and a string", describe(typed)));
     if (!strings.empty() && !typed) type = {.kind = Kind::Enum, .names = namesOf(strings)};
+    if (type.kind == Kind::Enum && typed) {
+      const auto fits = [&](const Ex* v) { return !v || v->isNull || v->type == type; };
+      const auto isThere = [&](const std::string& s) {
+        const uint64_t i = type.names->lowerBound(s);
+        return i < type.names->size && type.names->at(i) == s;
+      };
+      if (!std::ranges::all_of(values, fits) || !std::ranges::all_of(strings, isThere)) { // a dictionary for all of them
+        for (const Ex* v : values) {
+          if (!v || v->isNull) continue;
+          if (strings.size() + v->type.names->size > 1 << 16) fail(at, "there are too many different strings for one dictionary");
+          strings.insert(strings.end(), v->type.names->names, v->type.names->names + v->type.names->size);
+        }
+        type.names = namesOf(strings);
+        for (const Ex*& v : values)
+          if (v && !v->isNull && v->type != type) v = translated(v, q_.changed(*v->type.names, {StringChange::Kind::Same, type.names}).by, type);
+      }
+    }
     if (doubles) type = typeOf<double>();
     else if (type.kind == Kind::Decimal) type.scale = static_cast<uint8_t>(scale);
     for (size_t i = 0; i < values.size(); ++i) {
@@ -1007,6 +1052,36 @@ private:
       const Ex* zero = x_.constant(a->type, 0);
       return x_.choose(x_.binary(BinaryOp::Less, a, zero), x_.binary(BinaryOp::Sub, zero, a), a);
     }
+    if (e->name == "greatest" || e->name == "least") { // nulls do not count
+      arguments(1, 100);
+      std::pmr::vector<const Ex*> values(q_.arena);
+      for (const ast::Expr* a : e->list) values.push_back(a->kind == Node::String ? nullptr : bindExpr(a, scope));
+      unify(values, e->list, e);
+      const Ex* best = values[0];
+      for (const Ex* v : std::span(values).subspan(1)) {
+        if (v->isNull) continue;
+        const Ex* better = best->isNull ? x_.constant(typeOf<bool>(), 1) : e->name == "least" ? relate(BinaryOp::Less, v, best) : relate(BinaryOp::Less, best, v);
+        best = x_.choose(x_.either(x_.unary(UnaryOp::IsNull, best), better), v, best);
+      }
+      return best;
+    }
+    if (e->name == "floor") return arguments(1, 1), rounded(UnaryOp::Floor, bindExpr(e->list[0], scope), 0, e);
+    if (e->name == "ceil" || e->name == "ceiling") return arguments(1, 1), rounded(UnaryOp::Ceiling, bindExpr(e->list[0], scope), 0, e);
+    if (e->name == "round") {
+      arguments(1, 2);
+      const Ex* digits = e->list.size() == 2 ? bindExpr(e->list[1], scope) : x_.constant(typeOf<Dec<0>>(), 0);
+      if (digits->kind != Ex::Kind::Constant || digits->isNull || digits->type != typeOf<Dec<0>>() || digits->value < 0 || digits->value > 18) fail(e, "the number of digits has to be known and from 0 to 18");
+      return rounded(UnaryOp::Round, bindExpr(e->list[0], scope), static_cast<unsigned>(digits->value), e);
+    }
+    if (e->name == "length" || e->name == "char_length" || e->name == "character_length") return arguments(1, 1), changed(bindAny(e->list[0], scope), {StringChange::Kind::Length}, e);
+    if (e->name == "lower" || e->name == "upper") return arguments(1, 1), changed(bindAny(e->list[0], scope), {e->name == "lower" ? StringChange::Kind::Lower : StringChange::Kind::Upper}, e);
+    if (e->name == "date_trunc") {
+      arguments(2, 2);
+      const Ex* date = bindExpr(e->list[1], scope);
+      if (e->list[0]->kind != Node::String || !std::ranges::contains(kPeriods, e->list[0]->name)) fail(e, "the first value has to be 'day', 'week', 'month', 'quarter' or 'year'");
+      if (date->type.kind != Kind::Date) fail(e, std::format("a {} is not a date", describe(date)));
+      return ofDays(date, date->type, e, [&](std::chrono::sys_days d) { return int64_t{(startOf(e->list[0]->name, d) - kFirstDay).count()}; });
+    }
     if (e->name == "year" || e->name == "month" || e->name == "day") return arguments(1, 1), partOfDate(e->name, bindExpr(e->list[0], scope), e);
     if (e->name == "substring" || e->name == "substr") {
       arguments(2, 3);
@@ -1025,30 +1100,80 @@ private:
 
   const Ex* substring(const Ex* a, size_t from, size_t length, const ast::Expr* at) {
     if (a->type.kind == Kind::Text) return q_.partOf(a, static_cast<uint32_t>(std::min<size_t>(from, INT32_MAX)), static_cast<uint32_t>(std::min<size_t>(length, INT32_MAX)));
-    const Dictionary& names = *a->type.names;
-    std::vector<std::string> parts;
-    for (uint64_t i = 0; i < names.size; ++i) {
-      parts.emplace_back(umb::substring(names.at(i), from, length));
+    return changed(a, {.kind = StringChange::Kind::Part, .from = static_cast<uint32_t>(std::min<size_t>(from, INT32_MAX)), .length = static_cast<uint32_t>(std::min<size_t>(length, INT32_MAX))}, at);
+  }
+  /// What another function makes of a string.
+  const Ex* changed(const Ex* a, const StringChange& change, const ast::Expr* at) {
+    if (!isString(a)) fail(at, std::format("a {} is not a string", describe(a)));
+    a = q_.ranked(a);
+    try {
+      const Query::Change& c = q_.changed(*a->type.names, change);
+      return translated(a, c.by, c.result ? Type{.kind = Kind::Enum, .names = c.result} : typeOf<Dec<0>>());
+    } catch (const std::runtime_error& e) {
+      fail(at, e.what());
     }
-    const Type type{.kind = Kind::Enum, .names = namesOf(parts)};
-    if (type.names->size > 255) fail(at, "there are too many different parts of these strings");
-    const auto bytes = array<uint8_t>(std::max<size_t>(parts.size(), 1));
-    bytes[0] = 0;
-    for (size_t i = 0; i < parts.size(); ++i) bytes[i] = static_cast<uint8_t>(type.names->lowerBound(parts[i]));
-    return x_.map(a, 0, bytes, type);
+  }
+
+  /// f(day) for each day that the date can be.
+  template <class F>
+  const Ex* ofDays(const Ex* date, Type type, const ast::Expr* at, F&& f) {
+    if (date->isNull) return x_.null(type);
+    if (static_cast<__int128>(date->hi) - date->lo >= 1 << 16) fail(at, "the dates are too far from each other for this");
+    std::vector<int64_t> results;
+    for (int64_t day = date->lo; day <= date->hi; ++day) results.push_back(f(kFirstDay + std::chrono::days{day}));
+    const auto [lo, hi] = std::ranges::minmax(results);
+    const int64_t base = lo >= 0 && hi <= UINT8_MAX ? 0 : lo;
+    const auto numbers = std::make_shared<std::vector<uint32_t>>(1);
+    for (int64_t r : results) numbers->push_back(static_cast<uint32_t>(r - base));
+    q_.owners.push_back(numbers);
+    return translated(date, new (q_.arena->allocate(sizeof(plan::Translation), alignof(plan::Translation))) plan::Translation{.first = date->lo, .numbers = *numbers, .largest = static_cast<uint32_t>(hi - base), .base = base}, type);
+  }
+  const Ex* shifted(const Ex* date, int32_t months, int32_t days, const ast::Expr* at) {
+    return ofDays(date, date->type, at, [&](std::chrono::sys_days day) { return addToDay((day - kFirstDay).count(), months, days); });
   }
 
   const Ex* partOfDate(std::string_view part, const Ex* date, const ast::Expr* at) {
     if (date->type.kind != Kind::Date) fail(at, std::format("a {} has no {}", describe(date), part));
     if (part == "year") return x_.unary(UnaryOp::Year, date);
-    if (part != "month" && part != "day") fail(at, std::format("there is no part {} of a date", part));
-    if (static_cast<__int128>(date->hi) - date->lo >= 1 << 16) fail(at, std::format("the dates are too far from each other to know their {}", part));
-    const auto bytes = array<uint8_t>(static_cast<size_t>(date->hi - date->lo + 1));
-    for (size_t i = 0; i < bytes.size(); ++i) {
-      const std::chrono::year_month_day d{kFirstDay + std::chrono::days{date->lo + static_cast<int64_t>(i)}};
-      bytes[i] = static_cast<uint8_t>(part == "month" ? static_cast<unsigned>(d.month()) : static_cast<unsigned>(d.day()));
+    using namespace std::chrono;
+    const auto with = [&](auto&& f) { return ofDays(date, typeOf<Dec<0>>(), at, [&](sys_days d) { return int64_t{f(d, year_month_day(d))}; }); };
+    if (part == "month") return with([](sys_days, year_month_day d) { return static_cast<unsigned>(d.month()); });
+    if (part == "day") return with([](sys_days, year_month_day d) { return static_cast<unsigned>(d.day()); });
+    if (part == "quarter") return with([](sys_days, year_month_day d) { return (static_cast<unsigned>(d.month()) + 2) / 3; });
+    if (part == "dow" || part == "dayofweek") return with([](sys_days d, year_month_day) { return weekday(d).c_encoding(); });
+    if (part == "isodow") return with([](sys_days d, year_month_day) { return weekday(d).iso_encoding(); });
+    if (part == "doy" || part == "dayofyear") return with([](sys_days d, year_month_day ymd) { return (d - sys_days(ymd.year() / 1 / 1)).count() + 1; });
+    if (part == "week") return with([](sys_days d, year_month_day) { // the one to which its Thursday belongs
+      const sys_days thursday = startOf("week", d) + days(3);
+      return (thursday - sys_days(year_month_day(thursday).year() / 1 / 1)).count() / 7 + 1;
+    });
+    fail(at, std::format("there is no part {} of a date", part));
+  }
+  static constexpr std::array<std::string_view, 5> kPeriods{"day", "week", "month", "quarter", "year"};
+  /// The first day of the period with this one.
+  static std::chrono::sys_days startOf(std::string_view period, std::chrono::sys_days day) {
+    using namespace std::chrono;
+    const year_month_day d(day);
+    if (period == "day") return day;
+    if (period == "week") return day - days(weekday(day).iso_encoding() - 1);
+    const unsigned m = static_cast<unsigned>(d.month());
+    return d.year() / (period == "month" ? m : period == "quarter" ? (m - 1) / 3 * 3 + 1 : 1) / 1;
+  }
+
+  /// A number without digits behind the point, or with `digits` of them.
+  const Ex* rounded(UnaryOp op, const Ex* a, unsigned digits, const ast::Expr* at) {
+    if (!isNumber(a)) fail(at, std::format("a {} cannot be rounded", describe(a)));
+    if (a->isNull) return x_.null({.kind = Kind::Decimal, .scale = static_cast<uint8_t>(digits)});
+    if (a->type.kind == Kind::Decimal) {
+      if (a->type.scale <= digits) return a;
+      // These digits go in front of the point for a while.
+      const auto with = [&](const Ex* e, int64_t factor, unsigned scale) { return digits ? x_.binary(BinaryOp::Mul, e, x_.constant({.kind = Kind::Decimal, .scale = static_cast<uint8_t>(scale)}, factor)) : e; };
+      a = with(a, x_.rescale(x_.constant(typeOf<Dec<0>>(), 1), digits)->value, 0);
+      constexpr int64_t kExact = int64_t{1} << 53; // below it, no double is on the wrong side of a whole number
+      if (a->lo < -kExact || a->hi > kExact) fail(at, "the number can have too many digits to be rounded");
+      return with(x_.unary(op, x_.toDouble(a), 0), 1, digits);
     }
-    return x_.map(date, date->lo, bytes, typeOf<Dec<0>>());
+    return x_.unary(op, x_.toDouble(a), digits);
   }
 
   const Ex* bindCast(const ast::Expr* e, Scope& scope) {
@@ -1111,6 +1236,7 @@ private:
     case Ex::Kind::Binary: return e->binary < BinaryOp::And && (isNullWith(e->a, relation) || isNullWith(e->b, relation));
     case Ex::Kind::Unary: return e->unary != UnaryOp::IsNull && isNullWith(e->a, relation);
     case Ex::Kind::Map:
+    case Ex::Kind::Translated:
     case Ex::Kind::Test: return isNullWith(e->a, relation);
     default: return false;
     }

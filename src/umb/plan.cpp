@@ -40,7 +40,8 @@ uint64_t hashOf(const Expr& expr) {
     return mix(h, uint64_t{t.column.index} << 32 | t.pattern);
   }
   case 7: return mix(h, std::get_if<Scalar>(&expr)->column.index);
-  default: return mix(h, std::get_if<Parameter>(&expr)->index);
+  case 8: return mix(h, std::get_if<Parameter>(&expr)->index);
+  default: return mix(mix(h, std::get_if<Translated>(&expr)->value.index), reinterpret_cast<uint64_t>(std::get_if<Translated>(&expr)->by));
   }
 }
 uint64_t hashOf(const Column& column) {
@@ -94,6 +95,29 @@ List<T> append(std::pmr::vector<T>& lists, std::span<const T> items) {
   return {first, static_cast<uint32_t>(items.size())};
 }
 } // namespace
+
+namespace {
+Reals widened(double lo, double hi) { return {lo - std::abs(lo) * 1e-15, hi + std::abs(hi) * 1e-15}; }
+double powerOfTen(uint32_t n) { return std::pow(10., n); }
+} // namespace
+
+Reals realsOf(double lo, double hi, uint32_t scale) { return widened(lo / powerOfTen(scale), hi / powerOfTen(scale)); }
+Reals realsOf(BinaryOp op, const Reals& a, const Reals& b) {
+  if (!a.isKnown() || !b.isKnown()) return {};
+  if (op == BinaryOp::Add) return widened(a.lo + b.lo, a.hi + b.hi);
+  if (op == BinaryOp::Sub) return widened(a.lo - b.hi, a.hi - b.lo);
+  if (op == BinaryOp::Div && b.canBeZero()) return {};
+  const auto of = [&](double x, double y) { return op == BinaryOp::Mul ? x * y : x / y; };
+  const double corners[]{of(a.lo, b.lo), of(a.lo, b.hi), of(a.hi, b.lo), of(a.hi, b.hi)};
+  return widened(std::ranges::min(corners), std::ranges::max(corners));
+}
+Reals bothOf(const Reals& a, const Reals& b) { return {std::min(a.lo, b.lo), std::max(a.hi, b.hi)}; }
+std::optional<std::pair<int64_t, int64_t>> wholesOf(UnaryOp op, const Reals& a, uint32_t amount) {
+  const Reals r = amount ? widened(a.lo * powerOfTen(amount), a.hi * powerOfTen(amount)) : a;
+  if (!(r.lo > -0x1p62 && r.hi < 0x1p62)) return std::nullopt;
+  const double lo = op == UnaryOp::Ceiling ? std::ceil(r.lo) : std::floor(r.lo), hi = op == UnaryOp::Floor ? std::floor(r.hi) : std::ceil(r.hi);
+  return std::pair(static_cast<int64_t>(std::min(lo, 0.)), static_cast<int64_t>(std::max(hi, 0.)));
+}
 
 Plan::Plan(std::pmr::memory_resource* memory)
     : nodes(memory), exprs(memory), columns(memory), exprLists(memory), columnLists(memory), sortKeys(memory), bytes(memory), patterns(memory), knownExprs_(memory), knownColumns_(memory) {

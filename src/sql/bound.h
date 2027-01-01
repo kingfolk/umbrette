@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -37,6 +38,7 @@ struct Ex {
     Unary,     // op a, `column` is the amount
     Case,      // if a then b else c
     Map,       // bytes[a - first]; null outside
+    Translated, // what `translation` makes of a
     Test,      // whether the text a passes `pattern`
     Aggregate, // function(a) over the rows of a group
     Scalar,    // the only row of `block`, which has one column
@@ -60,8 +62,10 @@ struct Ex {
   int64_t value = 0;                   // of a constant; the first value of a map
   std::span<const uint8_t> bytes = {}; // of a map
   const plan::TextPattern* pattern = nullptr;
+  const plan::Translation* translation = nullptr;
   Block* block = nullptr;
-  int64_t lo = INT64_MIN, hi = INT64_MAX; // between these is every value that is not null
+  int64_t lo = INT64_MIN, hi = INT64_MAX; // between these is every value that is not null, if it is no double
+  plan::Reals reals = {};                 // and if it is one
   uint32_t number = 0; // counted from 0, for tables with one entry for each expression
 };
 
@@ -124,6 +128,7 @@ public:
   const Ex* unary(UnaryOp op, const Ex* a, uint32_t amount = 0);
   const Ex* choose(const Ex* condition, const Ex* then, const Ex* otherwise);
   const Ex* map(const Ex* value, int64_t first, std::span<const uint8_t> bytes, Type type);
+  const Ex* translated(const Ex* value, const plan::Translation* by, Type type);
   const Ex* test(const Ex* text, TextFilter::Test test, LikePattern pattern);
   const Ex* aggregate(Function function, const Ex* value, bool distinct);
   const Ex* scalar(Block* block);
@@ -146,6 +151,7 @@ public:
   const Ex* with(const Ex* e, const Ex* a, const Ex* b, const Ex* c);
 
   uint32_t count() const { return static_cast<uint32_t>(all_.size()); }
+  std::span<const Ex* const> all() const { return all_; }
 
 private:
   const Ex* intern(Ex e);
@@ -167,7 +173,7 @@ void forEachPart(BinaryOp op, const Ex* e, F&& f) {
 }
 
 struct Query {
-  explicit Query(std::pmr::memory_resource* arena) : arena(arena), expressions(arena), tables(arena), relations(arena), owners(arena), slots(arena), expected(arena) {}
+  explicit Query(std::pmr::memory_resource* arena) : arena(arena), expressions(arena), tables(arena), relations(arena), owners(arena), slots(arena), expected(arena), changes_(arena) {}
 
   std::pmr::memory_resource* arena;
   Expressions expressions;
@@ -185,6 +191,18 @@ struct Query {
   /// The `length` characters from position `from` on, also of a column of texts.
   const Ex* partOf(const Ex* text, uint32_t from, uint32_t length);
 
+  /// What the strings of a dictionary become.
+  struct Change {
+    const Dictionary* names;
+    StringChange change;
+    const plan::Translation* by;
+    const Dictionary* result; // or null if that are numbers
+  };
+  const Change& changed(const Dictionary& names, const StringChange& change);
+
+  /// Some rows of a column, or null if it is not one of a table or has doubles.
+  const std::shared_ptr<const ColumnSample>& sampleOf(const Ex* e) const;
+
   /// Calls f(columns) for sets of columns that are different in each row of the relation.
   void forEachUnique(const Relation& r, const std::function<void(std::span<const Ex* const>)>& f);
   /// What is the same in all rows that have the same values for `keys`: relations, if it is always the same row of them.
@@ -194,6 +212,8 @@ struct Query {
 
 private:
   const Ex* numbered(const Ex* text, const std::function<uint32_t(const Table&, uint32_t)>& columnFor);
+  std::shared_ptr<const Table> tableWith(const Dictionary& names) const;
+  std::pmr::list<Change> changes_;
 };
 /// Whether a hash table can have it as a key.
 inline bool canBeKey(const Ex* e) { return e->type.kind != Type::Kind::Double && e->type.kind != Type::Kind::Text; }

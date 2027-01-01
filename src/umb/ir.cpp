@@ -181,6 +181,16 @@ ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
   return append({.op = Op::Map, .a = v.index, .b = static_cast<uint32_t>(intervals_.size() - 1)}, {lo, hi});
 }
 
+ValueId Function::map(ValueId v, std::span<const uint32_t> table, Range results) {
+  if (unreachable_) return constant(results.lo);
+  const Range r = range(v);
+  if (r.hi - r.lo >= table.size()) throw CompileError("value may lie outside the map");
+  if (r.isPoint()) return constant(table[0]);
+  if (results.isPoint()) return constant(results.lo);
+  intervals_.push_back({reinterpret_cast<uint64_t>(table.data()), r.lo * sizeof(uint32_t)}); // see mapOrigin
+  return append({.op = Op::Map, .bytes = sizeof(uint32_t), .a = v.index, .b = static_cast<uint32_t>(intervals_.size() - 1)}, results);
+}
+
 ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count, uint64_t first) {
   if (unreachable_) return constant(0);
   const Range r = range(index);
@@ -271,6 +281,14 @@ ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, int
   const uint32_t access = addTable({.stateOffset = tableOffset, .entryBytes = entryBytes, .dense = true});
   if (unreachable_) return constant(0);
   return append({.op = Op::At, .bytes = static_cast<uint8_t>(place), .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
+}
+
+ValueId Function::own(ValueId entry) {
+  if (unreachable_) return entry;
+  Inst at = insts_[entry.index];
+  if (at.op != Op::At || at.bytes & kOptional) throw CompileError("only an entry that a dense table has for sure can have sums of the worker");
+  at.bytes = kInside | kOwn, at.uses = 0;
+  return append(at, {0, kMax});
 }
 
 ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged) {
@@ -378,6 +396,12 @@ void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v)
   append({.op = Op::Store, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
 }
 
+void Function::storeNew(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
+  if (unreachable_) return;
+  store(address, offset, bytes, v);
+  insts_.back().op = Op::StoreNew;
+}
+
 void Function::claim(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
   if (unreachable_) return;
   if (!range(v).lo) throw CompileError("only a value that is never zero can claim an entry");
@@ -418,13 +442,13 @@ void Function::sumWide(ValueId target, uint32_t offset, ValueId v) {
   accumulate({.op = Op::SumWide, .offset = fieldOffset(offset), .a = v.index, .b = target.index}, kWideAddition);
 }
 
-void Function::extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
+void Function::extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v, bool readFirst) {
   if (unreachable_) return;
   if (bytes < 4 || (bytes == 4 && range(v).hi > UINT32_MAX)) throw CompileError("value may not fit the field");
   const Op from = address.index == kFrame ? Op::Element : insts_[address.index].op;
   if (from != Op::Lookup && from != Op::At && (op != Op::Max || bytes != 8)) throw CompileError("here only a maximum of 64 bits can be merged");
   if (address.index == kFrame) offset = merge(offset, kMaximum);
-  accumulate({.op = op, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, kMaximum);
+  accumulate({.op = op, .bytes = bytes, .checked = readFirst && address.index != kFrame, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, kMaximum);
 }
 
 uint32_t Function::targetOf(const Inst& i) const {
@@ -447,6 +471,7 @@ void Function::boundSums(const SumBounds& earlier) {
     case Op::Sum: return i.bytes ? 0 : product(range({i.a}).hi, rowBound_);
     case Op::Count: return rowBound_;
     case Op::Store:
+    case Op::StoreNew:
     case Op::Claim:
     case Op::Max: // These replace the value, if need be a smaller one. But merging adds up what new entries hold.
       if (i.bytes < 8 || i.b == kFrame) return 0;
@@ -502,6 +527,7 @@ void Function::countUses() {
     case Op::Lookup:
     case Op::At: ++insts_[i.a].uses; break;
     case Op::Store:
+    case Op::StoreNew:
     case Op::Claim:
     case Op::Init:
     case Op::Min:
@@ -573,7 +599,10 @@ std::string Function::dump() const {
       out += std::format("%{} = %{} {} %{}", n, i.a, kSymbols[i.bytes], i.b);
       break;
     }
-    case Op::Map: out += std::format("%{} = map+{}[%{} - {}]  ; [{}, {}]", n, intervals_[i.b].lo, i.a, intervals_[i.b].hi, r.lo, r.hi); break;
+    case Op::Map:
+      if (i.bytes) out += std::format("%{} = table[%{} - {}]  ; [{}, {}]", n, i.a, intervals_[i.b].hi / i.bytes, r.lo, r.hi);
+      else out += std::format("%{} = map+{}[%{} - {}]  ; [{}, {}]", n, intervals_[i.b].lo, i.a, intervals_[i.b].hi, r.lo, r.hi);
+      break;
     case Op::InRange: out += std::format("%{} = inrange %{}, {}, {}", n, i.a, interval(i).lo, interval(i).hi); break;
     case Op::Add: out += std::format("%{} = add %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
     case Op::Sub: out += std::format("%{} = sub %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
@@ -584,7 +613,7 @@ std::string Function::dump() const {
     case Op::MulChecked: out += std::format("%{} = mul.checked %{}, %{}", n, i.a, i.b); break;
     case Op::Narrow: out += std::format("%{} = narrow %{}, %{}", n, i.a, i.b); break;
     case Op::Float: {
-      constexpr const char* kNames[]{"add", "sub", "mul", "div", "from", "from.wide", "less", "less.equal", "equal"}; // by FloatOp
+      constexpr const char* kNames[]{"add", "sub", "mul", "div", "from", "from.wide", "floor", "ceiling", "nearest", "less", "less.equal", "equal"}; // by FloatOp
       out += std::format("%{} = float.{} %{}, %{}", n, kNames[i.bytes], i.a, i.b);
       break;
     }
@@ -610,12 +639,13 @@ std::string Function::dump() const {
     case Op::Field: out += std::format("%{} = field.u{} [%{}+{}]", n, i.bytes * 8, i.a, unsigned{i.offset}); break;
     case Op::Insert: out += std::format("%{} = insert [frame+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
     case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
+    case Op::StoreNew: out += std::format("store.new.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Claim: out += std::format("claim.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Sum: out += std::format("sum{} {}, %{}", i.checked ? ".checked" : "", target(i), i.a); break;
     case Op::SumWide: out += std::format("sum.wide {}, %{}", target(i), i.a); break;
     case Op::Count: out += std::format("count{} {}", i.checked ? ".checked" : "", target(i)); break;
-    case Op::Min: out += std::format("min.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
-    case Op::Max: out += std::format("max.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
+    case Op::Min: out += std::format("min{}.u{} {}, %{}", i.checked ? ".new" : "", i.bytes * 8, target(i), i.a); break;
+    case Op::Max: out += std::format("max{}.u{} {}, %{}", i.checked ? ".new" : "", i.bytes * 8, target(i), i.a); break;
     }
     out += '\n';
   }

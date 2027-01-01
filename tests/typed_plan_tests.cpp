@@ -5,6 +5,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <functional>
 #include <map>
@@ -252,11 +253,12 @@ public:
           if constexpr (std::is_same_v<E, Unary>) {
             if (e.op == UnaryOp::Not || e.op == UnaryOp::IsNull) return kBool;
             if (e.op == UnaryOp::ToDouble) return kDouble;
-            if (e.op == UnaryOp::Year) return decimal(0);
+            if (e.op == UnaryOp::Year || e.op == UnaryOp::Days) return decimal(0);
+            if (e.op == UnaryOp::Floor || e.op == UnaryOp::Ceiling || e.op == UnaryOp::Round) return decimal(static_cast<uint8_t>(e.amount));
             return decimal(static_cast<uint8_t>(typeOf(e.a).scale + e.amount));
           }
           if constexpr (std::is_same_v<E, Case>) return typeOf(e.then);
-          if constexpr (std::is_same_v<E, Mapped>) return e.type;
+          if constexpr (std::is_same_v<E, Mapped> || std::is_same_v<E, Translated>) return e.type;
           return kBool;
         },
         plan_.exprs[id.index]);
@@ -295,6 +297,10 @@ private:
     return {.null = false, .number = v};
   }
   static Cell real(double v) { return {.null = false, .real = v}; }
+  static Cell whole(double v) {
+    if (!(std::abs(v) < 0x1p63)) throw TooLarge();
+    return number(static_cast<int64_t>(v));
+  }
   /// Sums can have 128 bits, but keys and what tables keep can not.
   static Cell narrow(const Cell& c) { return c.null ? c : Cell{.null = false, .number = number(c.number).number, .real = c.real}; }
 
@@ -340,6 +346,10 @@ private:
     case UnaryOp::Not: return number(!x.number);
     case UnaryOp::ToDouble: return real(static_cast<double>(x.number) / std::pow(10.0, typeOf(u.a).scale));
     case UnaryOp::Rescale: return number(x.number * static_cast<Int>(std::pow(10.0, u.amount)));
+    case UnaryOp::Days: return number(x.number);
+    case UnaryOp::Floor: return whole(std::floor(x.real));
+    case UnaryOp::Ceiling: return whole(std::ceil(x.real));
+    case UnaryOp::Round: return whole(std::round(x.real * std::pow(10.0, u.amount)));
     default: {
       using namespace std::chrono;
       return number(static_cast<int>(year_month_day(sys_days(std::chrono::year(1992) / 1 / 1) + days(static_cast<int>(x.number))).year()));
@@ -356,6 +366,10 @@ private:
     if (x.null || i < 0 || i >= Int{m.bytes.count}) return {};
     return number(plan_.bytes[m.bytes.first + static_cast<size_t>(i)]);
   }
+  Cell evaluate(const Translated& t, const Row& row) {
+    const Cell x = valueOf(t.value, row);
+    return x.null ? Cell{} : number(Int{t.by->base} + t.by->numbers[static_cast<size_t>(x.number - t.by->first + 1)]);
+  }
   Cell evaluate(const TextTest& t, const Row& row) {
     const Cell x = valueOf(t.column, row);
     if (x.null) return {};
@@ -370,7 +384,7 @@ private:
   Cell evaluate(const Scalar& s, const Row&) {
     if (const auto known = scalars_.find(s.column.index); known != scalars_.end()) return known->second;
     const auto rows = rowsOf(plan_.columns[s.column.index].node);
-    return scalars_[s.column.index] = rows.empty() ? Cell{} : valueOf(s.column, rows[0]);
+    return scalars_[s.column.index] = rows.empty() ? Cell{} : narrow(valueOf(s.column, rows[0]));
   }
 
   Cell valueOf(ColumnId id, const Row& row) {
@@ -546,11 +560,14 @@ private:
 
 // ---- Random plans ---------------------------------------------------------------------------------
 
+/// Plans with these seeds and larger ones also have translations. The others are as they were before there were any.
+constexpr uint64_t kNewer = 1'000'000'000;
+
 /// Everything that plan.h has can occur. There is no regard for whether it is of any use.
 class RandomPlan {
 public:
   /// With `parameters`, there is one in place of every other constant.
-  RandomPlan(Plan& plan, const TestData& data, uint64_t seed, bool parameters) : plan_(plan), b_(plan), data_(data), rng_(seed), parametersRng_(seed + 1), withParameters_(parameters) {}
+  RandomPlan(Plan& plan, const TestData& data, uint64_t seed, bool parameters) : plan_(plan), b_(plan), data_(data), rng_(seed), parametersRng_(seed + 1), withParameters_(parameters), translates_(seed >= kNewer) {}
 
   /// Returns whether the order of the result is defined.
   bool make() {
@@ -668,7 +685,13 @@ private:
     }
     if (type.kind == Kind::Decimal) {
       if (type.scale == 0 && chance(4)) return value(s, kDate, depth - 1 > 0 ? 1 : 0).year();
+      if (translates_ && chance(5)) {
+        if (type.scale == 0 && chance(2)) return value(s, kDate, depth - 1 > 0 ? 1 : 0).days();
+        const Value x = value(s, kDouble, depth - 1);
+        return type.scale ? x.round(type.scale) : chance(3) ? x.round(0) : chance(2) ? x.floor() : x.ceiling();
+      }
       if (type.scale == 2 && chance(6)) return mapped(s, type);
+      if (translates_ && chance(8)) return translated(s, type);
       if (type.scale >= 2 && chance(6)) return value(s, decimal(type.scale - 2), depth - 1).rescale(2);
       if (chance(2)) {
         const Value x = value(s, type, depth - 1), y = value(s, type, depth - 1);
@@ -677,6 +700,7 @@ private:
       const auto scale = static_cast<uint8_t>(type.scale >= 2 && chance(2) ? 2 : 0);
       return value(s, decimal(type.scale - scale), depth - 1) * leaf(s, decimal(scale));
     }
+    if (translates_ && type == kColor && chance(3)) return translated(s, type);
     return leaf(s, type);
   }
 
@@ -689,6 +713,19 @@ private:
     std::vector<uint8_t> bytes;
     for (uint64_t n = 2 + pick(6); n; --n) bytes.push_back(static_cast<uint8_t>(type == kBool ? pick(2) : pick(200)));
     return {&plan_, plan_.add(Expr(Mapped{from.id(), between(-1, 1), plan_.list(bytes), type}))};
+  }
+
+  /// The same with larger numbers.
+  Value translated(const Stream& s, const Type& type) {
+    std::vector<Term> small;
+    for (const Term& t : s.terms)
+      if (t.type == kColor) small.push_back(t);
+    const Value from = small.empty() ? constant(kColor, 2) : small[pick(small.size())].value;
+    Translation by{.first = between(-2, 0), .largest = type == kColor ? 4 : chance(3) ? 9 : chance(2) ? 70'000 : UINT32_MAX >> 12, .base = type == kColor ? 0 : between(-2000, 2000)};
+    auto& numbers = numbers_.emplace_back(static_cast<size_t>(6 - by.first) + pick(3));
+    for (uint32_t& n : numbers) n = static_cast<uint32_t>(pick(uint64_t{by.largest} + 1));
+    by.numbers = numbers;
+    return {&plan_, plan_.add(Expr(Translated{from.id(), &translations_.emplace_back(by), type}))};
   }
 
   Value condition(const Stream& s, int depth) {
@@ -809,6 +846,7 @@ private:
       }
       if (any && chance(2)) {
         table = b_.hashBuild(build.node, valuesOf(theirs), Duplicates::Drop, Placement::Direct);
+        if (translates_) std::get<HashBuild>(plan_.nodes[table.index]).readFirst = chance(2);
       } else {
         aggregate(build, theirs, chance(3) ? Grouping::Local : Grouping::Shared);
         table = build.node;
@@ -841,6 +879,8 @@ private:
       if (chance(2)) filter(s);
     }
     const NodeId groups = b_.groupJoin(s.node, table, mine);
+    if (translates_ && placement == Placement::Direct && chance(2)) std::get<GroupJoin>(plan_.nodes[groups.index]).own = true;
+    if (translates_) std::get<GroupJoin>(plan_.nodes[groups.index]).readFirst = chance(2);
     Stream all{groups, {}, false, true};
     for (uint64_t n = 1 + pick(4); n; --n) {
       const size_t i = chance(3) ? 0 : pick(build.terms.size()); // most often the key
@@ -878,6 +918,7 @@ private:
     std::vector<Value> values;
     for (const Term& k : keys) values.push_back(k.value);
     const NodeId groups = b_.aggregate(s.node, values, grouping);
+    if (translates_) std::get<Aggregate>(plan_.nodes[groups.index]).readFirst = chance(2);
     Stream all{groups, {}, false, true};
     for (uint32_t i = 0; i < keys.size(); ++i) add(all, b_.groupKey(groups, i), keys[i].type, true);
     addAggregates(s, all, grouping, keys);
@@ -960,9 +1001,12 @@ private:
   const TestData& data_;
   std::mt19937_64 rng_, parametersRng_;
   const bool withParameters_;
+  const bool translates_;
   std::vector<ParameterValue> parameters_;
   std::vector<std::pair<Value, Type>> scalars_;
   std::vector<std::string> patterns_;
+  std::deque<Translation> translations_; // the plan refers to these
+  std::deque<std::vector<uint32_t>> numbers_;
 };
 
 // ---- Comparison -----------------------------------------------------------------------------------
@@ -1105,6 +1149,8 @@ void testTypedPlans(WorkerPool& pool) {
   for (uint64_t seed : {40802, 41874, 54874, 55410, 59171, 62429, 68640, 71159, 82364, 98115, 106758, 158898, 169075, 216615, 238741}) seeds.push_back(seed);
   testSeeds(pool, seeds, false);
   testSeeds(pool, std::span(seeds).first(400), true);
+  std::iota(seeds.begin(), seeds.end(), kNewer);
+  testSeeds(pool, seeds, true);
 }
 void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
   std::vector<uint64_t> seeds(last - first);

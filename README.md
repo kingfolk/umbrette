@@ -86,6 +86,10 @@ build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
 scripts/bench_cold.py           # first compilation and execution of a process
 scripts/gen_zero.sh 0.01        # the same data, but nearly everything is for free
 scripts/check.sh q10 0.01-zero  # groups whose sum is zero
+scripts/gen_visits.sh 20        # a shop with 20,000 visits: other keys, nulls, long strings and skew, into data/visits20
+scripts/check_visits.py 20      # 60 questions about it against DuckDB, and which of them are not supported
+build/umbrette values data/visits20 < scripts/visits_values.sql # plans for some values of the parameters, used with others
+build/umbrette replace data/visits20 data/visits23 < scripts/visits_values.sql # the same queries while tables are replaced
 ```
 
 [docs/measurements.md](docs/measurements.md) has the reference measurements.
@@ -120,14 +124,19 @@ The text goes through four steps, all in one arena on the stack:
 
 - **Queries**: inner, left, semi and anti joins on equal keys, subqueries in `FROM`, `WHERE`, `IN` and `EXISTS`, also with
   references to the query around them, `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `CASE`, `LIKE`,
-  `extract`, `substring` and the usual aggregates.
+  and the usual aggregates.
+- **Functions**: `extract`, `date_trunc` and arithmetic with dates, `substring`, `lower`, `upper` and `length`, `floor`, `ceil` and `round`,
+  `greatest`, `least` and `coalesce`. Those of a string are evaluated once for each string in the dictionary.
+- **Strings of different dictionaries** can be compared and joined. The query gets a table that says for each string of one
+  dictionary where it is in the other one, so the code compares positions.
 - **Errors** name the line and the column. What is not supported is an error, too, and never a wrong result.
 - **Decimals are exact.** Their scale is part of the type, and a product has the sum of both. Sums have up to 128 bits.
   Other results that do not fit 64 bits end the query. Division always gives a double, and dividing by zero null, where
   DuckDB has an infinite number or nan.
 
 The planner estimates rows and nanoseconds from what the catalog knows: how many rows a table has, the range of each column
-and how many different values it has, which columns are unique, and whether neighboring rows have similar values.
+and how many different values it has, which columns are unique, and whether neighboring rows have similar values. A sample of 1,024 rows
+for each column shows nulls and values that are more common than others. It only counts where chance alone does not explain the difference.
 `explain` says what it has chosen and why.
 
 | Choice | Alternatives | What decides |
@@ -137,6 +146,8 @@ and how many different values it has, which columns are unique, and whether neig
 | Groups | an array for each worker; one that all share, with atomic updates; the same with sums of their own for each worker; a hash table | how many combinations of keys are possible, how many rows and groups there are, workers and the memory limit |
 | Hash table of groups | each worker looks for the group of a row at once, or divides the rows by their keys first | the latter if there are more groups than a worker finds in its cache, or many with fewer than four rows each, unless the rows come in the order of the key |
 | Join and `GROUP BY` of its key | the groups in the entries of the join, as in the handwritten Q3, or one after the other | the key of the join has to decide the group, and no row may have two partners |
+| Sums in the entries of a join | in the entry with atomic updates, or in arrays of each worker | arrays, if there are many rows for each entry, or if one key is so common that the workers would wait for each other |
+| Minimum, maximum and keys without duplicates in an entry that workers share | write it at once, or read it first and write only what changes | the latter, if a key is so common that the workers would wait for each other |
 | `GROUP BY` over an outer join | before or after the join | before, if each group has a single row of the other side |
 | Groups of a subquery | all, or only those that somebody looks for, and these before or after the other joins of the subquery | how many rows look for one, how many the subquery reads, and what its joins cost |
 | Subqueries with `<>` or `<` | one pass over a table for all that compare the same key, or one for each | one pass |
@@ -153,9 +164,9 @@ With eight workers, 19 of the 22 queries take at most 1.25 times as long as the 
 takes 1.9 times as long and Q16 1.4 times. The geometric mean of all queries is 1.08 at SF1 and 1.03 at SF10. From text to code it is 4 to 44 us. All numbers are in [docs/measurements.md](docs/measurements.md).
 
 What is not there: outer joins to both sides or without an equal key, set operations, window functions, `ROLLUP`,
-`CUBE` and `GROUPING SETS`, `FILTER`, two different `DISTINCT` aggregates in one query, rounding, queries without
-`FROM`, subqueries in `SELECT` that depend on the query around them, the smallest or largest double, comparing strings
-of different dictionaries, and keys of more than 64 bits in a join or 256 in a group.
+`CUBE` and `GROUPING SETS`, `FILTER`, two different `DISTINCT` aggregates in one query, `stddev` and `median`, `||`, queries without
+`FROM`, subqueries in `SELECT` that depend on the query around them, the smallest or largest double, groups by a double,
+`lower` and `upper` for letters beyond ASCII, and keys of more than 64 bits in a join or 256 in a group.
 
 ### Parameters and reuse
 
@@ -186,7 +197,11 @@ A lookup takes the exact text and the options, and checks what the code relies o
 The cache asks for code that also works for a table with half as many rows more, so that tables can grow. Queries that are running keep their code and their tables, also
 if the cache drops them. It holds up to 1,000 queries or 16 MiB of code, and drops those that were not used for the longest time.
 
-A hit takes about 0.1 us, the same code for other tables 1 to 5, and a miss 7 to 48. If the planner gets expected values, 20 of the 22 queries
+A plan that is good for some values can take many times as long for others. So a query can have several plans: `cache.get(compiler, text, {.expected = &values})`
+estimates from the samples which share of each table passes, and takes the plan that was made for the most similar shares. If these differ by more than a
+factor of four, it makes another one, up to 16 for a query. Each of them works for all values, so this only changes how long a query takes.
+
+A hit takes about 0.1 us, or 0.7 with expected values, the same code for other tables 1 to 5, and a miss 7 to 48. If the planner gets expected values, 20 of the 22 queries
 are as fast with parameters as with their literals. The numbers are in [docs/measurements.md](docs/measurements.md).
 
 A plan for parameters knows less: the planner guesses how many rows pass, unless it gets values that are `expected`. There are no parameters
@@ -461,6 +476,7 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/sql/keys.cpp` | which columns decide the others |
 | `src/sql/planner.*` | join order, and a plan that is data |
 | `src/sql/parameters.*`, `cache.*` | values for parameters; code of queries that have run before |
+| `src/sql/expectation.*` | how many rows pass with some values, to choose among the plans of a query |
 | `src/sql/sql.*`, `csv.*` | from text to code that runs; tables from CSV |
 | `src/umb/plan.*` | plans that are data, and their builder |
 | `src/umb/compiled_plan.*` | checks such a plan, turns it into pipelines and runs them |

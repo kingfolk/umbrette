@@ -326,7 +326,7 @@ private:
         a_.ldr(x(s.fixed), a64::ptr(frame_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
       case Op::Map: {
-        if (!maps_.is_valid()) maps_ = a_.new_label();
+        if (!inst.bytes && !maps_.is_valid()) maps_ = a_.new_label();
         if (!hasRoom()) break;
         mapAddress(inst, s.fixed = allocFixed());
         break;
@@ -394,6 +394,7 @@ private:
   }
   /// Where the entry for zero would be.
   void mapAddress(const Inst& i, uint8_t to) {
+    if (i.bytes) return void(a_.mov(x(to), static_cast<uint64_t>(fn_.mapOrigin(i))));
     a_.adr(x(to), maps_);
     const int64_t bias = fn_.mapOrigin(i);
     if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
@@ -559,7 +560,8 @@ private:
       withFixed(s.fixed, [&](uint8_t t) { mapAddress(i, t); }, [&](uint8_t map) {
         done({i.a});
         s.reg = allocTemp();
-        a_.ldrb(w(s.reg), a64::ptr(x(map), x(at)));
+        if (i.bytes) a_.ldr(w(s.reg), a64::ptr(x(map), x(at), a64::lsl(2)));
+        else a_.ldrb(w(s.reg), a64::ptr(x(map), x(at)));
       });
       break;
     }
@@ -671,6 +673,17 @@ private:
       a_.fmadd(a64::d0, a64::d1, a64::d3, a64::d0);
       a_.fcsel(a64::d0, a64::d2, a64::d0, CondCode::kEQ);
       break;
+    case ir::FloatOp::Floor:
+    case ir::FloatOp::Ceiling:
+    case ir::FloatOp::Nearest:
+      if (op == ir::FloatOp::Floor) a_.fcvtms(x(s.reg), a64::d0);
+      else if (op == ir::FloatOp::Ceiling) a_.fcvtps(x(s.reg), a64::d0);
+      else a_.fcvtas(x(s.reg), a64::d0);
+      a_.fcmp(a64::d0, a64::d0); // not a number
+      a_.b_vs(overflow());
+      a_.cmn(x(s.reg), 1); // what is too large becomes the largest number, which no double is. Callers look for the smallest one
+      a_.b_vs(overflow());
+      return;
     default:
       a_.fcmp(a64::d0, a64::d1);
       a_.cset(w(s.reg), op == ir::FloatOp::Less ? CondCode::kMI : op == ir::FloatOp::LessEqual ? CondCode::kLS : CondCode::kEQ);
@@ -732,6 +745,24 @@ private:
     } else if (i.op == Op::Store) {
       const uint8_t v = get({i.a});
       write(i.bytes, v, a64::ptr(x(get({i.b})), unsigned{i.offset}));
+      done({i.a});
+      done({i.b});
+    } else if (i.op == Op::StoreNew) {
+      const uint8_t v = get({i.a}), address = get({i.b}), now = allocTemp();
+      const auto field = a64::ptr(x(address), unsigned{i.offset});
+      const asmjit::Label same = a_.new_label();
+      switch (i.bytes) {
+      case 1: a_.ldrb(w(now), field); break;
+      case 2: a_.ldrh(w(now), field); break;
+      case 4: a_.ldr(w(now), field); break;
+      default: a_.ldr(x(now), field);
+      }
+      if (i.bytes == 8) a_.cmp(x(now), x(v));
+      else a_.cmp(w(now), w(v));
+      a_.b_eq(same);
+      write(i.bytes, v, field);
+      a_.bind(same);
+      freeTemp(now);
       done({i.a});
       done({i.b});
     } else if (i.op == Op::Claim) {
@@ -1041,9 +1072,18 @@ private:
     const uint8_t v = get({i.a});
     const uint8_t field = allocTemp();
     a_.add(x(field), x(get({i.b})), unsigned{i.offset});
-    const Gp value = i.bytes == 8 ? x(v) : w(v);
-    if (i.op == Op::Min) a_.stumin(value, a64::ptr(x(field)));
-    else a_.stumax(value, a64::ptr(x(field)));
+    const asmjit::Label same = a_.new_label();
+    const auto of = [&](uint8_t r) { return i.bytes == 8 ? x(r) : w(r); };
+    if (i.checked) { // most values change nothing. Then it is enough to read the field, which all workers can do at the same time
+      const uint8_t now = allocTemp();
+      a_.ldr(of(now), a64::ptr(x(field)));
+      a_.cmp(of(now), of(v));
+      a_.b(i.op == Op::Min ? CondCode::kLS : CondCode::kHS, same);
+      freeTemp(now);
+    }
+    if (i.op == Op::Min) a_.stumin(of(v), a64::ptr(x(field)));
+    else a_.stumax(of(v), a64::ptr(x(field)));
+    a_.bind(same);
     freeTemp(field);
     done({i.a});
     done({i.b});

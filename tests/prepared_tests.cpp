@@ -30,7 +30,7 @@ std::string joined(const Lines& lines) {
   for (const std::string& line : lines) all += line + "\n";
   return all;
 }
-const char* name(Outcome o) { return std::array{"a hit", "rebound", "a miss", "stale"}[static_cast<size_t>(o)]; }
+const char* name(Outcome o) { return std::array{"a hit", "rebound", "a miss", "stale", "another plan"}[static_cast<size_t>(o)]; }
 
 /// The query with literals in place of $1, $2 and so on.
 std::string withLiterals(std::string_view query, std::span<const Argument> arguments) {
@@ -310,11 +310,11 @@ void testReuse() {
   check(outcomeOf({}).first == Outcome::Miss && outcomeOf({.constants = &ten}) == std::pair(Outcome::Miss, Lines{"10"}) && outcomeOf({.constants = &twelve}) == std::pair(Outcome::Miss, Lines{"12"}), "each set of constants has its own code");
   check(outcomeOf({}).first == Outcome::Hit && outcomeOf({.constants = &ten}) == std::pair(Outcome::Hit, Lines{"10"}) && outcomeOf({.constants = &twelve}) == std::pair(Outcome::Hit, Lines{"12"}), "and finds it again");
   check(outcomeOf({.constants = &other}).first == Outcome::Miss && outcomeOf({.constants = &texted}).first == Outcome::Miss, "a string is not a number");
-  check(outcomeOf({.expected = &ten}).first == Outcome::Hit, "what is expected makes no difference");
+  check(outcomeOf({.expected = &ten}).first == Outcome::Other && outcomeOf({.expected = &twelve}).first == Outcome::Hit && outcomeOf({}).first == Outcome::Hit, "similar values share what was not made for any values");
   const unsigned more = sql::PlannerOptions().workers + 1;
   check(outcomeOf({.strategy = Strategy::ShortCircuit}).first == Outcome::Miss && outcomeOf({.planner = {.workers = more}}).first == Outcome::Miss, "other options");
   const QueryCache::Statistics s = cache.statistics();
-  check(s.queries == 7 && s.codeBytes > 0 && s.evictions == 0, std::format("{} queries with {} bytes", s.queries, s.codeBytes));
+  check(s.queries == 8 && s.codeBytes > 0 && s.evictions == 0, std::format("{} queries with {} bytes", s.queries, s.codeBytes));
   cache.clear();
   check(cache.statistics().queries == 0 && cache.statistics().codeBytes == 0, "nothing is left");
 
@@ -325,6 +325,77 @@ void testReuse() {
   Outcome outcome;
   small.get(compiler, "select count(*) from t where k < 1 + $1::bigint", {}, &outcome);
   check(outcome == Outcome::Hit, "both are there");
+}
+
+/// Plans for values with which many rows pass, and others for values with which few do.
+void testValues() {
+  Compiler compiler;
+  Catalog catalog;
+  QueryCache cache(catalog);
+  const auto fill = [&](int rows, int more = 0) {
+    std::string all;
+    for (int i = 0; i < rows; ++i) all += std::format("{},{},{},{}\n", i, i * 7919 % 1000 + more, i % 10 ? "most" : i % 100 ? "some" : "few", i % 4 ? "" : std::to_string(i % 500));
+    catalog.add(tableOf("create table t (k bigint not null unique, v bigint not null, s varchar not null, n bigint)", all));
+  };
+  fill(20'000);
+  const auto ask = [&](const std::string& query, const std::vector<Argument>& arguments, Outcome want, std::source_location at = std::source_location::current()) {
+    Outcome got;
+    const auto code = cache.get(compiler, query, {.expected = &arguments}, &got);
+    check(got == want, std::format("{} for {} is {} and not {}", query, toString(arguments[0]), name(got), name(want)), at);
+    const Lines fresh = sorted(printResult(sql::CompiledSql(compiler, catalog, withLiterals(query, arguments)).run()));
+    check(sorted(printResult(code->run(arguments))) == fresh, std::format("{} for {} gives something else", query, toString(arguments[0])), at);
+    return code;
+  };
+  const std::string less = "select count(*), sum(k) from t where v < $1";
+  const auto few = ask(less, {10}, Outcome::Miss), many = ask(less, {900}, Outcome::Other);
+  check(ask(less, {20}, Outcome::Hit) == few && ask(less, {700}, Outcome::Hit) == many && ask(less, {5000}, Outcome::Hit) == many, "similar values share their plan");
+  check(cache.get(compiler, less) == many, "without values it is the last one");
+  check(ask(less, {nullptr}, Outcome::Other) == ask(less, {-5}, Outcome::Hit), "no rows at all");
+  check(cache.statistics().others == 2 && cache.statistics().queries == 3, "three plans");
+
+  // Both ends of an interval count together, and a string counts as often as it is there.
+  const std::string between = "select count(*) from t where v >= $1 and v <= $2";
+  ask(between, {100, 110}, Outcome::Miss);
+  ask(between, {100, 900}, Outcome::Other);
+  ask(between, {890, 900}, Outcome::Hit);
+  ask(between, {900, 100}, Outcome::Other); // nothing
+  const std::string equal = "select count(*), min(v) from t where s = $1";
+  ask(equal, {"most"}, Outcome::Miss);
+  ask(equal, {"few"}, Outcome::Other);
+  ask(equal, {"some"}, Outcome::Other);
+  ask(equal, {"few"}, Outcome::Hit);
+  const std::string nulls = "select count(*) from t where n > $1";
+  ask(nulls, {-1}, Outcome::Miss);
+  ask(nulls, {490}, Outcome::Other);
+  const std::string key = "select v from t where k = $1";
+  ask(key, {7}, Outcome::Miss);
+  ask(key, {70'000}, Outcome::Hit); // one row at most, as always
+
+  // Other tables, for each of the plans.
+  fill(19'000);
+  ask(less, {10}, Outcome::Rebound);
+  ask(less, {900}, Outcome::Rebound);
+  ask(less, {10}, Outcome::Hit);
+  fill(20'000, 500);
+  ask(less, {510}, Outcome::Stale);
+  ask(less, {1400}, Outcome::Other); // the one before was nearer to 510, as far as the old table could tell
+  ask(less, {510}, Outcome::Hit);
+  ask(less, {1400}, Outcome::Hit);
+  cache.refresh(); // drops what does not work any more, but not the two plans that only read n
+  check(cache.statistics().queries == 4, std::format("{} plans are left", cache.statistics().queries));
+  checkThrows<sql::SqlError>([&] { const std::vector<Argument> none; cache.get(compiler, less, {.expected = &none}); }, "a value is missing");
+
+  // There are not more and more of them.
+  const std::string both = "select count(*) from t a, t b where a.k = b.k and a.v < $1 and b.v < $2";
+  Outcome got = Outcome::Miss;
+  for (int round = 0; round < 2; ++round)
+    for (const int a : {501, 510, 550, 750, 1500})
+      for (const int b : {501, 510, 550, 750, 1500}) {
+        const std::vector<Argument> arguments{a, b};
+        const auto code = cache.get(compiler, both, {.expected = &arguments}, &got);
+        check(printResult(code->run(arguments)) == Lines{std::to_string((std::min(a, b) - 500) * 20)}, "the nearest plan is right as well");
+      }
+  check(got == Outcome::Hit && cache.statistics().queries == 4 + 16, std::format("{} plans", cache.statistics().queries));
 }
 
 /// Random tables in place of each other. What the cache gives always has to be what new code would.
@@ -369,14 +440,14 @@ void testRandomChanges() {
     const std::string literal = withLiterals(query, arguments);
     try {
       const Lines want = sorted(printResult(sql::CompiledSql(compiler, catalog, literal).run()));
-      const Lines got = sorted(printResult(cache.get(compiler, query)->run(arguments)));
+      const Lines got = sorted(printResult(cache.get(compiler, query, {.expected = below(2) ? &arguments : nullptr})->run(arguments)));
       check(got == want, std::format("step {}: {} gives {} rows and not {}", step, literal, got.size(), want.size()));
     } catch (const std::exception& e) {
       check(false, std::format("step {}: {} gives {}", step, literal, e.what()));
     }
   }
   const auto s = cache.statistics();
-  check(s.hits > 200 && s.rebound > 30 && s.misses >= queries.size() && s.stale > 200 && s.hits + s.rebound + s.misses + s.stale == 1500, std::format("{} hits, {} rebound, {} misses, {} stale", s.hits, s.rebound, s.misses, s.stale));
+  check(s.hits > 200 && s.rebound > 30 && s.misses >= queries.size() && s.stale > 200 && s.others > 100 && s.hits + s.rebound + s.misses + s.stale + s.others == 1500, std::format("{} hits, {} rebound, {} misses, {} stale, {} others", s.hits, s.rebound, s.misses, s.stale, s.others));
 }
 
 /// Threads share the cache and run its code at once, while tables change and queries are dropped.
@@ -404,10 +475,11 @@ void testThreads() {
       for (int round = 0; round < kRounds || !done; ++round) {
         const int query = static_cast<int>(rng() % 5), most = static_cast<int>(rng() % kRows);
         const int first = before.load();
-        const auto code = cache.get(compiler, std::format("select min(v), max(v), count(*), min(s) from t where k < $1 and k <> {}", kRows + query));
+        const std::vector<Argument> arguments{Argument(most)};
+        const auto code = cache.get(compiler, std::format("select min(v), max(v), count(*), min(s) from t where k < $1 and k <> {}", kRows + query), {.expected = rng() % 2 ? &arguments : nullptr});
         const int last = after.load();
         if (rng() % 8 == 0) cache.refresh();
-        const Lines lines = printResult(code->run({{Argument(most)}}));
+        const Lines lines = printResult(code->run(arguments));
         bool ok = false;
         for (int v = first; v <= last; ++v) ok |= lines == Lines{most ? std::format("{0}|{0}|{1}|{2}", v % 8 * (v % 8), most, v % 8 * (v % 8) % 3 ? "b" : "a") : "NULL|NULL|0|NULL"};
         wrong += !ok, ++ran;
@@ -453,6 +525,7 @@ void testPrepared(WorkerPool& pool) {
   testParameters(pool);
   testParameterErrors();
   testReuse();
+  testValues();
   testRandomChanges();
   testThreads();
 }

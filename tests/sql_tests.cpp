@@ -1,9 +1,12 @@
 // Queries in SQL over small tables. scripts/check_random.py compares many more with DuckDB; what is here has a reason to be
 // fragile, or is about errors, which are not the same there.
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <map>
 #include <memory_resource>
 #include <optional>
+#include <ranges>
 #include <set>
 
 #include "check.h"
@@ -655,6 +658,138 @@ void testManyRelations(WorkerPool& pool) {
   expect("select count(*) from f, many, t1 where f.k0 = many.g and f.k1 = t1.id and t1.v < 3", left * 100, "f x t1");
 }
 
+/// Strings of columns that have dictionaries of their own, so the same string has different numbers.
+void testOtherStrings(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table f (id bigint not null, c varchar, v bigint)", "1,red,5\n2,blue,\n3,,7\n4,green,1\n5,red,2\n6,zebra,9\n");
+  db.create("create table d (name varchar not null unique, kind varchar not null)", "blue,cold\ngreen,cold\nred,warm\nyellow,warm\n");
+  db.create("create table o (c varchar)", "green\n\nred\nviolet\n");
+  db.create("create table e (c varchar, d varchar not null)", "");
+  db.create("create table gaps (c varchar)", "\n\n");
+  // Either side can be the one that changes, and some strings are only in one of them.
+  for (const char* join : {"f join d on c = name", "d join f on name = c"}) {
+    db.expect(std::format("select id, kind from {}", join), "1|warm\n2|cold\n4|cold\n5|warm\n");
+    db.expect(std::format("select kind, count(*), sum(v) from {} group by kind", join), "cold|2|1\nwarm|2|7\n");
+    db.expect(std::format("select name, count(*), sum(v) from {} group by name", join), "blue|1|NULL\ngreen|1|1\nred|2|7\n");
+  }
+  db.expect("select id, kind from f left join d on c = name", "1|warm\n2|cold\n3|NULL\n4|cold\n5|warm\n6|NULL\n");
+  db.expect("select name, count(id) from d left join f on c = name group by name", "blue|1\ngreen|1\nred|2\nyellow|0\n");
+  db.expect("select f.c, count(*) from f join o on f.c = o.c group by f.c", "green|1\nred|2\n");
+  db.expect("select id from f where c in (select name from d)", "1\n2\n4\n5\n");
+  db.expect("select id from f where c not in (select name from d)", "6\n");
+  db.expect("select id from f where c not in (select c from o)", ""); // one of these is null
+  db.expect("select id from f where c not in (select c from e)", "1\n2\n3\n4\n5\n6\n");
+  db.expect("select id from f where not exists (select * from o where o.c = f.c)", "2\n3\n6\n");
+  db.expect("select count(*) from f where c = (select max(name) from d where kind = 'cold')", "1\n");
+  // Nothing to find.
+  for (const char* other : {"e", "gaps"}) {
+    db.expect(std::format("select count(*) from f join {0} on f.c = {0}.c", other), "0\n");
+    db.expect(std::format("select count(*) from f left join {0} on f.c = {0}.c where {0}.c is null", other), "6\n");
+    db.expect(std::format("select count(*) from {0} where {0}.c in (select name from d)", other), "0\n");
+  }
+  // The order of strings that the other dictionary does not have.
+  db.expect("select f.id, d.name from f, d where f.c < d.name", "1|yellow\n2|green\n2|red\n2|yellow\n4|red\n4|yellow\n5|yellow\n");
+  db.expect("select f.id, d.name from f, d where f.c >= d.name and f.id > 4", "5|blue\n5|green\n5|red\n6|blue\n6|green\n6|red\n6|yellow\n");
+  db.expect("select count(*) from f, d where f.c <= d.name", "11\n");
+  db.expect("select count(*) from f, d where d.name > f.c", "7\n");
+  db.expect("select count(*) from f join d on f.id = 4 and f.c <> d.name", "3\n");
+  // Values from several dictionaries get one that has all of them.
+  db.expect("select id, case when v > 4 then c else kind end from f join d on f.c = d.name", "1|red\n2|cold\n4|cold\n5|warm\n");
+  db.expect("select id, coalesce(c, 'none') from f", "1|red\n2|blue\n3|none\n4|green\n5|red\n6|zebra\n");
+  db.expect("select coalesce(c, '?') as k, count(*) from f group by k having min(v) > 1", "?|1\nred|2\nzebra|1\n");
+  db.expect("select id, greatest(c, 'm'), least(c, 'm') from f where id < 5", "1|red|m\n2|m|blue\n3|m|m\n4|m|green\n");
+
+  // Columns of texts, which have a dictionary of all of them only for this. Every string of `long` is there once.
+  std::string names, uses;
+  for (int i = 0; i < 1500; ++i) names += std::format("{},name {}\n", i, i * 7919 % 1500);
+  for (int i = 0; i < 3000; ++i) uses += std::format("{},{}\n", i, i % 10 == 0 ? std::string() : std::format("name {}", i % 2000));
+  db.create("create table long (k bigint not null unique, name varchar not null unique)", names);
+  db.create("create table uses (id bigint not null unique, name varchar)", uses);
+  const auto matches = [&](int id) { return id % 10 && id % 2000 < 1500; };
+  const auto count = [&](auto&& f) { return std::format("{}\n", std::ranges::count_if(std::views::iota(0, 3000), f)); };
+  db.expect("select count(*) from uses u join long l on u.name = l.name", count(matches));
+  db.expect("select count(*) from uses u where name in (select name from long where k < 2000)", count(matches));
+  db.expect("select count(*) from uses u left join long l on u.name = l.name where k is null", count([&](int id) { return !matches(id); }));
+  db.expect("select count(*) from uses u where not exists (select * from long l where u.name = l.name) and id < 1600", "250\n");
+}
+
+/// Functions of strings, numbers and dates, each with nulls.
+void testFunctions(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table n (id bigint not null, a date, b date, p decimal(6, 2), s varchar, t varchar, x double)",
+            "1,2000-01-31,1999-12-25,-2.50,Ab c,äx,0.5\n2,2000-02-29,,7.45,,,-1.5\n3,,2001-07-04,,zz,aö€,\n4,1999-12-31,2000-01-01,3.00,\"\",ab,2.5\n");
+  db.expect("select id, length(s), char_length(t), upper(s), lower(s) from n", "1|4|2|AB C|ab c\n2|NULL|NULL|NULL|NULL\n3|2|3|ZZ|zz\n4|0|2||\n");
+  db.expect("select length(t) as n, count(*) from n group by n", "2|2\n3|1\nNULL|1\n");
+  db.expect("select id from n where upper(s) = 'ZZ' or length(t) < 2", "3\n");
+  db.expect("select id, floor(p), ceil(p), round(p), round(p, 1) from n", "1|-3|-2|-3|-2.5\n2|7|8|7|7.5\n3|NULL|NULL|NULL|NULL\n4|3|3|3|3.0\n");
+  db.expect("select id, floor(x), ceiling(x), round(x) from n", "1|0|1|1\n2|-2|-1|-2\n3|NULL|NULL|NULL\n4|2|3|3\n");
+  db.expect("select floor(x * 2) as k, count(*) from n group by k", "-3|1\n1|1\n5|1\nNULL|1\n");
+  db.expect("select id, greatest(p, 3, x), least(p, id) from n", "1|3.000000|-2.50\n2|7.450000|2.00\n3|3.000000|3.00\n4|3.000000|3.00\n");
+  db.expect("select id, a - b, a + 1, b - 30 from n", "1|37|2000-02-01|1999-11-25\n2|NULL|2000-03-01|NULL\n3|NULL|NULL|2001-06-04\n4|-1|2000-01-01|1999-12-02\n");
+  db.expect("select id, a + interval 1 month, b - interval '1' year from n", "1|2000-02-29|1998-12-25\n2|2000-03-29|NULL\n3|NULL|2000-07-04\n4|2000-01-31|1999-01-01\n");
+  db.expect("select id, date_trunc('month', a), date_trunc('year', b), date_trunc('week', a) from n",
+            "1|2000-01-01|1999-01-01|2000-01-31\n2|2000-02-01|NULL|2000-02-28\n3|NULL|2001-01-01|NULL\n4|1999-12-01|2000-01-01|1999-12-27\n");
+  db.expect("select id, extract(dow from a), extract(week from a), extract(quarter from b), extract(doy from a) from n", "1|1|5|4|31\n2|2|9|NULL|60\n3|NULL|NULL|3|NULL\n4|5|52|1|365\n");
+
+  // Ranges of doubles decide how many groups there can be, so they must not be too narrow.
+  std::string rows;
+  for (int i = 0; i < 5000; ++i) rows += std::format("{},{}.{:02}\n", i - 2500, i % 100, i % 100);
+  db.create("create table w (i bigint not null, d decimal(8, 2) not null)", rows);
+  std::map<int, int> hours;
+  for (int i = -2500; i < 2500; ++i) ++hours[static_cast<int>(std::floor(i / 360.))];
+  std::string want;
+  for (const auto& [hour, n] : hours) want += std::format("{}|{}\n", hour, n);
+  db.expect("select floor(i / 360) as h, count(*) from w group by h order by h", want);
+  db.expect("select min(round(d / 0.5)), max(round(d / 0.5)), min(ceil(i * 0.1 - d / 3)), count(distinct floor(d / i)) from w where i <> 0", [&] {
+    double low = 1e9;
+    std::set<double> quotients;
+    for (int i = 0; i < 5000; ++i) {
+      const double d = i % 100 * 1.01, k = i - 2500;
+      if (k != 0) low = std::min(low, std::ceil(k * .1 - d / 3)), quotients.insert(std::floor(d / k));
+    }
+    return std::format("0|200|{}|{}\n", low, quotients.size());
+  }());
+}
+
+/// Most rows have the same key, for which all workers would wait if they shared its group.
+void testSkew(WorkerPool& pool) {
+  constexpr int kKeys = 30'000, kRows = 50'000;
+  const auto keyOf = [](int row) { return row % 5 < 2 ? 7 : static_cast<int>(int64_t{row} * 48'271 % kKeys); };
+  std::string keys, rows;
+  for (int i = 0; i < kKeys; ++i) keys += std::format("{},k{}\n", i, i);
+  for (int i = 0; i < kRows; ++i) rows += std::format("{},{},{}\n", keyOf(i), i % 1000, i % 3 ? "" : std::to_string(i % 10 - 5));
+  Database db(pool);
+  db.create("create table t (k bigint not null unique, name varchar not null)", keys);
+  db.create("create table r (k bigint not null, v bigint not null, w bigint)", rows);
+  const auto r = db.catalog().find("r");
+  const double hot = r->sample(*r->find("k"))->mostCommon;
+  check(hot > .33 && hot < .47 && !r->sample(*r->find("v"))->mostCommon, std::format("two fifths of the rows have the same key, and not {}", hot));
+
+  std::map<int, std::array<int, 5>> groups; // rows, sum, maximum; how many w there are, and their sum
+  for (int i = 0; i < kRows; ++i) {
+    auto& [n, sum, most, values, total] = groups[keyOf(i)];
+    ++n, sum += i % 1000, most = std::max(most, i % 1000);
+    if (i % 3 == 0) ++values, total += i % 10 - 5;
+  }
+  Lines want;
+  for (const auto& [k, g] : groups) want.push_back(std::format("{}|{}|{}|{}|{}|{}", k, g[0], g[1], g[2], g[3], g[3] ? std::to_string(g[4]) : "NULL"));
+  std::ranges::sort(want);
+  for (const char* from : {"r", "r join t on r.k = t.k", "t join r on r.k = t.k"}) {
+    const std::string query = std::format("select r.k, count(*), sum(v), max(v), count(w), sum(w) from {} group by r.k", from);
+    Lines got = sql::runInAllWays(db.compiler(), db.catalog(), query, pool);
+    std::ranges::sort(got);
+    check(got == want, std::format("{}: {} groups instead of {}", query, got.size(), want.size()));
+  }
+  const auto planOf = [&](const std::string& query, unsigned workers) {
+    std::string plan;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.workers = workers}, .explanation = &plan});
+    return plan;
+  };
+  check(planOf("select t.k, count(*), sum(v) from r join t on r.k = t.k group by t.k", 8).contains("own sums"), "several workers have sums of their own");
+  check(!planOf("select t.k, count(*), sum(v) from r join t on r.k = t.k group by t.k", 1).contains("own sums"), "one has no reason for that");
+  check(planOf("select k, count(*), sum(v) from r group by k", 8).contains("local group"), "also without a join");
+}
+
 void testErrors(WorkerPool& pool) {
   Database db(pool);
   db.create("create table t (a bigint, s varchar, day date, ok boolean)", "1,x,2000-01-01,true\n2,y,2001-01-01,false\n");
@@ -672,7 +807,13 @@ void testErrors(WorkerPool& pool) {
   db.expectError("select count(*) from t group by s having a > 1", "line 1, column ", "neither a key");
   db.expectError("select count(*) from t group by s order by a + 1", "line 1, column ", "neither a key");
   db.expectError("select count(distinct s), count(distinct a) from t", "", "only one value can be counted");
-  db.expectError("select case when a = 1 then 'z' else s end from t", "line 1, column 29: ", "'z' is not one of the strings");
+  db.expect("select case when a = 1 then 'z' else s end from t", "y\nz\n"); // no column has this string
+  db.expectError("select lower(s) from u2", "line 1, column 22: ", "there is no table u2");
+  db.create("create table u2 (s varchar)", "Ä\n");
+  db.expectError("select lower(s) from u2", "line 1, column 8: ", "only known for ASCII");
+  db.expectError("select round(a, a) from t", "line 1, column ", "");
+  db.expectError("select date_trunc('hour', day) from t", "line 1, column ", "");
+  db.expectError("select length(a) from t", "line 1, column ", "");
   db.expectError("select cast(a / 2 as bigint) from t", "line 1, column 8: ", "a double cannot become");
   db.expectError("select a from t order by 2", "line 1, column 26: ", "no item number 2");
   db.expectError("select a from t limit -1", "line 1, column 23: ", "");
@@ -723,6 +864,9 @@ void testSql(WorkerPool& pool) {
   testManyGroups(pool);
   testWidePlans(pool);
   testManyRelations(pool);
+  testOtherStrings(pool);
+  testFunctions(pool);
+  testSkew(pool);
   testErrors(pool);
   testLifetime();
 }

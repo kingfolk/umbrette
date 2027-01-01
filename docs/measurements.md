@@ -77,7 +77,7 @@ the same byte for byte.
 
 - All 22 queries match DuckDB 2.0.1 with all 772 parameter sets at SF0.01, also where nearly all prices are zero, and at SF1, and ten
   of them at SF10. Each also ran with its literals as parameters, with one and with eight workers.
-- 13,860 random queries match DuckDB in the same way, and three on which it contradicts itself are left out. 360 of them ran under the address sanitizer.
+- About 24,000 random queries match DuckDB in the same way, and four on which it contradicts itself are left out. 360 of them ran under the address sanitizer.
 - 112,000 random plans match the interpreter. Half of them have parameters in place of some constants.
 - 1,500 random steps exchange, grow and change tables between queries, and each result is the same as with code made for these tables. Six threads
   ask a cache with room for three queries for five different ones, while another thread replaces the table. Then they run one piece of code at once with different parameters. Both also

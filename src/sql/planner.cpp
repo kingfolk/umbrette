@@ -1250,10 +1250,21 @@ private:
     if (isCounted) combinations = std::min(combinations, most);
     const double shared = combinations * bytes, hashed = groups * (bytes + 32);
     if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return Grouping::Hash;
-    const bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    if (local) {
+      for (const Ex* a : aggregates) states += a->a && !a->a->nullable && canBeNull(input, a->a);
+      local = states <= 4;
+    }
     note("{:.0f} rows with {:.0f} of {:.0f} possible groups: {:.0f} KB in an array, {:.0f} KB in a hash table", input.rows, groups, combinations, shared / 1024, hashed / 1024);
     if (isCounted || options_.shared == Use::IfPossible || shared <= std::max(kSmallTable, hashed * kMostEmpty)) return local ? Grouping::Local : Grouping::Shared;
     return Grouping::Hash;
+  }
+  /// Whether what the plan computes for it can be null. Instead of the key of a join it can take the other one, which is null
+  /// in rows that have no partner, and the plan does not know that they are gone.
+  static bool canBeNull(const Pipe& p, const Ex* e) {
+    return e->nullable || std::ranges::any_of(p.sources, [&](const Source& s) {
+      return std::ranges::any_of(s.pairs, [&](const KeyPair& k) { return k.build->uses & e->uses && canBeNull(p, k.probe); }) || (s.inner && canBeNull(*s.inner, e)) || (s.view && canBeNull(*s.view, e));
+    });
   }
   /// Whether it is how many rows some groups have, or zero instead of null.
   bool isCount(const Ex* e) const {

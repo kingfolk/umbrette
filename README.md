@@ -7,8 +7,8 @@ small SSA expression IR, and the IR becomes AArch64 machine code in about a micr
 LLVM, no MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder only.
 
 Status: all 22 queries of TPC-H, on one or several cores, with four ways to lower a filter from the same
-plan and IR. Q1, Q3 and Q6 also exist as [plans that are data](#plans-that-are-data), which a program can put together
-while it runs.
+plan and IR. They exist as handwritten plans, which the tables below are about, and [in SQL](#sql), which becomes machine
+code in 4 to 43 microseconds.
 
 | Strategy | Lowering | Q6 | Q1 | Q3 |
 |---|---|---|---|---|
@@ -75,7 +75,10 @@ cmake -S . -B build && cmake --build build -j
 ctest --test-dir build          # unit and differential tests, no data needed
 scripts/gen_tpch.sh 1           # TPC-H SF1 into data/sf1
 build/umbrette run q6 data/sf1  # 123141078.2283
-scripts/check.sh q3 1           # all parameter sets of a query against DuckDB
+build/umbrette query data/sf1 "select count(*) from orders where o_totalprice > 400000"
+scripts/check.sh q3 1           # all parameter sets of a query against DuckDB, handwritten and in SQL
+scripts/check_random.py 0 100   # random queries over random tables against DuckDB
+scripts/bench_sql.py 1          # from SQL to code and to the result, all queries
 build/umbrette tpch data/sf1    # compile and execution times of all queries
 build/umbrette bench q1 data/sf1 # compile latency and execution time on one thread
 build/umbrette scaling q1 data/sf1 # execution time with 1, 2, 4, ... workers
@@ -91,6 +94,50 @@ To read the generated code:
 ```sh
 build/umbrette dump q6 1 > q6.s && clang -c -x assembler q6.s -o q6.o && otool -tv q6.o
 ```
+
+## SQL
+
+```sh
+build/umbrette create data/shop 'create table sales (day date not null, item varchar, price decimal(8, 2))' < sales.csv
+build/umbrette query data/shop "select item, sum(price) from sales where day >= date '1995-03-15' group by item"
+build/umbrette explain data/shop < query.sql   # the plan, and why it looks like this
+```
+
+A catalog holds tables whose schemas are data: a new one needs no C++ compiler. Numbers are stored in as few bytes as
+their range needs, strings with few different values as positions in a sorted dictionary, and a column that has
+nulls says so. A query binds only the columns that it reads and keeps them until it is done, also if somebody replaces the
+table.
+
+The text goes through four steps, all in one arena on the stack:
+
+| Step | Q6 | Q1 | Q3 | slowest | What it does |
+|---|---|---|---|---|---|
+| Parse | 0.8 us | 2.2 us | 1.5 us | 3.8 us | recursive descent to a syntax tree |
+| Bind | 0.8 us | 1.5 us | 2.7 us | 5.8 us | names and types; constants are folded, and every expression knows its range |
+| Plan | 0.7 us | 1.6 us | 2.0 us | 13.5 us | order of the joins, where to group and in what |
+| Compile | 1.6 us | 2.9 us | 4.5 us | 21.4 us | the plan as data to machine code, as below |
+
+- **Queries**: inner, left, semi and anti joins on equal keys, subqueries in `FROM`, `WHERE`, `IN` and `EXISTS`, also with
+  references to the query around them, `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `CASE`, `LIKE`,
+  `extract`, `substring` and the usual aggregates.
+- **Errors** name the line and the column. What is not supported is an error, too, and never a wrong result.
+- **Decimals are exact.** Their scale is part of the type, and a product has the sum of both. Sums have up to 128 bits.
+  Other results that do not fit 64 bits end the query. Division always gives a double, and dividing by zero null, where
+  DuckDB has an infinite number or nan.
+- **Joins** are ordered by a cost model with the number of different values of each column. A `GROUP BY` goes into the
+  entries of a hash table if the key of the join decides the group, as in the handwritten Q3.
+
+Two checks stand behind this. `scripts/check.sh` runs the 22 queries with all parameter sets. `scripts/check_random.py`
+makes tables with random types, scales, orders of columns and nulls, and random queries over them. Both compare the
+results of all strategies and of plans without the planner's choices, serial and parallel, with DuckDB.
+
+Q1, Q3 and Q6 are as fast as written by hand. Others are not yet: Q13, Q17, Q18, Q20 and Q21 take 7 to 23 times as long with
+eight workers, because the planner does not know all tricks of the handwritten plans. [The measurements](docs/measurements.md)
+have all numbers.
+
+What is not there: outer joins to both sides, joins without an equal key, set operations, window functions, two
+different `DISTINCT` aggregates in one query, the smallest or largest double, comparing strings of different dictionaries,
+and keys of more than 64 bits in a join or 256 in a group.
 
 ## Which strategy when
 
@@ -303,8 +350,10 @@ and for Q6 it is the same, byte for byte.
 Compiling takes 1.5 us for Q6, 2.3 for Q1 and 4.2 for Q3, which is 0.5 to 1 us more than for the handwritten plans. Putting
 the plan together adds 0.2 to 0.4 us.
 
-What is not there yet: conditions and arithmetic on results (`HAVING`), results without an aggregate, text, strings other
-than in a comparison with a constant, and group keys with more than 65,536 combinations.
+The SQL front end uses more of these plans than the three queries do: joins with several matches or none, nulls, groups in
+hash tables, rows that one pipeline leaves for the next one, and arithmetic with a sign. Where a join can pass on several
+matches, the generated code has an inner loop. Rows and groups of unknown number go into a row store, whose chunks grow:
+when one is full, the code calls the runtime, which it never does otherwise.
 
 ## The other queries
 
@@ -332,7 +381,7 @@ at SF10 the result is empty.) A handful of operators is enough for all of them:
 
 Generated code still never calls the runtime.
 
-What this does not do: `LIKE` with `_`, more than 4 GB of text in one column, and keys above 2^32. A dense table
+What this does not do: more than 4 GB of text in one column, and keys above 2^32. A dense table
 takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 
 ## Layout
@@ -346,6 +395,12 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/layout.*` | layouts computed for a query, and the state that one execution owns |
 | `src/umb/layout_scan.h` | the plan API for them |
 | `src/umb/type.*` | the types and the schema of TPC-H once more, as data |
+| `src/umb/catalog.*` | tables whose schemas are data, on disk and in memory, and the columns that a query has pinned |
+| `src/sql/parser.cpp`, `ast.h` | SQL text to syntax tree |
+| `src/sql/binder.cpp`, `bound.h`, `expressions.cpp` | names, types, constant folding and subqueries |
+| `src/sql/keys.cpp` | which columns decide the others |
+| `src/sql/planner.*` | join order, and a plan that is data |
+| `src/sql/sql.*`, `csv.*` | from text to code that runs; tables from CSV |
 | `src/umb/plan.*` | plans that are data, and their builder |
 | `src/umb/compiled_plan.*` | checks such a plan, turns it into pipelines and runs them |
 | `src/umb/result.*` | the output step: finds the rows of the result, sorts them and makes typed batches |
@@ -356,6 +411,8 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/like.*` | `LIKE` patterns |
 | `src/umb/hash_table.*` | hash table for joins and groups: chained entries, Bloom tags in the directory |
 | `src/umb/dense_table.*` | table with an entry for every key up to the largest one |
+| `src/umb/row_store.*` | rows and groups whose number is not known before |
+| `src/umb/emitter_a64.h` | encodes the usual instructions directly, because that is faster than asking AsmJit |
 | `src/umb/memory.*` | keeps the memory of tables for the next query |
 | `src/umb/run.cpp` | feeds morsels or selection vectors to generated code, one frame per worker |
 | `src/umb/worker_pool.*` | threads that share the work of a loop |

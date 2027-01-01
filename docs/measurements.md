@@ -2,6 +2,71 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M3 and M5, 2027-01-01
+
+Queries in SQL over a catalog. The machine is the same as for M0. `scripts/bench_sql.py 1` prints the first table.
+
+### From SQL to code to result, SF1
+
+P50 of 2,000 compilations in us, with a warm compiler and the same text each time, so the branches are predicted well. The
+steps end when the code is published. Nothing is reused. "Plan" has both logical and physical planning. Then the median of 11
+runs in ms, without the time to compile, next to the handwritten plan. Both use strategy C.
+
+| Query | Parse | Bind | Plan | Compile | SQL to code, P50 | P99 | SQL, 1 worker (ms) | Handwritten | SQL, all workers (ms) | Handwritten |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 2.2 | 1.5 | 1.6 | 2.9 | 8.3 | 8.9 | 17.77 | 17.74 | 3.56 | 3.59 |
+| Q2 | 2.6 | 5.6 | 13.5 | 21.4 | 43.0 | 47.3 | 5.13 | 1.26 | 2.27 | 0.41 |
+| Q3 | 1.5 | 2.7 | 2.0 | 4.5 | 10.8 | 11.5 | 9.55 | 9.73 | 2.70 | 2.65 |
+| Q4 | 1.1 | 1.3 | 0.8 | 3.5 | 6.7 | 8.5 | 23.00 | 20.51 | 4.37 | 3.89 |
+| Q5 | 1.7 | 3.4 | 4.5 | 8.6 | 18.2 | 20.0 | 25.84 | 7.44 | 6.25 | 1.83 |
+| Q6 | 0.8 | 0.8 | 0.7 | 1.6 | 3.8 | 4.0 | 1.32 | 1.21 | 0.72 | 0.70 |
+| Q7 | 2.7 | 4.9 | 5.2 | 11.6 | 24.4 | 27.1 | 9.13 | 6.21 | 2.74 | 1.82 |
+| Q8 | 2.8 | 4.6 | 10.0 | 16.8 | 34.3 | 37.4 | 9.06 | 8.95 | 2.64 | 2.23 |
+| Q9 | 2.2 | 4.5 | 5.2 | 11.7 | 23.6 | 25.9 | 29.64 | 14.78 | 9.78 | 4.24 |
+| Q10 | 2.0 | 5.8 | 3.7 | 6.9 | 18.3 | 20.8 | 7.94 | 5.83 | 3.42 | 1.89 |
+| Q11 | 1.8 | 2.4 | 2.8 | 8.6 | 15.7 | 18.4 | 2.75 | 1.00 | 0.98 | 0.33 |
+| Q12 | 2.0 | 2.1 | 2.0 | 4.3 | 10.4 | 11.5 | 6.38 | 4.56 | 1.62 | 1.30 |
+| Q13 | 1.3 | 1.2 | 0.9 | 4.3 | 7.7 | 10.0 | 109.07 | 21.34 | 26.92 | 4.09 |
+| Q14 | 1.2 | 2.3 | 2.2 | 5.8 | 11.6 | 13.0 | 3.14 | 1.68 | 1.18 | 0.66 |
+| Q15 | 1.8 | 1.5 | 1.8 | 5.6 | 10.7 | 15.0 | 1.83 | 1.37 | 1.38 | 1.04 |
+| Q16 | 2.0 | 3.7 | 2.0 | 7.7 | 15.4 | 17.3 | 11.34 | 4.70 | 4.83 | 1.69 |
+| Q17 | 1.1 | 1.4 | 1.7 | 7.5 | 11.7 | 15.5 | 74.82 | 9.89 | 45.64 | 1.95 |
+| Q18 | 1.8 | 3.7 | 2.5 | 6.8 | 14.8 | 18.2 | 69.71 | 15.66 | 25.40 | 3.33 |
+| Q19 | 3.8 | 5.7 | 4.8 | 7.8 | 22.1 | 24.0 | 2.33 | 1.70 | 0.91 | 0.74 |
+| Q20 | 1.9 | 2.5 | 2.3 | 9.2 | 15.9 | 18.6 | 40.36 | 4.73 | 14.74 | 1.33 |
+| Q21 | 2.6 | 3.3 | 3.2 | 12.7 | 21.8 | 24.2 | 270.77 | 22.18 | 88.14 | 5.38 |
+| Q22 | 3.2 | 3.1 | 1.1 | 4.7 | 12.1 | 14.6 | 14.44 | 2.97 | 6.65 | 0.90 |
+
+- The target is a P50 below 100 us for Q6, Q1, Q3, Q13 and Q8. All 22 queries stay below 50 us. Binding Q1, Q3 and Q6 takes less
+  than a fifth of its budget of 15 us.
+- Q1, Q3 and Q6 become the plans that somebody would write by hand. The large gaps are Q13, Q17, Q18, Q20 and Q21: their
+  subqueries group a whole table, of which the handwritten plans need only a small part. They are left for M6.
+- Q7, Q8 and Q9 took about 14 us longer to compile before the table from days to years was filled a year at a time.
+
+### What M3 cost what was there before
+
+Against the commit that ended M2, both versions taking turns.
+
+- **Generated code.** 112 dumps, those of 28 handwritten, layout and data plans with four strategies, are the same byte for byte.
+- **Compilation.** P50 of Q6, Q1 and Q3 as data: 1.62, 2.58 and 4.38 us, next to 1.58, 2.58 and 4.42 before, on this day.
+  M2 measured 1.50 us for Q6, which is just the target, on a quieter machine. On this day neither version meets it.
+- **Execution.** With one and eight workers, the medians of all queries at SF1 and of Q3, Q9, Q13, Q18, Q20, and the three
+  plans that are data at SF10 are at most 4% slower. Q20 was 6% slower, because patterns may be of any length now. Comparing
+  prefixes eight characters at a time made it up to 10% faster than before.
+
+### Correctness
+
+- All 22 queries in SQL match DuckDB 2.0.1 with all 772 parameter sets at SF0.01, also where nearly all prices are zero, and
+  with the first set at SF1 and SF10. Each one ran with four strategies, without the join order search, without groups in
+  join entries and without arrays of groups, each with one and eight workers.
+- 96,000 random queries over random tables (`scripts/check_random.py`, seeds 0 to 400, 2000 to 2600 and 3000 to 3600 with
+  60 queries each) match, and 3,300 more with sanitizers. In 12 cases
+  DuckDB lost a `LIMIT` or got a `HAVING` wrong, and agreed once its optimizer was off. The script counts these apart. They
+  found a crash after grouping by constants only, indexes out of range behind a filter that is never true, and wrong
+  nulls for `NOT IN`.
+- At SF10, Q9 first gave up with "too much memory", because the limit counted addresses that were reserved and not
+  memory that was used.
+
 ## M2, 2026-12-31
 
 The same machine as for M0. "Handwritten" is the plan in C++ and "data" the one that is built as `plan::Plan`, such as

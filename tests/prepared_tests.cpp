@@ -311,7 +311,8 @@ void testReuse() {
   check(outcomeOf({}).first == Outcome::Hit && outcomeOf({.constants = &ten}) == std::pair(Outcome::Hit, Lines{"10"}) && outcomeOf({.constants = &twelve}) == std::pair(Outcome::Hit, Lines{"12"}), "and finds it again");
   check(outcomeOf({.constants = &other}).first == Outcome::Miss && outcomeOf({.constants = &texted}).first == Outcome::Miss, "a string is not a number");
   check(outcomeOf({.expected = &ten}).first == Outcome::Hit, "what is expected makes no difference");
-  check(outcomeOf({.strategy = Strategy::ShortCircuit}).first == Outcome::Miss && outcomeOf({.planner = {.workers = 3}}).first == Outcome::Miss, "other options");
+  const unsigned more = sql::PlannerOptions().workers + 1;
+  check(outcomeOf({.strategy = Strategy::ShortCircuit}).first == Outcome::Miss && outcomeOf({.planner = {.workers = more}}).first == Outcome::Miss, "other options");
   const QueryCache::Statistics s = cache.statistics();
   check(s.queries == 7 && s.codeBytes > 0 && s.evictions == 0, std::format("{} queries with {} bytes", s.queries, s.codeBytes));
   cache.clear();

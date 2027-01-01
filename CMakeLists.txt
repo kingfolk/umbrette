@@ -33,6 +33,7 @@ add_library(umb STATIC
   src/umb/memory.cpp
   src/umb/plan.cpp
   src/umb/result.cpp
+  src/umb/row_store.cpp
   src/umb/run.cpp
   src/umb/table.cpp
   src/umb/type.cpp

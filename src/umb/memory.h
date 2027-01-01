@@ -16,5 +16,7 @@ Memory takeMemory(size_t bytes);
 void giveMemory(void* data, size_t bytes) noexcept;
 /// How many bytes were taken and not given back yet.
 size_t memoryInUse();
+/// How many bytes intermediate results may take before a query gives up: most of what the machine has.
+size_t memoryLimit();
 
 } // namespace umb

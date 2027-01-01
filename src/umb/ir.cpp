@@ -11,6 +11,12 @@
 namespace umb::ir {
 
 namespace {
+/// Generated code reads it like any other entry.
+struct alignas(kCacheLine) NoEntry {
+  uint64_t next = kNoLink;
+  std::array<std::byte, kNoEntryBytes - sizeof(uint64_t)> rest{};
+};
+constinit const NoEntry noEntry;
 constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
 constexpr bool productFits(uint64_t a, uint64_t b) {
   uint64_t r;
@@ -21,6 +27,8 @@ uint16_t fieldOffset(uint32_t offset) {
   return static_cast<uint16_t>(offset);
 }
 } // namespace
+
+const std::byte* const kNoEntry = reinterpret_cast<const std::byte*>(&noEntry);
 
 Range sumOf(Range x, Range y) {
   if (x.hi > kMax - y.hi) throw CompileError("sum may exceed 64 bits");
@@ -113,6 +121,43 @@ ValueId Function::mul(ValueId a, ValueId b) {
   return append({.op = Op::Mul, .a = a.index, .b = b.index}, r);
 }
 
+ValueId Function::wrap(Op op, ValueId a, ValueId b, Range range) { return append({.op = op, .a = a.index, .b = b.index}, range); }
+
+ValueId Function::checked(Op op, ValueId a, ValueId b) { return append({.op = op, .a = a.index, .b = b.index}, {0, kMax}); }
+
+ValueId Function::narrow(ValueId low, ValueId high) { return append({.op = Op::Narrow, .a = low.index, .b = high.index}, {0, kMax}); }
+
+ValueId Function::floating(FloatOp op, ValueId a, ValueId b) {
+  return append({.op = Op::Float, .bytes = static_cast<uint8_t>(op), .a = a.index, .b = b.index}, {0, op >= FloatOp::Less ? 1 : kMax});
+}
+
+ValueId Function::param(uint32_t stateOffset, Range range) {
+  if (range.isPoint()) return constant(range.lo);
+  for (uint32_t i = 0; i < insts_.size(); ++i)
+    if (insts_[i].op == Op::Param && insts_[i].b == stateOffset) return {i};
+  return append({.op = Op::Param, .b = stateOffset}, range);
+}
+
+ValueId Function::bit(ValueId predicate) {
+  if (range(predicate).isPoint()) return predicate;
+  const Inst& p = (*this)[predicate];
+  if (p.op != Op::InRange && p.op != Op::Compare) return predicate;
+  if (p.op == Op::InRange && interval(p) == Range{1, 1} && range({p.a}) == Range{0, 1}) return {p.a}; // it is one already
+  return append({.op = Op::Bit, .a = predicate.index}, {0, 1});
+}
+
+ValueId Function::both(ValueId a, ValueId b) {
+  if (range(a).isPoint()) std::swap(a, b);
+  if (range(b).isPoint()) return range(b).lo ? a : b;
+  return a == b ? a : append({.op = Op::And, .a = a.index, .b = b.index}, {0, 1});
+}
+
+ValueId Function::either(ValueId a, ValueId b) {
+  if (range(a).isPoint()) std::swap(a, b);
+  if (range(b).isPoint()) return range(b).lo ? b : a;
+  return a == b ? a : append({.op = Op::Or, .a = a.index, .b = b.index}, {0, 1});
+}
+
 ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
   const Range r = range(v);
   if (r.hi - r.lo >= table.size()) throw CompileError("value may lie outside the map");
@@ -125,19 +170,20 @@ ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
   return append({.op = Op::Map, .a = v.index, .b = position}, {lo, hi});
 }
 
-ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count) {
+ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count, uint64_t first) {
   const Range r = range(index);
-  if (r.hi - r.lo >= count) throw CompileError("index may lie outside the array");
+  first = std::min(first, r.lo);
+  if (r.hi - first >= count) throw CompileError("index may lie outside the array");
   auto array = std::ranges::find(arrays_, stateOffset, &Array::stateOffset);
   if (array == arrays_.end()) {
     const uint64_t alignment = std::min<uint64_t>(stride & -stride, kCacheLine); // what the C++ type can have at most
     const uint64_t begin = (arrayBytes_ + alignment - 1) / alignment * alignment;
-    if (count > (INT32_MAX - kHeadBytes - begin) / stride) throw CompileError("arrays of the pipeline are too large");
+    if (count > (INT32_MAX - maxHeadBytes_ - begin) / stride) throw CompileError("arrays of the pipeline are too large");
     arrayBytes_ = static_cast<uint32_t>(begin + count * stride);
-    array = arrays_.insert(array, {stateOffset, static_cast<uint32_t>(kHeadBytes + begin), static_cast<uint32_t>(count)});
+    array = arrays_.insert(array, {stateOffset, static_cast<uint32_t>(maxHeadBytes_ + begin), static_cast<uint32_t>(count)});
   }
   // The bias goes into the base address, so no instruction has to subtract it.
-  const __int128 base = static_cast<__int128>(array->frameOffset) - static_cast<__int128>(r.lo) * stride;
+  const __int128 base = static_cast<__int128>(array->frameOffset) - static_cast<__int128>(first) * stride;
   if (base < INT32_MIN) throw CompileError("array base is too far from the frame");
   return append({.op = Op::Element, .offset = fieldOffset(stride), .a = index.index,
                  .b = static_cast<uint32_t>(static_cast<int32_t>(base))}, {0, kMax});
@@ -168,35 +214,43 @@ void Function::filter(std::span<const ValueId> predicates) {
     append({.op = Op::Filter, .a = first, .b = n}, {0, 0});
 }
 
-void Function::like(uint32_t column, const LikePattern& pattern, bool wanted) {
-  if (text_) throw CompileError("a pipeline can filter one text column");
+void Function::filter(const TextFilter& text) {
   if (unreachable_) return;
   if (std::ranges::any_of(insts_, [](const Inst& i) { return i.op > Op::Filter; }))
     throw CompileError("a text filter has to come first");
-  text_ = {column, wanted, pattern};
+  texts_.push_back(text);
+  filtersText_ = true;
+}
+
+ValueId Function::derive(TextFilter text, uint32_t into) {
+  text.into = into;
+  texts_.push_back(text);
+  return append({.op = Op::Load, .bytes = 1, .a = into}, {0, 1});
 }
 
 uint32_t Function::allocate(uint32_t bytes) {
-  if (bytes > kHeadBytes - headBytes_) throw CompileError("pipeline uses too many tables and sums");
+  if (bytes > maxHeadBytes_ - headBytes_) throw CompileError("pipeline uses too many tables and sums");
   return std::exchange(headBytes_, headBytes_ + bytes);
 }
 
 uint32_t Function::addTable(Table table) {
   for (const Table& t : tables_) {
     if (t.stateOffset != table.stateOffset) continue;
-    if (!t.dense && (t.entryBytes || table.entryBytes)) throw CompileError("a pipeline that fills a hash table cannot use it again");
+    if (t.rows || (!t.dense && (t.entryBytes || table.entryBytes))) throw CompileError("a pipeline that fills a hash table cannot use it again");
     return t.frameOffset;
   }
-  table.frameOffset = allocate(table.dense ? sizeof(DenseAccess) : sizeof(HashTableAccess));
+  table.frameOffset = allocate(table.dense ? sizeof(DenseAccess) : table.rows ? sizeof(RowAccess) : sizeof(HashTableAccess));
   tables_.push_back(table);
   return table.frameOffset;
 }
 
-ValueId Function::lookup(uint32_t tableOffset, uint32_t entryBytes, ValueId key, uint8_t keyBytes) {
+ValueId Function::lookup(uint32_t tableOffset, uint32_t entryBytes, ValueId key, uint8_t keyBytes, int match, uint64_t tableRows) {
+  if (match & kOptional && entryBytes > kNoEntryBytes) throw CompileError("the entries are too large for an outer join");
   if (keyBytes == 4 && range(key).hi > UINT32_MAX) throw CompileError("the keys of this table have 32 bits");
   const uint32_t access = addTable({.stateOffset = tableOffset});
   if (unreachable_) return constant(0); // whatever uses it is dropped as well
-  return append({.op = Op::Lookup, .bytes = keyBytes, .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
+  if (match & kEach && __builtin_mul_overflow(rowBound_, std::max<uint64_t>(tableRows, 1), &rowBound_)) rowBound_ = kMax;
+  return append({.op = Op::Lookup, .bytes = static_cast<uint8_t>(keyBytes | match), .offset = fieldOffset(entryBytes), .a = key.index, .b = access}, {0, kMax});
 }
 
 ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own) {
@@ -209,6 +263,28 @@ ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyB
   const uint32_t access = addTable({.stateOffset = tableOffset, .entryBytes = entryBytes, .merged = merged});
   if (unreachable_) return constant(0);
   return append({.op = Op::Insert, .bytes = keyBytes, .offset = fieldOffset(entryBytes), .b = access}, {0, kMax});
+}
+
+ValueId Function::newRow(uint32_t storeOffset, uint32_t rowBytes) {
+  const uint32_t access = addTable({.stateOffset = storeOffset, .entryBytes = rowBytes, .rows = true});
+  if (unreachable_) return constant(0);
+  return append({.op = Op::Append, .offset = fieldOffset(rowBytes), .b = access}, {0, kMax});
+}
+
+ValueId Function::upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<const ValueId> keys) {
+  const uint32_t access = addTable({.stateOffset = storeOffset, .entryBytes = rowBytes, .rows = true, .keys = static_cast<uint8_t>(keys.size())});
+  if (keys.empty() || keys.size() > 4) throw CompileError("a group needs one to four keys");
+  if (unreachable_) return constant(0);
+  const auto first = static_cast<uint32_t>(operands_.size());
+  operands_.insert(operands_.end(), keys.begin(), keys.end());
+  return append({.op = Op::Upsert, .bytes = static_cast<uint8_t>(keys.size()), .offset = fieldOffset(rowBytes), .a = first, .b = access}, {0, kMax});
+}
+
+void Function::init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
+  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
+  if (unreachable_) return;
+  if (insts_.back().op != Op::Init && address.index != insts_.size() - 1) throw CompileError("new groups have to be set at once");
+  append({.op = Op::Init, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
 }
 
 bool Function::sameTable(uint32_t address, uint32_t other) const {
@@ -224,11 +300,11 @@ ValueId Function::field(ValueId address, uint32_t offset, uint8_t bytes, Range r
   return append({.op = Op::Field, .bytes = bytes, .offset = fieldOffset(offset), .a = address.index}, range);
 }
 
-uint32_t Function::merge(uint32_t stateOffset, const Aggregation& kind) {
+uint32_t Function::merge(uint32_t stateOffset, const Aggregation& kind, uint32_t bytes) {
   for (const Merge& m : merges_)
     if (!m.cells.stride && stateOffset - m.stateOffset < m.cells.bytes) return m.frameOffset + (stateOffset - m.stateOffset);
-  const uint32_t frameOffset = allocate(sizeof(uint64_t));
-  merge({frameOffset, stateOffset, {sizeof(uint64_t), 0, 1}, &kind});
+  const uint32_t frameOffset = allocate(bytes);
+  merge({frameOffset, stateOffset, {bytes, 0, 1}, &kind});
   return frameOffset;
 }
 
@@ -258,7 +334,7 @@ void Function::accumulate(Inst inst, const Aggregation& kind) {
   if (inst.b != kFrame) {
     const Inst& address = insts_[inst.b];
     if (address.op == Op::Lookup || address.op == Op::At) {
-      const uint32_t bytes = inst.bytes ? inst.bytes : sizeof(uint64_t);
+      const uint32_t bytes = inst.op >= Op::Min ? inst.bytes : sizeof(uint64_t);
       if (inst.offset % bytes || address.offset % bytes) throw CompileError("an atomic update needs an aligned field");
     }
     for (const Inst& i : insts_)
@@ -271,9 +347,14 @@ void Function::accumulate(Inst inst, const Aggregation& kind) {
   if (isOwnSum(inst)) {
     const Table& table = *std::ranges::find(tables_, address.b, &Table::frameOffset);
     ownSums_.push_back({table.stateOffset, address.offset, inst.offset, static_cast<uint8_t>(inst.op == Op::Count ? 1 : 8)});
+  } else if (address.op == Op::Upsert) {
+    const uint32_t bytes = inst.op == Op::SumWide ? 2 * sizeof(uint64_t) : sizeof(uint64_t);
+    if (!rowMerges_.empty() && rowMerges_.back().kind == &kind && rowMerges_.back().offset + rowMerges_.back().bytes == inst.offset) rowMerges_.back().bytes += bytes;
+    else rowMerges_.push_back({inst.offset, bytes, &kind});
   } else if (address.op == Op::Element) {
     const Array& array = *std::ranges::find(arrays_, targetOf(inst), &Array::frameOffset);
-    merge({array.frameOffset + inst.offset, array.stateOffset + inst.offset, {sizeof(uint64_t), address.offset, array.count}, &kind});
+    const uint32_t bytes = inst.op == Op::SumWide ? 2 * sizeof(uint64_t) : sizeof(uint64_t);
+    merge({array.frameOffset + inst.offset, array.stateOffset + inst.offset, {bytes, address.offset, array.count}, &kind});
   }
 }
 
@@ -295,31 +376,54 @@ void Function::count(ValueId target, uint32_t offset, const Aggregation& kind) {
   accumulate({.op = Op::Count, .offset = fieldOffset(offset), .b = target.index}, kind);
 }
 
+void Function::sumWrapping(ValueId target, uint32_t offset, ValueId v) {
+  if (unreachable_) return;
+  if (target.index == kFrame) offset = merge(offset, kWrappingAddition);
+  accumulate({.op = Op::Sum, .bytes = 1, .offset = fieldOffset(offset), .a = v.index, .b = target.index}, kWrappingAddition);
+}
+
+void Function::sumFloat(ValueId target, uint32_t offset, ValueId v) {
+  if (unreachable_) return;
+  if (target.index == kFrame) offset = merge(offset, kFloatAddition);
+  else if (const Op from = insts_[target.index].op; from == Op::At || from == Op::Lookup) throw CompileError("workers cannot share sums of doubles");
+  accumulate({.op = Op::SumFloat, .offset = fieldOffset(offset), .a = v.index, .b = target.index}, kFloatAddition);
+}
+
+void Function::sumWide(ValueId target, uint32_t offset, ValueId v) {
+  if (unreachable_) return;
+  if (target.index == kFrame) offset = merge(offset, kWideAddition, 2 * sizeof(uint64_t));
+  else if (insts_[target.index].op == Op::At) throw CompileError("dense tables have no sums of 128 bits");
+  accumulate({.op = Op::SumWide, .offset = fieldOffset(offset), .a = v.index, .b = target.index}, kWideAddition);
+}
+
 void Function::extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
   if (unreachable_) return;
-  if (const Op from = (*this)[address].op; from != Op::Lookup && from != Op::At)
-    throw CompileError("minimum and maximum need an entry that exists already");
   if (bytes < 4 || (bytes == 4 && range(v).hi > UINT32_MAX)) throw CompileError("value may not fit the field");
-  accumulate({.op = op, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, kAddition);
+  const Op from = address.index == kFrame ? Op::Element : insts_[address.index].op;
+  if (from != Op::Lookup && from != Op::At && (op != Op::Max || bytes != 8)) throw CompileError("here only a maximum of 64 bits can be merged");
+  if (address.index == kFrame) offset = merge(offset, kMaximum);
+  accumulate({.op = op, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, kMaximum);
 }
 
 uint32_t Function::targetOf(const Inst& i) const {
   if (i.b == kFrame) return kFrame;
   const Inst& address = insts_[i.b];
   if (address.op != Op::Element) return address.b;
-  // `element` has moved the base by the smallest index. Two ways to index the same array can differ in that.
-  return static_cast<uint32_t>(static_cast<int32_t>(address.b) + static_cast<int64_t>(range({address.a}).lo) * address.offset);
+  // `element` has moved the base by the first index. Two ways to index the same array can differ in that.
+  const int64_t smallest = static_cast<int32_t>(address.b) + static_cast<int64_t>(range({address.a}).lo) * address.offset;
+  for (const Array& array : arrays_)
+    if (smallest >= array.frameOffset && smallest < array.frameOffset + int64_t{array.count} * address.offset) return array.frameOffset;
+  std::unreachable();
 }
 
 void Function::boundSums(const SumBounds& earlier) {
   using Bound = unsigned __int128; // wide enough for more terms than a pipeline can have, each at most 2^64
   const auto product = [](uint64_t a, uint64_t b) { return std::min(Bound{a} * b, Bound{kMax} + 1); };
-  // The most by which all rows together raise the field. A row changes one entry of a table: keys are unique where
-  // entries are looked up. If a join ever passes on several matches, their number has to go in here.
+  // The most by which all rows together raise the field. The bound counts every match of a join.
   const auto raises = [&](const Inst& i) -> Bound {
     switch (i.op) {
-    case Op::Sum: return product(range({i.a}).hi, maxRows_);
-    case Op::Count: return maxRows_;
+    case Op::Sum: return i.bytes ? 0 : product(range({i.a}).hi, rowBound_);
+    case Op::Count: return rowBound_;
     case Op::Store:
     case Op::Max: // These replace the value, if need be a smaller one. But merging adds up what new entries hold.
       if (i.bytes < 8) return 0;
@@ -369,15 +473,18 @@ void Function::countUses() {
     case Op::Filter:
       for (ValueId v : operands(i)) ++insts_[v.index].uses;
       break;
+    case Op::Upsert:
+      for (ValueId v : keysOf(i)) ++insts_[v.index].uses;
+      break;
     case Op::Lookup:
     case Op::At: ++insts_[i.a].uses; break;
+    case Op::Store:
+    case Op::Init:
     case Op::Min:
     case Op::Max:
-    case Op::Store:
-      ++insts_[i.a].uses;
-      ++insts_[i.b].uses;
-      break;
     case Op::Sum:
+    case Op::SumWide:
+    case Op::SumFloat:
       ++insts_[i.a].uses;
       [[fallthrough]];
     case Op::Count:
@@ -391,12 +498,20 @@ void Function::countUses() {
     case Op::Add:
     case Op::Sub:
     case Op::Mul:
+    case Op::AddChecked:
+    case Op::SubChecked:
+    case Op::MulChecked:
+    case Op::Narrow:
+    case Op::Float:
+    case Op::And:
+    case Op::Or:
       if (i.uses) {
         ++insts_[i.a].uses;
         ++insts_[i.b].uses;
       }
       break;
     case Op::Map:
+    case Op::Bit:
     case Op::Field:
     case Op::Element:
       if (i.uses) ++insts_[i.a].uses;
@@ -405,6 +520,8 @@ void Function::countUses() {
     case Op::Load:
     case Op::Byte:
     case Op::RowId:
+    case Op::Param:
+    case Op::Append:
     case Op::Insert: break;
     }
   }
@@ -412,7 +529,7 @@ void Function::countUses() {
 
 std::string Function::dump() const {
   std::string out;
-  if (text_) out += std::format("{} col{} for text\n", text_->wanted ? "like" : "not like", text_->column);
+  for (const TextFilter& t : texts_) out += std::format("{} col{} for text\n", t.wanted ? "like" : "not like", t.column);
   const auto target = [](const Inst& i) {
     return i.b == kFrame ? std::format("[frame+{}]", unsigned{i.offset}) : std::format("[%{}+{}]", i.b, unsigned{i.offset});
   };
@@ -422,8 +539,8 @@ std::string Function::dump() const {
     switch (i.op) {
     case Op::Const: out += std::format("%{} = const {}", n, r.lo); break;
     case Op::Load:
-      out += std::format("%{} = load.u{} col{}", n, i.bytes * 8, i.a);
-      out += i.bytes == 8 ? std::format("+{}", unsigned{i.offset}) : std::format("  ; [{}, {}]", r.lo, r.hi);
+      out += std::format("%{} = load.u{} col{}", n, i.bytes == 16 ? 64 : i.bytes * 8, i.a);
+      out += i.bytes == 16 ? std::format("+{}", unsigned{i.offset}) : std::format("  ; [{}, {}]", r.lo, r.hi);
       break;
     case Op::Byte: out += std::format("%{} = byte {} of col{}", n, unsigned{i.offset}, i.a); break;
     case Op::RowId: out += std::format("%{} = row", n); break;
@@ -438,6 +555,26 @@ std::string Function::dump() const {
     case Op::Sub: out += std::format("%{} = sub %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
     case Op::Element: out += std::format("%{} = frame{:+} + %{} * {}", n, static_cast<int32_t>(i.b), i.a, unsigned{i.offset}); break;
     case Op::Mul: out += std::format("%{} = mul %{}, %{}  ; [{}, {}]", n, i.a, i.b, r.lo, r.hi); break;
+    case Op::AddChecked: out += std::format("%{} = add.checked %{}, %{}", n, i.a, i.b); break;
+    case Op::SubChecked: out += std::format("%{} = sub.checked %{}, %{}", n, i.a, i.b); break;
+    case Op::MulChecked: out += std::format("%{} = mul.checked %{}, %{}", n, i.a, i.b); break;
+    case Op::Narrow: out += std::format("%{} = narrow %{}, %{}", n, i.a, i.b); break;
+    case Op::Float: {
+      constexpr const char* kNames[]{"add", "sub", "mul", "div", "from", "less", "less.equal", "equal"}; // by FloatOp
+      out += std::format("%{} = float.{} %{}, %{}", n, kNames[i.bytes], i.a, i.b);
+      break;
+    }
+    case Op::Param: out += std::format("%{} = param [state + {}]  ; [{}, {}]", n, i.b, r.lo, r.hi); break;
+    case Op::Append: out += std::format("%{} = append rows{}", n, i.b); break;
+    case Op::Upsert:
+      out += std::format("%{} = upsert rows{}", n, i.b);
+      for (ValueId k : keysOf(i)) out += std::format(", %{}", k.index);
+      break;
+    case Op::Init: out += std::format("init.u{} [%{} + {}], %{}", i.bytes * 8, i.b, i.offset, i.a); break;
+    case Op::SumFloat: out += std::format("sum.float {}, %{}", target(i), i.a); break;
+    case Op::Bit: out += std::format("%{} = bit %{}", n, i.a); break;
+    case Op::And: out += std::format("%{} = and %{}, %{}", n, i.a, i.b); break;
+    case Op::Or: out += std::format("%{} = or %{}, %{}", n, i.a, i.b); break;
     case Op::Filter:
       out += "filter";
       for (ValueId v : operands(i)) out += std::format(" %{}", v.index);
@@ -450,6 +587,7 @@ std::string Function::dump() const {
     case Op::Insert: out += std::format("%{} = insert [frame+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
     case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Sum: out += std::format("sum{} {}, %{}", i.checked ? ".checked" : "", target(i), i.a); break;
+    case Op::SumWide: out += std::format("sum.wide {}, %{}", target(i), i.a); break;
     case Op::Count: out += std::format("count{} {}", i.checked ? ".checked" : "", target(i)); break;
     case Op::Min: out += std::format("min.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Max: out += std::format("max.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;

@@ -27,7 +27,7 @@ inline bool HashTableBase::link(EntryHeader& entry) noexcept {
   uint64_t& slot = access.directory[hash >> access.shift];
   const uint64_t old = slot;
   const uint16_t tag = tagOf(hash);
-  if (!(tag & ~old)) { // else the key is new
+  if (!(tag & ~old) && !keepsAll) { // else the key is new
     for (auto* e = reinterpret_cast<EntryHeader*>(old >> 16); e; e = reinterpret_cast<EntryHeader*>(e->next)) {
       if (keyOf(*e) != key) continue;
       if (!merge) return false;

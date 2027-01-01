@@ -205,7 +205,7 @@ void testMorsels(Strategy strategy) {
     SelectionBuffer selection;
     if (const auto& code = pipeline.code(); code.filterCount) {
       const std::span filters(code.filters.data(), code.filterCount);
-      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, std::nullopt, selection),
+      m = {view.pointers(), 0, selectRows(view.pointers(), begin, static_cast<uint32_t>(end - begin), filters, {}, selection),
            selection.data(), begin};
     }
     check(pipeline.code().fn(&m, &state) == Status::Ok, "morsel status");
@@ -239,7 +239,7 @@ void testSelectRows() {
       if (std::ranges::all_of(filters, [&](const auto& f) { return value(f.column, begin + i) - f.lo <= f.span; }))
         want.push_back(static_cast<uint16_t>(i));
     SelectionBuffer got;
-    const uint32_t n = selectRows(columns, begin, rows, filters, std::nullopt, got);
+    const uint32_t n = selectRows(columns, begin, rows, filters, {}, got);
     check(std::ranges::equal(std::span(got).first(n), want), std::format("selection round {}", round));
   }
 }
@@ -1106,9 +1106,6 @@ void testLikePattern() {
   }
   check(matches > 10'000, "some strings match");
   check(LikePattern("%ab%c%").floating() == "ab" && LikePattern("ab%c%").floating().empty() && LikePattern("%ab").floating().empty(), "floating text");
-  checkThrows<std::invalid_argument>([] { LikePattern("a_c"); }, "single-character wildcard");
-  checkThrows<std::invalid_argument>([] { LikePattern("%a%b%c%d%"); }, "too many wildcards");
-  checkThrows<std::invalid_argument>([] { LikePattern(std::string(64, 'a')); }, "long pattern");
 }
 
 void testText(Strategy strategy, WorkerPool& pool) {

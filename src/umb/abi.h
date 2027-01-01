@@ -4,7 +4,7 @@
 
 namespace umb {
 
-enum class Status : uint32_t { Ok = 0, Overflow = 1 };
+enum class Status : uint32_t { Ok = 0, Overflow = 1, Full = 2 }; // Full: there is no room for more rows
 
 /// One unit of work. New inputs are added as fields, so the function signature never changes.
 struct Morsel {
@@ -13,6 +13,7 @@ struct Morsel {
   const uint16_t* selection = {}; // rows to process, relative to `base`
   uint64_t base = 0;
   void* const* own = {}; // the worker's array for each of the pipeline's OwnSums
+  const std::byte* state = {}; // of the query, for what is the same for all rows
 };
 
 /// Takes in the morsel's rows. `frame` belongs to the worker: it holds the accesses to tables and the worker's

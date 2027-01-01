@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <new>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 
 namespace umb {
 
@@ -13,6 +16,7 @@ struct Block {
   void* data;
   size_t bytes;
 };
+constexpr size_t kSmall = 1 << 16; // such blocks come from the heap
 std::mutex mutex;
 std::array<Block, 16> kept; // the oldest first
 size_t count = 0, inUse = 0;
@@ -25,6 +29,13 @@ void* remove(size_t i) {
 } // namespace
 
 Memory takeMemory(size_t bytes) {
+  if (bytes < kSmall) {
+    void* const p = std::malloc(bytes);
+    if (!p) throw std::bad_alloc();
+    const std::lock_guard lock(mutex);
+    inUse += bytes;
+    return {static_cast<std::byte*>(p), false};
+  }
   {
     const std::lock_guard lock(mutex);
     inUse += bytes;
@@ -41,13 +52,25 @@ Memory takeMemory(size_t bytes) {
 }
 
 void giveMemory(void* data, size_t bytes) noexcept {
+  if (bytes < kSmall) std::free(data);
   const std::lock_guard lock(mutex);
   inUse -= bytes;
+  if (bytes < kSmall) return;
   if (count == kept.size()) {
     const size_t oldest = kept[0].bytes;
     ::munmap(remove(0), oldest);
   }
   kept[count++] = {data, bytes};
+}
+
+size_t memoryLimit() {
+  static const size_t limit = [] {
+    uint64_t installed = 0;
+    size_t size = sizeof installed;
+    if (::sysctlbyname("hw.memsize", &installed, &size, nullptr, 0) != 0) installed = uint64_t{8} << 30;
+    return static_cast<size_t>(installed / 4 * 3);
+  }();
+  return limit;
 }
 
 size_t memoryInUse() {

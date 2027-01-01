@@ -3,18 +3,23 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
+#include "umb/row_store.h"
 #include "umb/type.h"
 #include "umb/worker_pool.h"
 
 namespace umb {
 
-/// Some rows of a result, column by column. Every value has 64 bits: the raw value of its logical type or a double.
+/// Some rows of a result, column by column. A value has 64 bits: a number with a sign, such as the raw value of a
+/// decimal, or a double.
 class Batch {
 public:
   Batch(size_t columns, uint64_t rows) : rows_(rows), values_(columns * rows) {}
@@ -29,16 +34,46 @@ public:
     this->column(column)[row] = 0;
   }
 
+  /// Sums can have more than 64 bits.
+  __int128 number(size_t column, uint64_t row) const {
+    const uint64_t low = values_[column * rows_ + row];
+    const int64_t high = high_.empty() ? static_cast<int64_t>(low) >> 63 : high_[column * rows_ + row];
+    return static_cast<__int128>(static_cast<unsigned __int128>(static_cast<__int128>(high)) << 64 | low);
+  }
+  void setNumber(size_t column, uint64_t row, __int128 value) {
+    const auto low = static_cast<int64_t>(value);
+    values_[column * rows_ + row] = static_cast<uint64_t>(low);
+    if (low == value && high_.empty()) return;
+    if (high_.empty()) {
+      high_.resize(values_.size());
+      for (size_t i = 0; i < values_.size(); ++i) high_[i] = static_cast<int64_t>(values_[i]) >> 63;
+    }
+    high_[column * rows_ + row] = static_cast<int64_t>(value >> 64);
+  }
+
+  std::string_view text(size_t column, uint64_t row) const {
+    const uint64_t place = values_[column * rows_ + row];
+    return std::string_view(text_).substr(place >> 32, place & UINT32_MAX);
+  }
+  void setText(size_t column, uint64_t row, std::string_view s) {
+    if (text_.size() + s.size() > UINT32_MAX) throw std::length_error("a batch of the result has more than 4 GiB of text");
+    values_[column * rows_ + row] = text_.size() << 32 | s.size();
+    text_ += s;
+  }
+
 private:
   uint64_t rows_;
   std::vector<uint64_t> values_;
-  std::vector<bool> nulls_; // empty if there are none
+  std::vector<bool> nulls_;   // empty if there are none
+  std::vector<int64_t> high_; // the upper half of every number, or empty if they all fit 64 bits
+  std::string text_;
 };
 
 /// Owns all that it holds, so it can outlive the plan and the tables.
 struct Result {
   std::vector<Type> types; // of the columns
   std::vector<Batch> batches;
+  std::vector<std::shared_ptr<const void>> owners = {}; // of dictionaries
 
   uint64_t rows() const {
     uint64_t rows = 0;
@@ -60,43 +95,70 @@ struct Result {
   }
 };
 
+/// The rows that a pipeline leaves behind, wherever they are.
+struct RowSource {
+  enum class Kind : uint8_t {
+    Single,  // the state itself is the only row
+    Groups,  // an array of `count` groups of `stride` bytes at `offset` in the state
+    Entries, // the hash table at `offset` in the state
+    Rows     // the row store at `offset` in the state
+  };
+  Kind kind = Kind::Single;
+  uint32_t offset = 0, stride = 0, count = 0;
+  uint32_t rowsAt = UINT32_MAX; // offset in a group or entry of how many rows it stands for. Those without any are left out
+
+  /// Positions, at some of which there can be a row.
+  uint64_t positions(const std::byte* state) const;
+  /// Calls f(row) for the rows at positions [from, to).
+  template <class F>
+  void forEach(const std::byte* state, uint64_t from, uint64_t to, F&& f) const;
+};
+
 /// Makes the result. It is not generated code but the same C++ code for all plans, which reads aggregates and entries at
 /// offsets that CompiledPlan has computed.
 struct OutputStep {
-  /// A value of a result row.
+  static constexpr uint32_t kNever = UINT32_MAX;
+  /// A value of a row.
   struct Field {
     enum class Kind : uint8_t {
-      Stored,   // `bytes` bytes at `offset` in the row
-      Average,  // the sum at `offset` divided by the number of rows and by `unit`
-      GroupKey, // lo + group / below % width, where `group` is the position in the array
+      Stored,   // the `bytes` bytes at `offset` plus `base`
+      Negated,  // `base` minus these
+      Wide,     // a number of 128 bits with a sign
+      Average,  // the sum at `offset` divided by the number of rows at `countAt` and by `unit`
+      GroupKey, // group / below % width + base, where `group` is the position in the array
     };
     Kind kind = Kind::Stored;
-    uint8_t bytes = sizeof(uint64_t);
-    bool nullable = false; // null if the row stands for no rows
+    uint8_t bytes = sizeof(uint64_t); // of an Average: of its sum, which is a number with a sign
+    bool real = false;       // of an Average: or the sum is a double
+    bool nullable = false;   // what is stored is zero if the value is null
     uint32_t offset = 0;
+    uint32_t countAt = kNever; // null if the count there is zero
+    int64_t base = 0;
     double unit = 1;
-    uint64_t lo = 0, below = 1, width = 1;
+    uint64_t below = 1, width = 1;
+    Type type = {};
   };
   struct Order {
     Field field;
     bool descending;
-  };
-  enum class Source : uint8_t {
-    Single, // the state itself is the only row
-    Groups, // an array of `count` groups of `stride` bytes at `offset` in the state
-    Entries // the hash table at `offset` in the state
+    bool nullsFirst;
   };
 
   explicit OutputStep(std::pmr::memory_resource* memory) : types(memory), columns(memory), order(memory) {}
-  Result run(const std::byte* state, WorkerPool& pool) const;
+  /// `tables` have the strings.
+  Result run(const std::byte* state, std::span<const TableData> tables, WorkerPool& pool) const;
+  /// Only the rows in their order, for another pipeline.
+  RowList list(const std::byte* state, std::span<const TableData> tables, WorkerPool& pool) const;
 
-  Source source = Source::Single;
-  uint32_t offset = 0, stride = 0, count = 0;
-  uint32_t rowsAt = 0; // offset in the row of how many rows it stands for. Groups and entries without any are left out
+  RowSource source;
   std::pmr::vector<Type> types;
   std::pmr::vector<Field> columns;
   std::pmr::vector<Order> order;
-  std::optional<uint32_t> limit; // only the first rows in this order
+  std::optional<uint64_t> limit; // only the first rows in this order, after `skip` others
+  uint64_t skip = 0;
+
+private:
+  std::vector<const std::byte*> topRows(const std::byte* state, std::span<const TableData> tables, WorkerPool& pool) const;
 };
 
 } // namespace umb

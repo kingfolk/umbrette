@@ -11,6 +11,38 @@
 
 namespace umb {
 
+namespace {
+/// into = f(into, from) for each value of these aggregates.
+template <class N, class F>
+void combine(std::byte* into, const std::byte* from, const Cells& cells, F&& f) {
+  for (uint32_t i = 0; i < cells.count; ++i, into += cells.stride, from += cells.stride)
+    for (uint32_t at = 0; at < cells.bytes; at += sizeof(N)) {
+      N a, b;
+      std::memcpy(&a, into + at, sizeof a);
+      std::memcpy(&b, from + at, sizeof b);
+      a = f(a, b);
+      std::memcpy(into + at, &a, sizeof a);
+    }
+}
+} // namespace
+
+bool addUpWrapping(std::byte* into, const std::byte* from, const Cells& cells) noexcept {
+  combine<uint64_t>(into, from, cells, [](uint64_t a, uint64_t b) { return a + b; });
+  return true;
+}
+bool addUpWide(std::byte* into, const std::byte* from, const Cells& cells) noexcept {
+  combine<unsigned __int128>(into, from, cells, [](unsigned __int128 a, unsigned __int128 b) { return a + b; });
+  return true;
+}
+bool addUpFloats(std::byte* into, const std::byte* from, const Cells& cells) noexcept {
+  combine<double>(into, from, cells, [](double a, double b) { return a + b; });
+  return true;
+}
+bool takeMaximum(std::byte* into, const std::byte* from, const Cells& cells) noexcept {
+  combine<uint64_t>(into, from, cells, [](uint64_t a, uint64_t b) { return std::max(a, b); });
+  return true;
+}
+
 bool addUp(std::byte* into, const std::byte* from, const Cells& cells) noexcept {
   uint64_t carry = 0;
   for (uint32_t i = 0; i < cells.count; ++i, into += cells.stride, from += cells.stride) {
@@ -28,19 +60,48 @@ bool addUp(std::byte* into, const std::byte* from, const Cells& cells) noexcept 
 
 namespace {
 
+/// Also makes columns with the results of text tests, a vector at a time.
+Status scanTexts(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame, void* const* own,
+                 const std::byte* state) noexcept {
+  std::array<const void*, PipelineCode::kMaxColumns> all;
+  for (size_t i = 0; i < code.columnCount; ++i) all[i] = code.columns[i / 64] >> i % 64 & 1 ? columns[i] : nullptr;
+  const auto results = std::make_unique_for_overwrite<uint8_t[]>(code.texts.size() * kVectorRows);
+  const std::span filters(code.filters.data(), code.filterCount);
+  const bool selects = code.filterCount || std::ranges::any_of(code.texts, [](const TextFilter& t) { return t.into == TextFilter::kSelect; });
+  alignas(kCacheLine) SelectionBuffer selection;
+  for (; begin < end; begin += kVectorRows) {
+    const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
+    Morsel morsel{.columns = all.data(), .begin = begin, .end = begin + n, .own = own, .state = state};
+    if (selects) {
+      const uint32_t selected = selectRows(columns, begin, n, filters, code.texts, selection);
+      if (selected == 0) continue;
+      morsel = {all.data(), 0, selected, selection.data(), begin, own, state};
+    }
+    for (size_t i = 0; i < code.texts.size(); ++i) {
+      if (code.texts[i].into == TextFilter::kSelect) continue;
+      uint8_t* const out = results.get() + i * kVectorRows;
+      testRows(columns, begin, n, code.texts[i], out);
+      all[code.texts[i].into] = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(out) - begin); // the code adds the number of the row
+    }
+    if (const Status s = code.fn(&morsel, frame); s != Status::Ok) return s;
+  }
+  return Status::Ok;
+}
+
 Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, std::byte* frame,
-            void* const* own) noexcept {
-  if (code.filterCount == 0 && !code.text) {
-    const Morsel morsel{.columns = columns, .begin = begin, .end = end, .own = own};
+            void* const* own, const std::byte* state) noexcept {
+  if (code.columnCount) return scanTexts(code, columns, begin, end, frame, own, state);
+  if (code.filterCount == 0 && code.texts.empty()) {
+    const Morsel morsel{.columns = columns, .begin = begin, .end = end, .own = own, .state = state};
     return code.fn(&morsel, frame);
   }
   alignas(kCacheLine) SelectionBuffer selection; // else Q6 takes up to 2% longer, depending on where the stack is
   const std::span filters(code.filters.data(), code.filterCount);
   for (; begin < end; begin += kVectorRows) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
-    const uint32_t selected = selectRows(columns, begin, n, filters, code.text, selection);
+    const uint32_t selected = selectRows(columns, begin, n, filters, code.texts, selection);
     if (selected == 0) continue;
-    const Morsel morsel{columns, 0, selected, selection.data(), begin, own};
+    const Morsel morsel{columns, 0, selected, selection.data(), begin, own, state};
     if (const Status s = code.fn(&morsel, frame); s != Status::Ok) return s;
   }
   return Status::Ok;
@@ -169,6 +230,10 @@ public:
   PipelineRun(const PipelineCode& code, uint64_t rows, std::byte* state, WorkerPool& pool)
       : code_(code), state_(state), pool_(pool), frames_(code, pool.size()) {
     for (const ir::Table& t : tables()) {
+      if (t.rows) {
+        rowStore(t).open(t.entryBytes, t.keys, pool.size());
+        continue;
+      }
       if (sumBound(t) > t.room) throw std::logic_error("sums in a table may be larger than the pipeline was compiled for");
       if (t.dense) {
         if (!denseTable(t).access.entries) throw std::logic_error("a dense table has to be reserved before it is used");
@@ -186,19 +251,21 @@ public:
 
   /// All workers run the generated code.
   Status work(const void* const* columns, uint64_t rows) {
-    for (const ir::Table& t : tables()) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
+    for (const ir::Table& t : tables())
+      if (!t.rows) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
     constexpr uint64_t kGrain = 8 * kVectorRows;
-    std::atomic<bool> overflow = false;
+    std::atomic<Status> result = Status::Ok;
     pool_.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
-      if (overflow.load(std::memory_order_relaxed)) return;
+      if (result.load(std::memory_order_relaxed) != Status::Ok) return;
       std::array<void*, PipelineCode::kMaxOwnSums> own;
       std::ranges::transform(ownSums(), own.begin(), [&](auto& arrays) { return arrays->of(worker); });
       std::byte* const frame = frames_.of(worker, [&](std::byte* f) { bind(worker, f); });
-      if (scan(code_, columns, begin, end, frame, own.data()) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
+      if (const Status s = scan(code_, columns, begin, end, frame, own.data(), state_); s != Status::Ok) result.store(s, std::memory_order_relaxed);
       for (const ir::Table& t : tables())
-        if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);
+        if (t.rows) rowStore(t).publish(rowAccess(frame, t));
+        else if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);
     });
-    return overflow.load(std::memory_order_relaxed) ? Status::Overflow : Status::Ok;
+    return result.load(std::memory_order_relaxed);
   }
 
   /// Adds what each worker has to the state.
@@ -209,9 +276,13 @@ public:
   }
 
   /// Makes the filled tables ready for lookups.
-  void finalize() {
-    for (const ir::Table& t : tables())
+  Status finalize() {
+    for (const ir::Table& t : tables()) {
       if (fills(t)) hashTable(t).build(pool_);
+      if (!t.rows) continue;
+      if (const Status s = rowStore(t).finish(code_.rowMerges, pool_); s != Status::Ok) return s;
+    }
+    return Status::Ok;
   }
 
 private:
@@ -220,10 +291,16 @@ private:
   HashTableBase& hashTable(const ir::Table& t) const { return *reinterpret_cast<HashTableBase*>(state_ + t.stateOffset); }
   DenseTableBase& denseTable(const ir::Table& t) const { return *reinterpret_cast<DenseTableBase*>(state_ + t.stateOffset); }
   uint64_t& sumBound(const ir::Table& t) const { return t.dense ? denseTable(t).sumBound : hashTable(t).sumBound; }
-  static bool fills(const ir::Table& t) { return t.entryBytes && !t.dense; }
+  static bool fills(const ir::Table& t) { return t.entryBytes && !t.dense && !t.rows; }
+  RowStore& rowStore(const ir::Table& t) const { return *reinterpret_cast<RowStore*>(state_ + t.stateOffset); }
+  static RowAccess& rowAccess(std::byte* frame, const ir::Table& t) { return *reinterpret_cast<RowAccess*>(frame + t.frameOffset); }
   static HashTableAccess& access(std::byte* frame, const ir::Table& t) { return *reinterpret_cast<HashTableAccess*>(frame + t.frameOffset); }
   void bind(unsigned worker, std::byte* frame) const {
     for (const ir::Table& t : tables()) {
+      if (t.rows) {
+        rowAccess(frame, t) = rowStore(t).accessOf(worker);
+        continue;
+      }
       if (t.dense) {
         *reinterpret_cast<DenseAccess*>(frame + t.frameOffset) = denseTable(t).access;
         continue;
@@ -246,8 +323,7 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
   PipelineRun run(code, rows, state, pool);
   if (const Status s = run.work(columns, rows); s != Status::Ok) return s;
   if (const Status s = run.merge(); s != Status::Ok) return s;
-  run.finalize();
-  return Status::Ok;
+  return run.finalize();
 }
 
 } // namespace umb

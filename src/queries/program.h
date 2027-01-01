@@ -233,10 +233,11 @@ Query makePlanQuery() {
   class Compiled final : public CompiledQuery {
   public:
     Compiled(Compiler& compiler, const plan::Plan& plan, const Tpch& tables, Strategy strategy)
-        : plan_(compiler, plan, tableData(tables), strategy) {}
-    Lines run(WorkerPool& pool) const override { return printResult(plan_.run(pool), pool); }
+        : tables_(tableData(tables)), plan_(compiler, plan, tables_, strategy) {}
+    Lines run(WorkerPool& pool) const override { return printResult(plan_.run(tables_, pool), pool); }
 
   private:
+    const std::array<TableData, kTables.size()> tables_;
     plan::CompiledPlan plan_;
   };
   Query query{Q::kName, Q::kColumns, kSets.size(),

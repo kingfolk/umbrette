@@ -22,7 +22,7 @@ List<T> append(std::pmr::vector<T>& lists, std::span<const T> items) {
 } // namespace
 
 Plan::Plan(std::pmr::memory_resource* memory)
-    : nodes(memory), exprs(memory), columns(memory), exprLists(memory), columnLists(memory), sortKeys(memory) {
+    : nodes(memory), exprs(memory), columns(memory), exprLists(memory), columnLists(memory), sortKeys(memory), bytes(memory), patterns(memory) {
   nodes.reserve(16);
   exprs.reserve(32);
   columns.reserve(32);
@@ -39,5 +39,10 @@ ColumnId Plan::add(const Column& column) { return addOnce<ColumnId>(columns, col
 List<ExprId> Plan::list(std::span<const ExprId> items) { return append(exprLists, items); }
 List<ColumnId> Plan::list(std::span<const ColumnId> items) { return append(columnLists, items); }
 List<SortKey> Plan::list(std::span<const SortKey> items) { return append(sortKeys, items); }
+List<uint8_t> Plan::list(std::span<const uint8_t> items) { return append(bytes, items); }
+uint32_t Plan::add(const TextPattern& pattern) {
+  patterns.push_back(pattern);
+  return static_cast<uint32_t>(patterns.size() - 1);
+}
 
 } // namespace umb::plan

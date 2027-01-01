@@ -89,9 +89,9 @@ void filterText(const void* column, uint64_t begin, uint32_t rows, const TextFil
   const uint32_t* const begins = static_cast<const uint32_t*>(column) + begin;
   const uint8_t yes = f.wanted ? 0xff : 0, no = static_cast<uint8_t>(~yes);
   const auto text = [&](uint32_t from, uint32_t row) { return std::string_view(base + from, begins[row + 1] - from); };
-  const std::string_view needle = f.pattern.floating();
+  const std::string_view needle = f.test == TextFilter::Test::Like ? f.pattern.floating() : std::string_view();
   if (needle.empty()) {
-    for (uint32_t i = 0; i < rows; ++i) mask[i] = f.pattern.matches(text(begins[i], i)) ? yes : no;
+    for (uint32_t i = 0; i < rows; ++i) mask[i] = f.matches(text(begins[i], i)) ? 0xff : 0;
     return;
   }
   // Few strings contain the needle, so search all of them at once and look at the hits only.
@@ -149,17 +149,31 @@ uint32_t compact(const uint8_t* mask, uint32_t rows, uint16_t* out) {
 } // namespace
 
 uint32_t selectRows(const void* const* columns, uint64_t begin, uint32_t rows, std::span<const ColumnFilter> filters,
-                    const std::optional<TextFilter>& text, SelectionBuffer& out) noexcept {
+                    std::span<const TextFilter> texts, SelectionBuffer& out) noexcept {
   alignas(16) uint8_t mask[kVectorRows];
-  if (text) {
-    filterText(columns[text->column], begin, rows, *text, mask);
-  } else {
+  bool first = true;
+  for (const TextFilter& t : texts) {
+    if (t.into != TextFilter::kSelect) continue;
+    if (std::exchange(first, false)) {
+      filterText(columns[t.column], begin, rows, t, mask);
+      continue;
+    }
+    alignas(16) uint8_t more[kVectorRows];
+    filterText(columns[t.column], begin, rows, t, more);
+    for (uint32_t i = 0; i < rows; ++i) mask[i] &= more[i];
+  }
+  if (first) {
     applyFilter<true>(columns, begin, rows, filters.front(), mask);
     filters = filters.subspan(1);
   }
   for (const ColumnFilter& f : filters) applyFilter<false>(columns, begin, rows, f, mask);
   for (uint32_t i = rows; i % 64; ++i) mask[i] = 0; // compact reads whole blocks
   return compact(mask, rows, out.data());
+}
+
+void testRows(const void* const* columns, uint64_t begin, uint32_t rows, const TextFilter& text, uint8_t* out) noexcept {
+  filterText(columns[text.column], begin, rows, text, out);
+  for (uint32_t i = 0; i < rows; ++i) out[i] &= 1;
 }
 
 } // namespace umb

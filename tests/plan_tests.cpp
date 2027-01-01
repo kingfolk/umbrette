@@ -98,6 +98,7 @@ struct Shop {
     look();
   }
   Shop(const Shop&) = delete;
+  std::array<TableData, kTables.size()> data() const { return tableData(tables); }
 
   /// After a change of the values.
   void look() {
@@ -177,6 +178,7 @@ private:
     case BinaryOp::LessEqual: return {x[0] <= y[0]};
     case BinaryOp::Equal: return {x == y};
     case BinaryOp::NotEqual: return {x != y};
+    default: std::abort(); // see typed_plan_tests.cpp
     }
     std::abort();
   }
@@ -208,13 +210,13 @@ private:
     const auto& probe = std::get<HashProbe>(node(id));
     const auto table = tableOf(probe.build);
     for (Row& r : rowsOf(probe.input))
-      if (const auto e = table.find(words(probe.key, r)[0]); e != table.end()) r.entry[id.index] = e->second, rows.push_back(std::move(r));
+      if (const auto e = table.find(words(list(probe.keys)[0], r)[0]); e != table.end()) r.entry[id.index] = e->second, rows.push_back(std::move(r));
     return rows;
   }
   std::map<uint64_t, std::shared_ptr<const Row>> tableOf(NodeId id) const {
     const auto& build = std::get<HashBuild>(node(id));
     std::map<uint64_t, std::shared_ptr<const Row>> table;
-    for (const Row& r : rowsOf(build.input)) check(table.emplace(words(build.key, r)[0], std::make_shared<Row>(r)).second, "keys are unique");
+    for (const Row& r : rowsOf(build.input)) check(table.emplace(words(list(build.keys)[0], r)[0], std::make_shared<Row>(r)).second, "keys are unique");
     return table;
   }
 
@@ -224,7 +226,7 @@ private:
     if (const auto* join = std::get_if<GroupJoin>(&node(id))) {
       const auto table = tableOf(join->build);
       for (Row& r : rowsOf(join->input)) {
-        const uint64_t key = words(join->key, r)[0];
+        const uint64_t key = words(list(join->keys)[0], r)[0];
         const auto e = table.find(key);
         if (e == table.end()) continue;
         r.entry[id.index] = e->second;
@@ -439,15 +441,22 @@ private:
   std::mt19937_64 rng_;
 };
 
+/// A plan with the tables that it is for.
+struct Runnable {
+  const Tpch* tables = nullptr;
+  std::unique_ptr<CompiledPlan> plan = nullptr;
+  Result run(WorkerPool& pool = WorkerPool::serial()) const { return plan->run(tableData(*tables), pool); }
+};
+
 /// The compiler gets a plan in memory that is overwritten before the code runs, so nothing may refer to it.
-std::unique_ptr<CompiledPlan> compileAndForget(Compiler& compiler, const Tpch& tables, Strategy strategy, const std::function<void(Plan&)>& make) {
+Runnable compileAndForget(Compiler& compiler, const Tpch& tables, Strategy strategy, const std::function<void(Plan&)>& make) {
   std::vector<std::byte> memory(1 << 16);
-  std::unique_ptr<CompiledPlan> compiled;
+  Runnable compiled{&tables};
   {
     std::pmr::monotonic_buffer_resource resource(memory.data(), memory.size(), std::pmr::null_memory_resource());
     Plan plan(&resource);
     make(plan);
-    compiled = std::make_unique<CompiledPlan>(compiler, plan, tableData(tables), strategy);
+    compiled.plan = std::make_unique<CompiledPlan>(compiler, plan, tableData(tables), strategy);
   }
   std::ranges::fill(memory, std::byte{0xa5});
   return compiled;
@@ -456,31 +465,24 @@ std::unique_ptr<CompiledPlan> compileAndForget(Compiler& compiler, const Tpch& t
 void testRandomPlans(Strategy strategy, WorkerPool& pool) {
   const Shop shop(60, 400, 3000, 7), large(300, 12'000, 40'000, 8), empty(0, 0, 0, 9);
   Compiler compiler;
-  size_t found = 0, refused = 0, shared = 0;
+  size_t found = 0, shared = 0;
   constexpr uint64_t kPlans = 150;
   for (uint64_t seed = 0; seed < kPlans; ++seed) {
     const Tpch& tables = (seed % 25 == 3 ? empty : seed % 25 == 4 ? large : shop).tables;
     Plan plan;
     const bool ordered = RandomPlan(plan, seed).make();
-    std::unique_ptr<CompiledPlan> compiled;
-    try {
-      compiled = compileAndForget(compiler, tables, strategy, [&](Plan& p) { RandomPlan(p, seed).make(); });
-    } catch (const ir::CompileError& e) { // there are limits, but what makes sense is not refused
-      check(std::string_view(e.what()).contains("more registers than there are"), std::format("random plan {}: {}", seed, e.what()));
-      ++refused;
-      continue;
-    }
+    const Runnable compiled = compileAndForget(compiler, tables, strategy, [&](Plan& p) { RandomPlan(p, seed).make(); });
     Rows want = Interpreter(plan, tables).run();
     found += want.size();
     if (!ordered) std::ranges::sort(want);
     for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
-      Rows got = rowsOf(compiled->run(*p));
+      Rows got = rowsOf(compiled.run(*p));
       if (!ordered) std::ranges::sort(got);
       check(got == want, std::format("random plan {} with {} workers", seed, p->size()));
     }
     std::map<uint32_t, int> users;
     uint64_t filled = 0, updated = 0, released = 0;
-    for (const Stage& s : compiled->stages()) {
+    for (const Stage& s : compiled.plan->stages()) {
       for (const TableUse& u : s.uses) {
         ++users[u.table];
         (u.access == Access::Write ? filled : updated) |= uint64_t{u.access != Access::Read} << u.table;
@@ -488,10 +490,11 @@ void testRandomPlans(Strategy strategy, WorkerPool& pool) {
       check(!(released & s.releases), "a table is given back once");
       released |= s.releases;
     }
+    filled &= ~(uint64_t{1} << (compiled.plan->stages().size() - 1)); // groups are the result
     check(released == (filled & ~updated), std::format("random plan {}: all tables but that of the result are given back", seed));
     for (const auto& [table, n] : users) shared += n > 2;
   }
-  check(found > 1000 && refused < kPlans / 10 && shared > 5, std::format("random plans: {} rows, {} refused, {} tables with several readers", found, refused, shared));
+  check(found > 1000 && shared > 5, std::format("random plans: {} rows, {} tables with several readers", found, shared));
 }
 
 // ---- Changes while the program runs ---------------------------------------------------------------
@@ -543,7 +546,7 @@ void testChangedPlans(Strategy strategy, WorkerPool& pool) {
       for (uint32_t c : q.columns) product *= value(c, i);
       sum += product, ++rows;
     }
-    const Result result = compiled->run(pool);
+    const Result result = compiled.run(pool);
     check(result.rows() == 1 && result.types.size() == q.functions.size(), "a single row");
     for (size_t i = 0; i < q.functions.size(); ++i) {
       if (q.functions[i] == plan::Function::CountRows) {
@@ -656,7 +659,7 @@ void testRefusedPlans(Strategy strategy) {
     make(plan, b);
     published = 0;
     try {
-      const CompiledPlan compiled(compiler, plan, tableData(tiny.view()), strategy);
+      const CompiledPlan compiled(compiler, plan, tiny.data(), strategy);
       check(false, std::format("a plan was not refused: {}", why), at);
     } catch (const ir::CompileError& e) {
       check(std::string_view(e.what()).contains(why), std::format("refused for another reason than '{}': {}", why, e.what()), at);
@@ -698,7 +701,7 @@ void testRefusedPlans(Strategy strategy) {
     Plan plan;
     Builder b(plan);
     broken([](Parts&) {})(plan, b);
-    check(CompiledPlan(compiler, plan, tableData(tiny.view()), strategy).run().rows() > 0 && published == 3, "the plan is fine before it is broken");
+    check(CompiledPlan(compiler, plan, tiny.data(), strategy).run(tiny.data()).rows() > 0 && published == 3, "the plan is fine before it is broken");
   }
 
   // Cycles.
@@ -717,8 +720,8 @@ void testRefusedPlans(Strategy strategy) {
   }));
 
   // Joins that make no sense.
-  refuses("looks for a key of orders in a table with a key of customer", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).key = p.order[Orders::orderkey].id(); }));
-  refuses("looks for a key of part in a table with a key of orders", broken([&](Parts& p) { node(p, p.sales, std::type_identity<GroupJoin>()).key = p.line[Lineitem::partkey].id(); }));
+  refuses("looks for a key of orders in a table with a key of customer", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).keys = p.plan.list(std::array{p.order[Orders::orderkey].id()}); }));
+  refuses("looks for a key of part in a table with a key of orders", broken([&](Parts& p) { node(p, p.sales, std::type_identity<GroupJoin>()).keys = p.plan.list(std::array{p.line[Lineitem::partkey].id()}); }));
   refuses("needs a hash build to look into, not a filter", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).build = p.b.filter(p.customer, {}); }));
   refuses("needs a hash build to look into, not a aggregate", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).build = p.b.aggregate(p.customer); }));
   refuses("do not keep column", broken([&](Parts& p) { // what another table keeps
@@ -754,12 +757,12 @@ void testRefusedPlans(Strategy strategy) {
   refuses("there is no decimal(2) + decimal(0)", sums([](Parts& p) { return p.line[Lineitem::tax] + 1_dec; }));
   refuses("there is no date * decimal(2)", sums([](Parts& p) { return p.line[Lineitem::shipdate] * p.line[Lineitem::tax]; }));
   refuses("not a date", sums([](Parts& p) { return p.line[Lineitem::shipdate]; }));
-  refuses("difference may be negative", sums([](Parts& p) { return p.line[Lineitem::tax] - 0.01_dec; }));
-  refuses("product may exceed 64 bits", sums([](Parts& p) {
-    const Value price = p.line[Lineitem::extendedprice];
-    return price * price * price;
+  refuses("there is no decimal(18) * decimal(2)", sums([](Parts& p) {
+    Value price = p.line[Lineitem::extendedprice];
+    for (int i = 0; i < 9; ++i) price = price * p.line[Lineitem::tax];
+    return price;
   }));
-  refuses("text columns", sums([](Parts& p) { return p.order[Orders::comment]; }));
+  refuses("not a text", sums([](Parts& p) { return p.order[Orders::comment]; }));
   const auto customerFilter = [&](const std::function<Value(Parts&)>& predicate) {
     return broken([=](Parts& p) { node(p, p.customers, std::type_identity<HashBuild>()).input = p.b.filter(p.customer, {predicate(p)}); });
   };
@@ -786,10 +789,14 @@ void testRefusedPlans(Strategy strategy) {
   refuses("has to end with an output", [](Plan&, Builder&) {});
   refuses("has to end with an output", broken([](Parts& p) { p.plan.output = p.sales; }));
   refuses("there are no columns", broken([](Parts& p) { p.b.output(p.sales, {}); }));
-  refuses("only the rows of an aggregate or a group join", broken([](Parts& p) { p.b.output(p.line, {p.revenue}); }));
-  refuses("only the rows of an aggregate or a group join", broken([](Parts& p) { p.b.output(p.orders, {p.revenue}); }));
-  refuses("its rows can only be the result so far", broken([](Parts& p) { // HAVING
-    const NodeId again = p.b.aggregate(p.b.filter(p.sales, {p.b.value(p.revenue) > Dec<2>{1}}));
+  refuses("only the rows of an aggregate, a group join or a collect", broken([](Parts& p) { p.b.output(p.line, {p.revenue}); }));
+  refuses("only the rows of an aggregate, a group join or a collect", broken([](Parts& p) { p.b.output(p.orders, {p.revenue}); }));
+  refuses("its rows are only for probes", broken([](Parts& p) {
+    const NodeId again = p.b.aggregate(p.orders);
+    p.b.output(again, {p.b.countRows(again)});
+  }));
+  refuses("its rows cannot be the input", broken([](Parts& p) {
+    const NodeId again = p.b.aggregate(p.plan.output);
     p.b.output(again, {p.b.countRows(again)});
   }));
   refuses("does not suit node", broken([](Parts& p) { p.b.output(p.sales, {p.b.groupKey(p.sales, 0)}); }));
@@ -797,7 +804,7 @@ void testRefusedPlans(Strategy strategy) {
   refuses("does not suit node", filters([](Parts& p) { return p.b.value(p.plan.add(plan::Column{p.line, TableColumn{99}})) > Date{1}; }));
   refuses("there is no such table", broken([&](Parts& p) { node(p, p.line, std::type_identity<Scan>()).table = 99; }));
   refuses("there is no number 12345", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).build = {12345}; }));
-  refuses("there is no number 12345", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).key = {12345}; }));
+  refuses("there is no number 12345", broken([&](Parts& p) { node(p, p.probe, std::type_identity<HashProbe>()).keys = p.plan.list(std::array{ExprId{12345}}); }));
   refuses("there is no number 12345", broken([](Parts& p) { p.b.output(p.sales, {{12345}}); }));
   refuses("a list ends behind the plan", broken([&](Parts& p) { node(p, p.late, std::type_identity<Filter>()).predicates.count = 99; }));
   refuses("nested too deeply", sums([](Parts& p) {
@@ -812,7 +819,7 @@ void testRefusedPlans(Strategy strategy) {
       if (v = v + 0.01_dec; i % 200 == 199) columns.push_back(p.b.sum(p.sales, v));
     p.b.output(p.sales, columns);
   }));
-  refuses("the plan is too large", broken([](Parts& p) { for (int i = 0; i < 2000; ++i) p.b.project(p.line); }));
+  refuses("the plan is too large", broken([](Parts& p) { for (int i = 0; i < 5000; ++i) p.b.project(p.line); }));
   refuses("too many pipelines", broken([&](Parts& p) {
     NodeId rows = p.line;
     for (int i = 0; i < 70; ++i) rows = p.b.hashProbe(rows, p.b.hashBuild(p.order, p.order[Orders::orderkey]), p.line[Lineitem::orderkey]);
@@ -850,7 +857,7 @@ void testSchedule() {
   Compiler compiler;
   Plan plan;
   std::ranges::find(planQueries(), "q3-plan", &Query::name)->plan(plan, 0);
-  const CompiledPlan q3(compiler, plan, tableData(tiny.view()), Strategy::VectorFilter);
+  const CompiledPlan q3(compiler, plan, tiny.data(), Strategy::VectorFilter);
   const auto stages = q3.stages();
   check(stages.size() == 3 && stages[0].after == 0 && stages[1].after == 1 && stages[2].after == 3, "the pipelines of Q3 wait for each other");
   check(stages[0].releases == 0 && stages[1].releases == 1 && stages[2].releases == 0, "customers are given back when orders have been joined");
@@ -889,7 +896,7 @@ void testWideKeys(Strategy strategy, WorkerPool& pool) {
       check(wideBuild == wideProbe ? want.size() > 100 : true, "keys find each other");
       const auto compiled = compileAndForget(compiler, shop.tables, strategy, make);
       for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
-        Rows got = rowsOf(compiled->run(*p));
+        Rows got = rowsOf(compiled.run(*p));
         std::ranges::sort(got);
         check(got == want, std::format("keys of {} bits in a table with {}", wideProbe ? 64 : 32, wideBuild ? 64 : 32));
       }
@@ -921,13 +928,13 @@ void testAbortedPlans(Strategy strategy, WorkerPool& pool) {
   const size_t before = memoryInUse();
   for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
     const auto isRight = [&] {
-      Rows got = rowsOf(compiled->run(*p));
+      Rows got = rowsOf(compiled.run(*p));
       std::ranges::sort(got);
       return got == want && want.size() > 1000 && memoryInUse() == before;
     };
     check(isRight(), "before an execution fails");
     const uint32_t key = std::exchange(shop.orders.orderkey[3], shop.orders.orderkey[19'990]);
-    checkThrows<std::runtime_error>([&] { compiled->run(*p); }, "two orders with the same key");
+    checkThrows<std::runtime_error>([&] { compiled.run(*p); }, "two orders with the same key");
     check(memoryInUse() == before, "tables are given back after keys that are not unique");
     shop.orders.orderkey[3] = key;
     check(isRight(), "after keys that were not unique");
@@ -939,11 +946,11 @@ void testAbortedPlans(Strategy strategy, WorkerPool& pool) {
     const auto oldKey = l.orderkey;
     const uint32_t oldTotal = std::exchange(shop.orders.totalprice[5], 10'495'000);
     for (size_t i : {size_t{9}, size_t{59'990}}) l.extendedprice[i] = 10'495'000, l.quantity[i] = 50, l.orderkey[i] = shop.orders.orderkey[5];
-    checkThrows<std::overflow_error>([&] { compiled->run(*p); }, "a sum that is too large");
+    checkThrows<std::overflow_error>([&] { compiled.run(*p); }, "a sum that is too large");
     check(memoryInUse() == before, "tables are given back after an overflow");
     l.extendedprice = oldPrice, l.quantity = oldQuantity, l.orderkey = oldKey, shop.orders.totalprice[5] = oldTotal;
     const auto again = compileAndForget(compiler, shop.tables, strategy, make); // the columns have moved
-    Rows got = rowsOf(again->run(*p));
+    Rows got = rowsOf(again.run(*p));
     std::ranges::sort(got);
     check(got == want, "after an overflow");
   }
@@ -984,7 +991,7 @@ void testResults(WorkerPool& pool) {
   const auto line = b.scan<Lineitem>();
   const NodeId groups = b.aggregate(line, {line[Lineitem::shipmode], line[Lineitem::returnflag]});
   b.output(groups, {b.groupKey(groups, 0), b.groupKey(groups, 1), b.average(groups, line[Lineitem::quantity]), b.countRows(groups)});
-  const Result result = CompiledPlan(compiler, plan, tableData(shop.tables), Strategy::VectorFilter).run(pool); // outlives its plan
+  const Result result = CompiledPlan(compiler, plan, shop.data(), Strategy::VectorFilter).run(shop.data(), pool); // outlives its plan
   const auto modes = result.column<Shipmode>(0);
   const auto flags = result.column<Char>(1);
   uint64_t rows = 0;

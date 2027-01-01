@@ -30,7 +30,7 @@ struct Q13 {
     p.reserve(&State::customers, t.customer, Customer::custkey);
     p.scan(t.orders, [&](auto s) {
       s.notLike(Orders::comment, std::format("%{}%{}%", q.first, q.second));
-      ++s.at(&State::customers, s[Orders::custkey])[&CustomerEntry::orders];
+      ++s.own(&State::customers, s[Orders::custkey])[&CustomerEntry::orders];
     });
     p.scan(t.customer, [](auto s) {
       const auto orders = s.at(&State::customers, s[Customer::custkey]).get(&CustomerEntry::orders);

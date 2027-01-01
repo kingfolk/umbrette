@@ -3,16 +3,20 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "umb/codegen.h"
+#include "umb/memory.h"
 
 namespace umb {
 
 namespace {
 
-Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, void* state) noexcept {
+Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin, uint64_t end, void* state,
+            void* const* own) noexcept {
   if (code.filterCount == 0 && !code.text) {
-    const Morsel morsel{columns, begin, end};
+    const Morsel morsel{.columns = columns, .begin = begin, .end = end, .own = own};
     return code.fn(&morsel, state);
   }
   SelectionBuffer selection;
@@ -21,7 +25,7 @@ Status scan(const PipelineCode& code, const void* const* columns, uint64_t begin
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kVectorRows, end - begin));
     const uint32_t selected = selectRows(columns, begin, n, filters, code.text, selection);
     if (selected == 0) continue;
-    const Morsel morsel{columns, 0, selected, selection.data(), begin};
+    const Morsel morsel{columns, 0, selected, selection.data(), begin, own};
     if (const Status s = code.fn(&morsel, state); s != Status::Ok) return s;
   }
   return Status::Ok;
@@ -57,6 +61,63 @@ bool addState(std::byte* to, const std::byte* from, size_t bytes) {
   return !carry;
 }
 
+/// The arrays of all workers for one OwnSum.
+class OwnArrays {
+public:
+  OwnArrays(const ir::OwnSum& sum, const DenseAccess& table, unsigned workers)
+      : sum_(sum), table_(table), arrayBytes_((table.count * sum.bytes / kPage + 1) * kPage), filled_(workers),
+        memory_(takeMemory(arrayBytes_ * workers)) {}
+  OwnArrays(const OwnArrays&) = delete;
+  ~OwnArrays() { giveMemory(memory_.data, arrayBytes_ * filled_.size()); }
+
+  /// A worker clears its array when it gets its first rows, so one that comes too late costs nothing.
+  std::byte* of(unsigned worker) {
+    std::byte* const array = at(worker);
+    if (!std::exchange(filled_[worker].yes, true) && !memory_.zeroed) std::memset(array, 0, arrayBytes_);
+    return array;
+  }
+
+  /// Adds the arrays to the entries and returns whether every sum fits.
+  bool addUp(WorkerPool& pool) const {
+    std::atomic<bool> fits = true;
+    constexpr uint64_t kEntries = 1 << 11; // stay in the first cache until all workers are added
+    pool.parallelFor(table_.count, kEntries, [&](unsigned, uint64_t begin, uint64_t end) {
+      for (; begin < end; begin += kEntries)
+        for (unsigned worker = 0; worker < filled_.size(); ++worker) {
+          if (!filled_[worker].yes) continue;
+          const uint64_t last = std::min(begin + kEntries, end);
+          if (!(sum_.bytes == 1 ? add<uint8_t>(at(worker), begin, last) : add<uint64_t>(at(worker), begin, last)))
+            fits.store(false, std::memory_order_relaxed);
+        }
+    });
+    return fits.load(std::memory_order_relaxed);
+  }
+
+private:
+  static constexpr size_t kPage = 1 << 14;
+  struct alignas(kCacheLine) Filled {
+    bool yes = false;
+  };
+  std::byte* at(unsigned worker) const { return memory_.data + arrayBytes_ * worker; }
+  template <class N>
+  bool add(const std::byte* array, uint64_t begin, uint64_t end) const {
+    uint64_t carry = 0;
+    for (; begin < end; ++begin) {
+      auto& to = *reinterpret_cast<uint64_t*>(table_.entries + begin * sum_.entryBytes + sum_.field);
+      const uint64_t from = reinterpret_cast<const N*>(array)[begin];
+      to += from;
+      carry |= to < from;
+    }
+    return !carry;
+  }
+
+  const ir::OwnSum sum_;
+  const DenseAccess table_;
+  const size_t arrayBytes_; // of one worker
+  std::vector<Filled> filled_;
+  const Memory memory_;
+};
+
 } // namespace
 
 Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state, size_t stateBytes,
@@ -87,11 +148,20 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     }
   }
 
+  std::array<std::optional<OwnArrays>, PipelineCode::kMaxOwnSums> owned;
+  const auto ownSums = std::span(owned).first(code.ownSumCount);
+  for (size_t i = 0; i < ownSums.size(); ++i) {
+    const ir::OwnSum& sum = code.ownSums[i];
+    ownSums[i].emplace(sum, *reinterpret_cast<const DenseAccess*>(static_cast<std::byte*>(state) + sum.stateOffset), pool.size());
+  }
+
   constexpr uint64_t kGrain = 8 * kVectorRows;
   std::atomic<bool> overflow = false;
   pool.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
     if (overflow.load(std::memory_order_relaxed)) return;
-    if (scan(code, columns, begin, end, locals[worker]) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
+    std::array<void*, PipelineCode::kMaxOwnSums> own;
+    std::ranges::transform(ownSums, own.begin(), [&](auto& arrays) { return arrays->of(worker); });
+    if (scan(code, columns, begin, end, locals[worker], own.data()) != Status::Ok) overflow.store(true, std::memory_order_relaxed);
     for (const ir::Table& t : tables)
       if (t.entryBytes && !t.dense) table(t).publish(worker, access(worker, t).cursor);
   });
@@ -105,6 +175,7 @@ Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_
     }
     fits &= addState(static_cast<std::byte*>(state), locals[worker], stateBytes);
   }
+  for (const auto& arrays : ownSums) fits &= arrays->addUp(pool);
   if (!fits) return Status::Overflow;
   for (const ir::Table& t : tables)
     if (t.entryBytes && !t.dense) table(t).build(pool);

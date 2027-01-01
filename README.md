@@ -37,9 +37,9 @@ queries use strategy C, the validation parameters of the specification and a war
 | Q10 | 4 | 3.4 us | 6.24 | 81.4 | 2.27 | 31.1 | 33.6 | 237 |
 | Q11 | 3 | 2.6 us | 0.96 | 9.09 | 0.45 | 4.92 | 3.98 | 21.8 |
 | Q12 | 2 | 2.3 us | 4.98 | 59.1 | 1.39 | 15.1 | 14.9 | 132 |
-| Q13 | 2 | 1.5 us | 21.4 | 174 | 10.7 | 51.6 | 86.8 | 430 |
+| Q13 | 2 | 1.6 us | 21.3 | 174 | 4.71 | 51.6 | 58.6 | 430 |
 | Q14 | 2 | 1.9 us | 1.64 | 40.2 | 0.70 | 14.2 | 7.11 | 115 |
-| Q15 | 2 | 1.6 us | 1.54 | 33.9 | 1.59 | 9.60 | 14.6 | 85.4 |
+| Q15 | 2 | 1.6 us | 1.38 | 33.9 | 1.11 | 9.60 | 12.5 | 85.4 |
 | Q16 | 3 | 4.0 us | 4.76 | 29.7 | 3.97 | 17.1 | 15.1 | 94.8 |
 | Q17 | 3 | 2.6 us | 10.1 | 52.9 | 1.99 | 14.8 | 23.1 | 122 |
 | Q18 | 3 | 2.4 us | 15.9 | 176 | 3.58 | 37.0 | 35.6 | 390 |
@@ -47,7 +47,7 @@ queries use strategy C, the validation parameters of the specification and a war
 | Q20 | 6 | 6.0 us | 5.21 | 58.6 | 1.53 | 18.4 | 15.0 | 125 |
 | Q21 | 5 | 5.0 us | 23.9 | 121 | 5.67 | 32.6 | 101 | 286 |
 | Q22 | 3 | 4.7 us | 2.97 | 28.0 | 0.93 | 19.0 | 7.32 | 64.2 |
-| Sum | | | 189 | 1475 | 57.6 | 447 | 645 | 3620 |
+| Sum | | | 189 | 1475 | 51.2 | 447 | 615 | 3620 |
 
 umbrette reads columns that are mapped into memory and as narrow as their values, and somebody has written
 each plan by hand. DuckDB parses, plans and optimizes SQL, which takes up to 3 ms of its times, and reads its own
@@ -56,11 +56,9 @@ replace the other.
 `build/umbrette tpch data/sf1` and `scripts/bench_duckdb.py 1 8` print the columns.
 
 - umbrette is faster on every query: at SF1 by a factor of 2 to 31 with one thread and 3 to 24 with eight, and
-  at SF10 by 2 to 16 with eight. The geometric means are 9, 9 and 6.
+  at SF10 by 2 to 16 with eight. The geometric means are 9.2, 9.5 and 6.5.
 - Compiling takes 1 to 8 us for a whole query.
-- Q13 and Q15 are slower with eight workers than with four (10.6 ms against 7.3 ms and 1.6 ms against 1.2 ms
-  at SF1). All workers add to the same few counters, and the performance and the efficiency cores take the
-  cache lines from each other. Sums per worker would avoid that, but are not implemented.
+- Q15 hardly gains from more than two workers, because like Q6 it is limited by memory.
 - Q16 hardly gains from more workers, because sorting and printing its 18,000 rows takes most of the time and
   one thread does it.
 
@@ -123,9 +121,9 @@ as long as the others.
 
 A pipeline runs on a `WorkerPool`. Every worker calls the same generated code with a state of its own, and
 the runtime adds the states up at the end, so generated code needs no locks and does not know about
-threads. The exception are sums in the entry of a hash table, which all workers share: those take an atomic
-instruction. Median in ms with strategy A for Q1 and C for Q3 and Q6, on the four performance and four
-efficiency cores of an M1:
+threads. The exception are sums in the entry of a table, which all workers share: those take an atomic
+instruction, or an array per worker (see below). Median in ms with strategy A for Q1 and C for Q3 and Q6, on
+the four performance and four efficiency cores of an M1:
 
 | Workers | Q1 SF1 | Q1 SF10 | Q3 SF1 | Q3 SF10 | Q6 SF1 | Q6 SF10 |
 |---|---|---|---|---|---|---|
@@ -151,6 +149,28 @@ Ways to share out the rows, 8 workers, median in ms, all with the same generated
 - Equal parts lose because the efficiency cores finish last.
 - Fibers pay off when tasks wait for each other. Generated code never waits, so they only add switches.
 - Shrinking blocks and work stealing tie. The former needs one atomic counter, so that is what we use.
+
+### Many rows for few entries
+
+Q13 counts the orders of each customer and Q15 adds up the revenue of each supplier, 10 and 22 rows per entry.
+If all workers add to the same table, the performance and the efficiency cores take its cache lines from each
+other, and eight workers are slower than four. So in these two plans `own` takes the place of `at`: each worker
+adds to an array of its own, and the runtime adds the arrays to the table at the end. Median in ms:
+
+| Workers | Q13 SF1, shared | own | Q13 SF10, shared | own | Q15 SF1, shared | own | Q15 SF10, shared | own |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 21.3 | 20.9 | 263 | 217 | 1.52 | 1.37 | 16.5 | 16.0 |
+| 2 | 12.1 | 11.2 | 147 | 122 | 1.29 | 1.13 | 12.2 | 12.2 |
+| 4 | 7.3 | 6.1 | 82 | 72 | 1.18 | 1.10 | 12.0 | 12.2 |
+| 8 | 10.6 | 4.7 | 87 | 59 | 1.58 | 1.10 | 14.8 | 12.5 |
+
+The arrays have to be small. With a copy of the whole table for each worker, 12 MB for Q13 at SF10, four workers
+took 105 ms, because the copies do not fit the L2 cache together. Therefore an array holds nothing but the sums,
+and a count has only one byte there: when it is full, the generated code adds 256 to the shared entry.
+
+The plan has to choose, because the number of rows that arrive is not known before. Q10 and Q11 have less than one
+row per entry. There, clearing and adding up the arrays takes longer than the atomic instructions: with eight
+workers at SF1, Q10 would take 2.8 ms instead of 2.3 and Q11 0.9 ms instead of 0.4.
 
 ## Joins
 

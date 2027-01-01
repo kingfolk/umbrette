@@ -76,6 +76,9 @@ struct WideState {
   Dec<0> sum;
   Count rows;
 };
+template <class P, class F> concept Reads = requires(P p, F f) { p.get(f); };
+static_assert(Reads<Place<WideState>, Count WideState::*> && !Reads<Sums<WideState>, Count WideState::*>,
+              "what a worker has added up is not the sum");
 
 struct WideData {
   std::vector<uint32_t> a, b;
@@ -1329,6 +1332,103 @@ void testDenseTable(Strategy strategy, WorkerPool& pool) {
   }, "value that is too large for half a pair");
 }
 
+/// Sums in arrays of the workers: counts that fill their byte, and entries that held something before.
+void testOwnSums(Strategy strategy, WorkerPool& pool) {
+  struct Entry { // no power of two
+    using Key = Dec<0>;
+    Dec<0> sum, product;
+    Count rows, before;
+    Stored<Flag, uint8_t> skipped;
+  };
+  struct Single {
+    using Key = Dec<0>;
+    Count rows;
+  };
+  struct State {
+    DenseTable<Entry> table;
+    DenseTable<Single> counts;
+    Count rows;
+  };
+  static_assert(sizeof(Entry) == 40);
+  constexpr uint32_t kKeys = 5000;
+  std::vector<uint32_t> a, b;
+  // Key 0 has 255 rows and so on, key 4 many, and key 5 none.
+  for (const size_t rows : {255, 256, 257, 512, 70'000}) a.resize(a.size() + rows, a.empty() ? 0 : a.back() + 1);
+  std::mt19937_64 rng(127);
+  while (a.size() < 200'000) a.push_back(static_cast<uint32_t>(6 + rng() % kKeys)); // some lie beyond the end
+  std::ranges::shuffle(a, rng);
+  for (size_t i = 0; i < a.size(); ++i) b.push_back(static_cast<uint32_t>(rng()));
+
+  Compiler compiler;
+  const auto plan = [](auto s) {
+    s.filter(s.at(&State::table, s[Wide::a]).unmarked(&Entry::skipped));
+    const auto e = s.own(&State::table, s[Wide::a]);
+    e[&Entry::sum] += s[Wide::b] * s[Wide::c];     // cannot overflow
+    e[&Entry::product] += s[Wide::b] * s[Wide::b]; // needs a check
+    ++e[&Entry::rows];
+    ++s.own(&State::counts, s[Wide::a])[&Single::rows];
+    ++s.state(&State::rows);
+  };
+  const auto pipeline = compiler.compile<Wide, State>(a.size(), strategy, plan);
+  const auto prepare = [&](State& state, WorkerPool& p) {
+    state.table.reserve(kKeys - 1, p);
+    state.counts.reserve(kKeys - 1, p);
+    for (uint32_t key = 0; key < kKeys; ++key) state.table[key] = {{key}, {2 * key}, {3 * key}, {4 * key}, {key % 10 == 9}};
+  };
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    State state;
+    checkThrows<std::logic_error>([&] { static_cast<void>(pipeline.run(WideData(a, b).view(), state, *p)); }, "own sums of a table that is not reserved");
+    prepare(state, *p);
+    check(pipeline.run(WideData(a, b).view(), state, *p) == Status::Overflow, "overflow in the array of a worker");
+  }
+
+  for (uint32_t& v : b) v >>= 9; // now even the squares fit
+  const WideData data(a, b);
+  State want;
+  prepare(want, WorkerPool::serial());
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] >= kKeys || want.table[a[i]].skipped.raw) continue;
+    Entry& e = want.table[a[i]];
+    e.sum.raw += uint64_t{b[i]} * 7, e.product.raw += uint64_t{b[i]} * b[i], ++e.rows.raw, ++want.counts[a[i]].rows.raw, ++want.rows.raw;
+  }
+  check(want.counts[0].rows.raw == 255 && want.counts[2].rows.raw == 257 && want.counts[5].rows.raw == 0, "the counts that are hard");
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    for (int i = 0; i < 5; ++i) { // from the second time on with memory that is not zero
+      State state;
+      prepare(state, *p);
+      check(pipeline.run(data.view(), state, *p) == Status::Ok && state.rows == want.rows, "pipeline with own sums");
+      check(std::memcmp(state.table.entries().data(), want.table.entries().data(), kKeys * sizeof(Entry)) == 0, "own sums");
+      check(std::memcmp(state.counts.entries().data(), want.counts.entries().data(), kKeys * sizeof(Single)) == 0, "own counts");
+    }
+    // One worker is enough for these, so the arrays of the others stay as they were after the last run.
+    State few;
+    prepare(few, *p);
+    few.table[a[0]].skipped = {};
+    check(pipeline.run(WideData({a[0], kKeys}, {1, 1}).view(), few, *p) == Status::Ok && few.rows.raw == 1, "one row");
+    uint64_t counted = 0;
+    for (const Single& s : few.counts.entries()) counted += s.rows.raw;
+    check(counted == 1, "arrays of workers without rows");
+
+    State state;
+    prepare(state, *p);
+    state.table[kKeys - 2].product.raw = ~0ull; // the last key that is not skipped
+    check(pipeline.run(data.view(), state, *p) == Status::Overflow, "overflow when the arrays are added up");
+  }
+
+  checkThrows<ir::CompileError>([&] {
+    (void)compiler.compile<Wide, State>(1, strategy, [](auto s) {
+      ++s.own(&State::table, s[Wide::a])[&Entry::rows];
+      s.filter(s.at(&State::table, s[Wide::b]).get(&Entry::rows) > Count{0});
+    });
+  }, "reading a field that has own sums");
+  checkThrows<ir::CompileError>([&] {
+    (void)compiler.compile<Wide, State>(1, strategy, [&](auto s) {
+      plan(s);
+      ++s.own(&State::counts, s[Wide::b])[&Single::rows];
+    });
+  }, "too many own sums");
+}
+
 /// Keys of 64 bits, and entries that are merged.
 void testMergedEntries(Strategy strategy, WorkerPool& pool) {
   struct Entry {
@@ -1484,6 +1584,7 @@ int main() {
     testText(s, pool);
     testComparisonsAndMaps(s);
     testDenseTable(s, pool);
+    testOwnSums(s, pool);
     testMergedEntries(s, pool);
     testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);

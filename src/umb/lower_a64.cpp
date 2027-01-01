@@ -129,8 +129,9 @@ private:
   struct Slot {
     uint32_t usesLeft = 0;
     uint8_t reg = kNone;   // holds the value
-    uint8_t fixed = kNone; // Load, Byte: column address; Element: array address; Sum, Count: accumulator;
-                           // Insert: end of the entries; Lookup: directory; At: first entry; Map: its bytes
+    uint8_t fixed = kNone; // Load, Byte: column address; Element: array address; Sum, Count: accumulator or the
+                           // worker's array of them; Insert: end of the entries; Lookup: directory; At: first
+                           // entry; Map: its bytes
     uint8_t extra = kNone; // Lookup: shift; Byte: start of the text; RowId: number of the vector's first row
   };
 
@@ -148,8 +149,8 @@ private:
     return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableAccess, cursor)));
   }
   static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kState; }
-  /// Whether other workers may add to the same field. A new entry belongs to the worker that inserts it, but
-  /// one that a lookup finds is shared.
+  /// Whether other workers may add to the same field, if the worker has no array for it. A new entry belongs to
+  /// the worker that inserts it, but one that a lookup finds is shared.
   bool isShared(const Inst& i) const {
     return isAccumulator(i) && i.b != ir::kState && (fn_[{i.b}].op == Op::Lookup || fn_[{i.b}].op == Op::At);
   }
@@ -191,6 +192,17 @@ private:
       a_.ldp(x(selection_), x(base), a64::ptr(morsel_, offsetof(Morsel, selection)));
     }
     a_.ldp(cursor_, end_, a64::ptr(morsel_, offsetof(Morsel, begin)));
+    if (!fn_.ownSums().empty()) {
+      const uint8_t arrays = allocTemp();
+      a_.ldr(x(arrays), a64::ptr(morsel_, offsetof(Morsel, own)));
+      int32_t at = 0;
+      for (uint32_t i = 0; i < insts.size(); ++i) {
+        if (!fn_.isOwnSum(insts[i])) continue;
+        a_.ldr(x(slots_[i].fixed = allocFixed()), a64::ptr(x(arrays), at));
+        at += sizeof(void*);
+      }
+      freeTemp(arrays);
+    }
     a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
     for (uint32_t i = 0; i < insts.size(); ++i)
       if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
@@ -216,6 +228,7 @@ private:
       if (!s.usesLeft) continue;
       switch (inst.op) {
       case Op::At:
+        if (inst.bytes) break;
         s.fixed = allocFixed();
         a_.ldr(x(s.fixed), a64::ptr(state_, static_cast<int32_t>(inst.b + offsetof(DenseAccess, entries))));
         break;
@@ -414,6 +427,8 @@ private:
       }
     } else if (inRegister(i)) {
       accumulate(i, x(s.fixed));
+    } else if (fn_.isOwnSum(i)) {
+      accumulateOwn(i, x(s.fixed));
     } else if (isShared(i)) {
       accumulateShared(i);
     } else if (isAccumulator(i)) {
@@ -448,17 +463,22 @@ private:
     a_.b_hs(nextRow_);
     if (s.usesLeft) {
       s.reg = t;
-      const unsigned stride = i.offset;
-      if (std::has_single_bit(stride)) {
-        a_.add(x(t), x(s.fixed), x(key), a64::lsl(std::countr_zero(stride)));
-      } else {
-        a_.mov(x(t), stride);
-        a_.madd(x(t), x(key), x(t), x(s.fixed));
-      }
+      if (i.bytes) a_.mov(x(t), x(key));
+      else entryAddress(x(t), x(s.fixed), x(key), i.offset);
     } else {
       freeTemp(t);
     }
     done({i.a});
+  }
+
+  /// `to` may not be one of the other two.
+  void entryAddress(const Gp& to, const Gp& entries, const Gp& key, unsigned stride) {
+    if (std::has_single_bit(stride)) {
+      a_.add(to, entries, key, a64::lsl(std::countr_zero(stride)));
+    } else {
+      a_.mov(to, stride);
+      a_.madd(to, key, to, entries);
+    }
   }
 
   void emitField(const Inst& i, Slot& s) {
@@ -676,6 +696,39 @@ private:
     }
   }
 
+  /// Adds to the worker's array, in which the entry's key is the index.
+  void accumulateOwn(const Inst& i, const Gp& array) {
+    const uint8_t key = get({i.b});
+    prepare(i);
+    const uint8_t t = allocTemp();
+    if (i.op == Op::Sum) {
+      const auto sum = a64::ptr(array, x(key), a64::lsl(3));
+      a_.ldr(x(t), sum);
+      accumulate(i, x(t));
+      a_.str(x(t), sum);
+    } else {
+      needAtomics();
+      const asmjit::Label counted = a_.new_label();
+      const auto count = a64::ptr(array, x(key));
+      a_.ldrb(w(t), count);
+      a_.add(w(t), w(t), 1);
+      a_.strb(w(t), count);
+      a_.tbz(w(t), 8, counted);
+      // The byte is zero again, and t holds what has to be added to the entry instead.
+      const Inst& at = fn_[{i.b}];
+      const uint8_t entries = allocTemp(), field = allocTemp();
+      a_.ldr(x(entries), a64::ptr(state_, static_cast<int32_t>(at.b + offsetof(DenseAccess, entries))));
+      entryAddress(x(field), x(entries), x(key), at.offset);
+      a_.add(x(field), x(field), unsigned{i.offset});
+      a_.stadd(x(t), a64::ptr(x(field)));
+      freeTemp(field);
+      freeTemp(entries);
+      a_.bind(counted);
+    }
+    freeTemp(t);
+    done({i.b});
+  }
+
   /// Adds with one atomic instruction. Pipelines with a lookup are never branchless, so there is no mask.
   void accumulateShared(const Inst& i) {
     needAtomics();
@@ -795,6 +848,9 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   if (fn.tables().size() > PipelineCode::kMaxTables) throw CompileError("pipeline uses too many hash tables");
   result.tableCount = static_cast<uint32_t>(fn.tables().size());
   std::ranges::copy(fn.tables(), result.tables.begin());
+  if (fn.ownSums().size() > PipelineCode::kMaxOwnSums) throw CompileError("pipeline has too many sums of its own");
+  result.ownSumCount = static_cast<uint32_t>(fn.ownSums().size());
+  std::ranges::copy(fn.ownSums(), result.ownSums.begin());
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.
   if (const auto err = b.runtime.add(&result.memory, &b.code); err != asmjit::Error::kOk)
     throw CompileError(std::format("asmjit: cannot publish code, error {}", static_cast<unsigned>(err)));

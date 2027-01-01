@@ -258,6 +258,18 @@ private:
   ir::ValueId address_;
 };
 
+/// An entry whose sums can be added to, but not read.
+template <class T>
+class Sums {
+public:
+  explicit Sums(Place<T> place) : place_(place) {}
+  template <class L>
+  Ref<L> operator[](L T::*field) const { return place_[field]; }
+
+private:
+  Place<T> place_;
+};
+
 /// How many combinations the schema bounds of some key columns allow.
 template <class... C>
 constexpr size_t groupCount(const C&... keys) {
@@ -348,6 +360,14 @@ public:
     return {fn_, fn_->at(offsetOf(table), sizeof(Entry), fn_->constant(key.raw))};
   }
 
+  /// The same, but each worker adds to arrays of its own, which are added to the entries at the end. This is
+  /// faster if there are many rows for each entry, because workers that add to the same entries wait for each
+  /// other's cache lines. With few rows it is slower: the arrays have to be cleared and added up.
+  template <class Entry>
+  Sums<Entry> own(DenseTable<Entry> State::*table, Val<typename Entry::Key> key) const {
+    return Sums<Entry>({fn_, fn_->at(offsetOf(table), sizeof(Entry), key.id(), true)});
+  }
+
   template <class L>
   Ref<L> state(L State::*field) const {
     static_assert(sizeof(L) == sizeof(uint64_t));
@@ -398,13 +418,16 @@ constexpr const char* name(Strategy s) {
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
   static constexpr size_t kMaxTables = 6;
+  static constexpr size_t kMaxOwnSums = 4;
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
   uint32_t tableCount = 0;
+  uint32_t ownSumCount = 0;
   uint32_t columns = 0; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
   std::array<ir::Table, kMaxTables> tables{};
+  std::array<ir::OwnSum, kMaxOwnSums> ownSums{};
   std::optional<TextFilter> text;
 };
 

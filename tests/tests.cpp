@@ -18,6 +18,7 @@
 #include "queries/q3.h"
 #include "queries/q6.h"
 #include "queries/tiny.h"
+#include "umb/memory.h"
 
 using namespace umb;
 
@@ -60,6 +61,23 @@ static_assert(Counts<Ref<Count>> && !Counts<Ref<Dec<4>>>);
 template <class S, class K> concept LooksUp = requires(S s, K k) { s.lookup(&Q3State::orders, k); };
 static_assert(LooksUp<Scan<Orders, Q3State>, Val<Key<Orders>>>);
 static_assert(!LooksUp<Scan<Orders, Q3State>, Val<Key<Customer>>>, "keys of different tables do not join");
+
+// What an entry with a computed layout allows depends on how the plan got it.
+template <class E, class F> concept Gets = requires(E e, F f) { e.get(f); };
+template <class E, class F, class V> concept Sets = requires(E e, F f, V v) { e.set(f, v); };
+template <class E, class F> concept Updates = requires(E e, F f) { ++e[f]; };
+using DateField = Field<Date, uint16_t>;
+using RowsField = AggregateField<CountRows>;
+static_assert(Gets<EntryRef<Access::Read>, DateField> && Gets<EntryRef<Access::Update>, DateField> && Gets<EntryRef<Access::Write>, DateField>);
+static_assert(!Sets<EntryRef<Access::Read>, DateField, Date> && !Sets<EntryRef<Access::Update>, DateField, Date> &&
+              Sets<EntryRef<Access::Write>, DateField, Date> && Sets<EntryRef<Access::Write>, DateField, Val<Date>>);
+static_assert(!Updates<EntryRef<Access::Read>, RowsField> && Updates<EntryRef<Access::Update>, RowsField> && Updates<EntryRef<Access::Write>, RowsField>);
+static_assert(!Sets<EntryRef<Access::Write>, DateField, Dec<0>>, "a number is not a date");
+static_assert(!Sets<EntryRef<Access::Write>, RowsField, Count> && !Gets<EntryRef<Access::Write>, RowsField>, "an aggregate has operations of its own");
+static_assert(!std::is_copy_constructible_v<Layout> && !std::is_copy_constructible_v<QueryState>);
+template <class S, class T, class K> concept Finds = requires(S s, T t, K k) { s.lookup(t, k), s.update(t, k), s.insert(t, k); };
+static_assert(Finds<Scan<Orders, QueryState>, HashTableSlot<Key<Orders>>, Val<Key<Orders>>> &&
+              !Finds<Scan<Orders, QueryState>, HashTableSlot<Key<Orders>>, Val<Key<Customer>>>);
 
 static_assert(std::same_as<decltype(0.05_dec), Dec<2>> && (0.05_dec).raw == 5 && (24_dec).raw == 24);
 static_assert(date(1992, 1, 1).raw == 0 && date(1994, 1, 1).raw == 731 && date(1998, 12, 31).raw == 2556);
@@ -190,13 +208,14 @@ void testQ6Edges(Strategy strategy) {
   checkThrows<std::invalid_argument>([&] { (void)small.run(data.view(), state); }, "more rows than compiled for");
 }
 
-/// A morsel must read exactly rows [begin, end) and add to what the state already holds.
+/// A morsel must read exactly rows [begin, end) and add to what the frame already holds.
 void testMorsels(Strategy strategy) {
   const LineitemData data(1000, 5);
   const auto view = data.view();
   Compiler compiler;
   const auto pipeline = compiler.compile<Lineitem, Q6State>(1000, strategy, [](auto s) { planQ6(s, {}); });
-  Q6State state;
+  Q6State state; // laid out like the frame: the revenue at 0, the count at 8
+  check(pipeline.code().frameBytes == sizeof state, "the frame of Q6");
   for (uint64_t begin = 0, step = 1; begin < 1000; begin += step, step = step * 2 + 1) {
     const uint64_t end = std::min<uint64_t>(begin + step, 1000);
     Morsel m{view.pointers(), begin, end};
@@ -964,13 +983,13 @@ void testSavedRegisters(Strategy strategy) {
   const LineitemData data(1000, 43);
   Compiler compiler;
   const auto pipeline = compiler.compile<Lineitem, Q1State>(1000, strategy, [](auto s) { planQ1(s, {}); });
-  Q1State state{};
+  std::vector<uint64_t> frame(pipeline.code().frameBytes / sizeof(uint64_t));
   std::array<uint16_t, 1000> all;
   std::iota(all.begin(), all.end(), uint16_t{0});
   const auto view = data.view();
   const Morsel m{view.pointers(), 0, 1000, all.data(), 0};
   std::array<uint64_t, 10> registers{};
-  callWithKnownRegisters(pipeline.code().fn, &m, &state, registers.data());
+  callWithKnownRegisters(pipeline.code().fn, &m, frame.data(), registers.data());
   check(registers == std::array<uint64_t, 10>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, "x19 to x28 are restored");
   check(pipeline.code().fn != pipeline.code().memory, "Q1 needs callee-saved registers, else this tests nothing");
 }
@@ -1785,11 +1804,370 @@ void testTinyTpch(Strategy strategy, WorkerPool& pool) {
   Compiler compiler;
   for (const auto& [prices, results] : {std::pair{TinyTpch::Prices::Usual, &want}, {TinyTpch::Prices::Zero, &wantFree}}) {
     const TinyTpch tiny(prices);
-    for (const Query& query : tpchQueries()) {
-      const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
-      for (WorkerPool* p : {&WorkerPool::serial(), &pool})
-        check(compiled->run(*p) == results->at(query.name), std::format("{} on the tiny database{}", query.name, results == &want ? "" : " without prices"));
+    for (const auto queries : {tpchQueries(), layoutQueries()}) {
+      for (const Query& query : queries) {
+        const auto compiled = query.compile(compiler, tiny.view(), strategy, 0);
+        for (WorkerPool* p : {&WorkerPool::serial(), &pool})
+          check(compiled->run(*p) == results->at(query.name.substr(0, query.name.find('-'))),
+                std::format("{} on the tiny database{}", query.name, results == &want ? "" : " without prices"));
+      }
     }
+  }
+}
+
+// ---- Computed layouts ------------------------------------------------------------------------------
+
+void testLayout() {
+  using ir::CompileError;
+  {
+    Layout layout;
+    const auto a = layout.field<Date, uint16_t>();
+    const auto b = layout.field<Dec<0>, uint8_t>();
+    const auto sum = layout.aggregate<Sum<Dec<4>>>();
+    const auto c = layout.field<Dec<0>, uint8_t>();
+    const auto packed = layout.field<Dec<0>, uint32_t>(1);
+    checkThrows<CompileError>([&] { layout.offsetOf(a); }, "an offset before the layout is frozen");
+    checkThrows<CompileError>([&] { layout.stride(); }, "a stride before the layout is frozen");
+    layout.freeze();
+    check(layout.offsetOf(a) == 0 && layout.offsetOf(b) == 2 && layout.offsetOf(sum) == 8 && layout.offsetOf(c) == 16 &&
+              layout.offsetOf(packed) == 17 && layout.stride() == 24 && layout.alignment() == 8, "offsets and padding");
+    checkThrows<CompileError>([&] { layout.field<Date>(); }, "a field after the layout is frozen");
+    checkThrows<CompileError>([&] { layout.freeze(); }, "freezing twice");
+
+    std::array<std::byte, 24> entry{};
+    const uint32_t raw = 0x01020304;
+    std::memcpy(entry.data() + 17, &raw, sizeof raw);
+    check(layout.reader(packed)(entry.data()).raw == raw && layout.reader(sum)(entry.data()).raw == 0, "readers");
+
+    Layout other;
+    const auto foreign = other.field<Date, uint16_t>();
+    other.freeze();
+    checkThrows<CompileError>([&] { layout.offsetOf(foreign); }, "a field of another layout");
+    checkThrows<CompileError>([&] { other.offsetOf(a); }, "a field of another layout");
+    checkThrows<CompileError>([&] { other.offsetOf(Field<Date, uint16_t>()); }, "a field of no layout");
+    const Layout moved = std::move(layout);
+    check(moved.offsetOf(c) == 16, "fields follow a layout that moves");
+    checkThrows<CompileError>([&] { layout.offsetOf(a); }, "a field of a layout that was moved away");
+    checkThrows<CompileError>([&] { layout.field<Date>(); }, "a new field of a layout that was moved away");
+  }
+  for (const uint32_t alignment : {1u, 8u, 64u}) {
+    Layout layout;
+    for (int i = 0; i < 6; ++i) layout.aggregate<CountRows>();
+    layout.freeze(alignment);
+    check(layout.stride() == (alignment == 64 ? 64 : 48), "the stride is a multiple of the alignment");
+  }
+  for (const uint32_t alignment : {0u, 3u, 12u}) {
+    checkThrows<CompileError>([&] { Layout().field<Date>(alignment); }, "a field with an impossible alignment");
+    checkThrows<CompileError>([&] { Layout().freeze(alignment); }, "an impossible alignment");
+  }
+  {
+    HashEntryLayout<Key<Customer>> customer;
+    HashEntryLayout<Key<Orders>> order;
+    HashEntryLayout<Dec<0>, uint64_t> wide;
+    const auto key = order.key;
+    const auto orderdate = order.field<Date, uint16_t>();
+    const auto shippriority = order.field<Dec<0>, uint8_t>();
+    const auto revenue = order.aggregate<Sum<Dec<4>>>();
+    const auto rows = order.aggregate<CountRows>();
+    customer.freeze(), order.freeze(), wide.freeze();
+    check(customer.stride() == sizeof(CustomerEntry) && order.stride() == sizeof(OrderEntry) && wide.stride() == sizeof(WideHeader), "the entries of Q3");
+    check(order.offsetOf(key) == offsetof(EntryHeader, key) && order.offsetOf(orderdate) == offsetOf(&OrderEntry::orderdate) &&
+              order.offsetOf(shippriority) == offsetOf(&OrderEntry::shippriority) && order.offsetOf(revenue) == offsetOf(&OrderEntry::revenue) &&
+              order.offsetOf(rows) == offsetOf(&OrderEntry::rows), "the fields of an order");
+  }
+  {
+    const auto group = [](auto... field) {
+      Layout layout;
+      (field(layout), ...);
+      return layout;
+    };
+    const auto count = [](Layout& l) { l.aggregate<CountRows>(); };
+    StateLayout state;
+    checkThrows<CompileError>([&] { state.groups(group(), 1); }, "groups without fields");
+    checkThrows<CompileError>([&] { state.groups(group(count), 0); }, "no groups");
+    checkThrows<CompileError>([&] { state.groups(group(count, [](Layout& l) { l.field<Date>(); }), 1); }, "groups with a field that nobody merges");
+    checkThrows<CompileError>([&] { state.groups(group(count), uint64_t{1} << 28); }, "more than 2 GiB of groups");
+    checkThrows<CompileError>([&] { state.groups(group(count), ~0ull / 8 + 2); }, "groups whose size exceeds 64 bits");
+    const auto half = (uint64_t{1} << 27) - 1;
+    state.groups(group(count), half);
+    state.groups(group(count), half);
+    checkThrows<CompileError>([&] { state.groups(group(count), half); }, "more than 2 GiB of slots");
+  }
+}
+
+/// The plans of Q6, Q1 and Q3 without structs have to become the same code as those with structs.
+void testLayoutCode(Strategy strategy) {
+  struct Compiled {
+    std::string ir;
+    std::vector<uint32_t> code;
+    std::vector<ir::Merge> merges;
+    std::vector<ir::Table> tables;
+    uint32_t frameBytes;
+  };
+  const TinyTpch tiny;
+  Compiler compiler;
+  const auto compile = [&](std::string_view name) {
+    std::vector<Compiled> all;
+    compiler.onCompile = [&](const char*, const ir::Function& fn) {
+      const auto code = compiler.lastCode();
+      all.push_back({fn.dump(), {code.begin(), code.end()}, {fn.merges().begin(), fn.merges().end()}, {fn.tables().begin(), fn.tables().end()}, fn.frameBytes()});
+    };
+    for (const auto queries : {tpchQueries(), layoutQueries()})
+      for (const Query& q : queries)
+        if (q.name == name) q.compile(compiler, tiny.view(), strategy, 0);
+    return all;
+  };
+  std::map<std::string, std::vector<Compiled>> layouts;
+  for (const std::string name : {"q6", "q1", "q3"}) {
+    const auto structs = compile(name);
+    const auto& computed = layouts[name] = compile(name + "-layout");
+    check(!structs.empty() && std::ranges::equal(structs, computed, {}, &Compiled::ir, &Compiled::ir), name + ": IR of both plans");
+    check(std::ranges::equal(structs, computed, {}, &Compiled::code, &Compiled::code), name + ": machine code of both plans");
+  }
+  const auto isMerge = [](const ir::Merge& m, uint32_t frameOffset, Cells cells) {
+    return m.frameOffset == frameOffset && m.kind == &kAddition && m.cells.bytes == cells.bytes && m.cells.stride == cells.stride && m.cells.count == cells.count;
+  };
+  const Compiled &q6 = layouts["q6"].at(0), &q1 = layouts["q1"].at(0);
+  check(q6.frameBytes == 16 && q6.merges.size() == 1 && isMerge(q6.merges[0], 0, {16, 0, 1}), "Q6 merges both of its aggregates at once");
+  check(q1.merges.size() == 1 && isMerge(q1.merges[0], q1.frameBytes - 180 * 64, {48, 64, 180}), "Q1 merges 48 of the 64 bytes of a group");
+  const auto& q3 = layouts["q3"];
+  check(q3.size() == 3 && q3[0].frameBytes == 24 && q3[1].frameBytes == 48 && q3[2].frameBytes == 24, "Q3 binds the tables that a pipeline uses");
+  check(q3[1].tables.at(1).stateOffset == q3[2].tables.at(0).stateOffset && q3[1].tables[1].frameOffset == 24 && q3[2].tables[0].frameOffset == 0,
+        "the orders lie elsewhere in every frame");
+}
+
+/// What has to be rejected before there is any code.
+void testLayoutErrors(Strategy strategy) {
+  StateLayout layout, other;
+  HashEntryLayout<Dec<0>> entry, second, tight;
+  const auto value = entry.field<Dec<0>, uint32_t>();
+  const auto sum = entry.aggregate<Sum<Dec<0>>>();
+  const auto foreign = second.field<Dec<0>, uint32_t>();
+  const auto foreignSum = second.aggregate<Sum<Dec<0>>>();
+  const auto unaligned = tight.aggregate<CountRows>(4); // at 12
+  const auto items = layout.hashTable(std::move(entry));
+  const auto tightItems = layout.hashTable(std::move(tight));
+  layout.hashTable(std::move(second));
+  Layout group;
+  const auto groupRows = group.aggregate<CountRows>();
+  const auto groups = layout.groups(std::move(group), 1);
+  const auto total = layout.aggregate<Sum<Dec<0>>>();
+  const auto elsewhere = other.aggregate<Sum<Dec<0>>>();
+  const auto otherItems = other.hashTable(HashEntryLayout<Dec<0>>());
+  const auto otherGroups = other.groups([] { Layout l; l.aggregate<CountRows>(); return l; }(), 1);
+
+  Compiler compiler;
+  const auto compile = [&](auto plan) { compiler.compile<Wide, QueryState>(10, strategy, plan, nullptr, layout); };
+  const auto fails = [&](const char* what, auto plan, std::source_location at = std::source_location::current()) {
+    checkThrows<ir::CompileError>([&] { compile(plan); }, what, at);
+  };
+  fails("a layout that is not frozen", [&](auto s) { s[total] += s[Wide::a]; });
+  layout.freeze(), other.freeze();
+  compile([&](auto s) { s[total] += s[Wide::a]; });
+  fails("an aggregate of another state", [&](auto s) { s[elsewhere] += s[Wide::a]; });
+  fails("an aggregate of a group without the group", [&](auto s) { ++s[groupRows]; });
+  fails("a hash table of another state", [&](auto s) { s.insert(otherItems, s[Wide::a]); });
+  fails("groups of another state", [&](auto s) { s.groupBy(otherGroups, s[Wide::c]); });
+  fails("too few groups", [&](auto s) { s.groupBy(groups, s[Wide::a]); });
+  fails("an aggregate of the state in a group", [&](auto s) { s.groupBy(groups, s[Wide::c])[total] += s[Wide::a]; });
+  fails("reading a field of another entry", [&](auto s) { s.filter(s.lookup(items, s[Wide::a]).get(foreign) == 1_dec); });
+  fails("writing a field of another entry", [&](auto s) { s.insert(items, s[Wide::a]).set(foreign, s[Wide::b]); });
+  fails("updating a field of another entry", [&](auto s) { s.update(items, s[Wide::a])[foreignSum] += s[Wide::b]; });
+  fails("an atomic update of an unaligned field", [&](auto s) { ++s.update(tightItems, s[Wide::a])[unaligned]; });
+  compile([&](auto s) { ++s.insert(tightItems, s[Wide::a])[unaligned]; }); // nobody else knows the entry
+  fails("reading a field that the pipeline aggregates", [&](auto s) {
+    s.update(items, s[Wide::a])[sum] += s[Wide::b];
+    s.filter(s.lookup(items, s[Wide::a]).get(value) == 1_dec);
+    s.insert(items, s[Wide::a]);
+  });
+  Program<QueryState> program(compiler, strategy);
+  const auto rows = program.slots().aggregate<CountRows>();
+  program.scan(WideData({1}, {1}).view(), [&](auto s) { ++s[rows]; });
+  checkThrows<ir::CompileError>([&] { program.slots().aggregate<CountRows>(); }, "a slot after the first scan");
+
+  const auto function = [](auto f) {
+    ir::Function fn(std::pmr::get_default_resource(), 10);
+    f(fn, fn.load(0, 4, {0, 9}));
+  };
+  const auto rejects = [&](const char* what, auto f) { checkThrows<ir::CompileError>([&] { function(f); }, what); };
+  function([](ir::Function& fn, auto v) { fn.sum(fn.at(0, 16, v), 8, v); });
+  rejects("an atomic sum at 4", [](ir::Function& fn, auto v) { fn.sum(fn.at(0, 16, v), 4, v); });
+  rejects("an atomic count in entries of 12 bytes", [](ir::Function& fn, auto v) { fn.count(fn.lookup(0, 12, v, 4), 0); });
+  rejects("an atomic minimum at 2", [](ir::Function& fn, auto v) { fn.extreme(ir::Op::Min, fn.at(0, 16, v), 2, 4, v); });
+  function([](ir::Function& fn, auto v) { fn.extreme(ir::Op::Min, fn.at(0, 12, v), 4, 4, v); });
+  const auto sums = [](uint32_t n) { return [n](ir::Function& fn, auto v) { for (uint32_t i = 0; i < n; ++i) fn.sum({ir::kFrame}, 8 * i, v); }; };
+  function(sums(64));
+  rejects("more sums than the head of a frame can hold", sums(65));
+  function([](ir::Function& fn, auto v) { fn.element(v, 0, 64, 1 << 24), fn.element(v, 8, 64, 1 << 23); });
+  rejects("arrays of more than 2 GiB", [](ir::Function& fn, auto v) { fn.element(v, 0, 64, 1 << 24), fn.element(v, 8, 64, 1 << 24); });
+}
+
+/// Aggregates that a pipeline updates in any order and several times. Everything arrives in the state once, and
+/// what lies between stays as it is.
+void testMerges(Strategy strategy, WorkerPool& pool) {
+  constexpr size_t kFields = 6;
+  struct Group {
+    std::array<uint64_t, kFields> sums;
+    uint64_t other;
+  };
+  const auto columns = [](size_t rows) {
+    std::vector<uint32_t> a(rows), b(rows);
+    for (size_t i = 0; i < rows; ++i) a[i] = static_cast<uint32_t>(i % 1000), b[i] = static_cast<uint32_t>(i % 3);
+    return WideData(a, b);
+  };
+  struct State {
+    uint64_t before;
+    std::array<uint64_t, kFields> sums;
+    std::array<Group, 3> groups;
+    uint64_t after;
+  };
+  const WideData data = columns(100'000);
+  Compiler compiler;
+  std::mt19937_64 rng(151);
+  for (int round = 0; round < 20; ++round) {
+    std::vector<size_t> order(kFields + 3);
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i % kFields; // three of them come twice
+    std::ranges::shuffle(order, rng);
+    order.resize(1 + rng() % order.size());
+    std::vector<ir::Merge> merges;
+    compiler.onCompile = [&](const char*, const ir::Function& fn) { merges.assign(fn.merges().begin(), fn.merges().end()); };
+    const auto pipeline = compiler.compile<Wide, State>(data.a.size(), strategy, [&](auto s) {
+      ir::Function& fn = *s[Wide::a].function();
+      s.filter(s[Wide::a] >= 10_dec);
+      const auto group = fn.element(fn.map(s[Wide::c].id(), std::array<uint8_t, 1>{1}), offsetOf(&State::groups) + sizeof(Group), sizeof(Group), 2);
+      for (const size_t i : order) {
+        fn.sum({ir::kFrame}, static_cast<uint32_t>(offsetOf(&State::sums) + 8 * i), s[Wide::a].id());
+        fn.sum(group, static_cast<uint32_t>(8 * i), s[Wide::b].id());
+      }
+    });
+    compiler.onCompile = nullptr;
+    size_t fields = 0;
+    for (const ir::Merge& m : merges) fields += m.cells.bytes / 8;
+    std::ranges::sort(order);
+    State want{.before = 1, .sums = {}, .groups = {}, .after = 2};
+    for (Group& g : want.groups) g.other = 3, g.sums.fill(4);
+    want.sums.fill(5);
+    State got = want;
+    for (size_t r = 0; r < data.a.size(); ++r)
+      for (const size_t i : order)
+        if (data.a[r] >= 10) want.sums[i] += data.a[r], want.groups[1].sums[i] += data.b[r];
+    order.erase(std::ranges::unique(order).begin(), order.end());
+    check(fields == 2 * order.size(), "each field is merged once");
+    WorkerPool& p = round % 2 ? pool : WorkerPool::serial();
+    check(pipeline.run(data.view(), got, p) == Status::Ok && std::memcmp(&got, &want, sizeof got) == 0, std::format("merges, round {}", round));
+  }
+  checkThrows<ir::CompileError>([&] {
+    compiler.compile<Wide, State>(1, strategy, [&](auto s) {
+      ir::Function& fn = *s[Wide::a].function();
+      const auto group = fn.element(fn.constant(0), 0, 512, 1);
+      for (uint32_t i = 0; i < 17; ++i) fn.sum(group, 16 * i, s[Wide::a].id());
+    });
+  }, "aggregates that are too scattered");
+}
+
+/// Counts like CountRows, but begins at one and knows how many of its kind there are.
+struct Tracked {
+  using Input = Count;
+  static inline std::atomic<int64_t> live = 0, made = 0;
+  static void each(std::byte* at, const Cells& cells, auto f) {
+    for (uint32_t i = 0; i < cells.count; ++i)
+      for (uint32_t field = 0; field < cells.bytes; field += 8) f(*reinterpret_cast<uint64_t*>(at + i * cells.stride + field), i * cells.stride + field);
+  }
+  static constexpr Aggregation kKind{
+      .initialize = [](std::byte* at, const Cells& cells) noexcept { each(at, cells, [](uint64_t& v, size_t) { v = 1, ++live, ++made; }); },
+      .merge = [](std::byte* into, const std::byte* from, const Cells& cells) noexcept {
+        each(into, cells, [&](uint64_t& v, size_t offset) { v += *reinterpret_cast<const uint64_t*>(from + offset) - 1; });
+        return cells.bytes == 8; // the tests have no two of them next to each other, so the others are of another kind
+      },
+      .destroy = [](std::byte* at, const Cells& cells) noexcept { each(at, cells, [](uint64_t& v, size_t) { v = 0, --live; }); }};
+  static Count finalize(uint64_t state) { return {state - 1}; }
+};
+static_assert(Aggregate<Tracked> && Aggregate<CountRows> && !Aggregate<Count>);
+
+/// Executions that end early give everything back, and the next one starts from nothing.
+void testAbortedExecution(Strategy strategy, WorkerPool& pool) {
+  constexpr uint32_t m = UINT32_MAX;
+  constexpr size_t kItems = 60'000, kRows = 150'000, kKeys = 80'000;
+  WideData items{std::vector<uint32_t>(kItems), std::vector<uint32_t>(kItems)}, sales{std::vector<uint32_t>(kRows), std::vector<uint32_t>(kRows)};
+  for (size_t i = 0; i < kItems; ++i) items.a[i] = static_cast<uint32_t>(3 * i + 1), items.b[i] = static_cast<uint32_t>(i % 100);
+  for (size_t i = 0; i < kRows; ++i) sales.a[i] = static_cast<uint32_t>(i * 7919 % kKeys), sales.b[i] = static_cast<uint32_t>(i % 1000);
+
+  Compiler compiler;
+  Program<QueryState> program(compiler, strategy);
+  HashEntryLayout<Dec<0>> entry;
+  const auto key = entry.key;
+  const auto price = entry.field<Dec<0>, uint32_t>();
+  const auto squares = entry.aggregate<Sum<Dec<0>>>();
+  const auto rows = entry.aggregate<CountRows>();
+  const auto table = program.slots().hashTable(std::move(entry));
+  Layout group;
+  const auto groupRows = group.aggregate<Tracked>();
+  const auto groupSum = group.aggregate<Sum<Dec<0>>>();
+  const auto groups = program.slots().groups(std::move(group), 1);
+  const auto matches = program.slots().aggregate<Tracked>();
+  checkThrows<ir::CompileError>([&] {
+    HashEntryLayout<Dec<0>> e;
+    e.aggregate<Tracked>();
+    program.slots().hashTable(std::move(e));
+  }, "a hash table with aggregates that it cannot initialize");
+
+  program.scan(items.view(), [&](auto s) {
+    const auto g = s.groupBy(groups, s[Wide::c]);
+    g[groupSum] += s[Wide::b] * s[Wide::b];
+    ++g[groupRows];
+    s.insert(table, s[Wide::a]).set(price, s[Wide::b]);
+  });
+  program.scan(sales.view(), [&](auto s) {
+    const auto e = s.update(table, s[Wide::a]);
+    e[squares] += s[Wide::b] * s[Wide::b];
+    ++e[rows];
+    ++s[matches];
+  });
+
+  const auto isRight = [&](WorkerPool& p) {
+    const auto state = program.run(p);
+    std::unordered_map<uint64_t, std::array<uint64_t, 3>> want; // by key: price, squares and rows
+    uint64_t sum = 0, found = 0;
+    for (size_t i = 0; i < kItems; ++i) want[items.a[i]] = {items.b[i], 0, 0}, sum += uint64_t{items.b[i]} * items.b[i];
+    for (size_t i = 0; i < kRows; ++i)
+      if (const auto e = want.find(sales.a[i]); e != want.end()) e->second[1] += uint64_t{sales.b[i]} * sales.b[i], ++e->second[2], ++found;
+    const Layout &layout = state->layout()[table].entry, &inGroup = state->layout()[groups].group;
+    bool right = (*state)[table].size() == kItems && (*state)[matches].raw == found && inGroup.reader(groupRows)(state->group(groups, 0)).raw == kItems &&
+                 inGroup.reader(groupSum)(state->group(groups, 0)).raw == sum;
+    (*state)[table].forEachRange(0, kItems, [&](const std::byte* e, const std::byte* last) {
+      for (; e != last; e += layout.stride())
+        right &= want.at(layout.reader(key)(e).raw) == std::array{layout.reader(price)(e).raw, layout.reader(squares)(e).raw, layout.reader(rows)(e).raw};
+    });
+    return right;
+  };
+  const size_t before = memoryInUse();
+  for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+    const auto givesBack = [&](const char* what) {
+      check(Tracked::live == 0, std::format("{}: aggregates are destroyed", what));
+      check(memoryInUse() == before, std::format("{}: memory of tables is given back", what));
+    };
+    const auto aborts = [&]<class E>(std::type_identity<E>, const char* what, uint32_t& x, uint32_t& y, uint32_t value) {
+      const uint32_t oldX = std::exchange(x, value), oldY = std::exchange(y, value);
+      checkThrows<E>([&] { program.run(*p); }, what);
+      givesBack(what);
+      x = oldX, y = oldY;
+      check(isRight(*p), std::format("{}: the next execution", what));
+      givesBack("the next execution");
+    };
+    const size_t late = kItems - 5;
+    aborts(std::type_identity<std::overflow_error>(), "overflow while a table is filled", items.b[7], items.b[late], m);
+    aborts(std::type_identity<std::runtime_error>(), "keys that are not unique", items.a[7], items.a[late], 5);
+    aborts(std::type_identity<std::overflow_error>(), "overflow while a table is used", sales.b[2], sales.b[2 + kKeys], m); // both have a partner, the same
+  }
+
+  // Frames belong to workers that get rows, not to all of them.
+  for (const size_t n : {size_t{0}, size_t{100}}) {
+    WideData few{std::vector<uint32_t>(items.a.begin(), items.a.begin() + static_cast<ptrdiff_t>(n)), std::vector<uint32_t>(n)};
+    Program<QueryState> small(compiler, strategy);
+    const auto count = small.slots().aggregate<Tracked>();
+    small.scan(few.view(), [&](auto s) { ++s[count]; });
+    Tracked::made = 0;
+    check((*small.run(pool))[count].raw == n && Tracked::made == (n ? 2 : 1), std::format("frames for {} rows", n));
   }
 }
 
@@ -1870,6 +2248,7 @@ int main() {
   testSqlTypes();
   testLikePattern();
   testMissingColumns();
+  testLayout();
   WorkerPool pool(6);
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
@@ -1897,6 +2276,10 @@ int main() {
     testSumBounds(s, pool);
     testNullAndZero(s, pool);
     testTinyTpch(s, pool);
+    testLayoutCode(s);
+    testLayoutErrors(s);
+    testMerges(s, pool);
+    testAbortedExecution(s, pool);
     testManyConstants(s);
     testReusedMemory<EntryWith<uint32_t, 1>>(s);
     testReusedMemory<EntryWith<uint32_t, 2>>(s);

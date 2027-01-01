@@ -1,6 +1,7 @@
 #pragma once
 // A query as a sequence of pipelines over the TPC-H tables, and what the command line needs to know about it.
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "umb/codegen.h"
+#include "umb/layout_scan.h"
 
 namespace umb {
 
@@ -65,23 +67,14 @@ private:
   MappedTable<Lineitem> lineitem_;
 };
 
+using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
+
 /// The steps of a query. They are compiled when they are added and run in the same order.
 template <class State>
-class Program {
+class Steps {
 public:
-  Program(Compiler& compiler, Strategy strategy) : compiler_(compiler), strategy_(strategy) {}
+  Steps(Compiler& compiler, Strategy strategy) : compiler_(compiler), strategy_(strategy) {}
 
-  /// Makes entries for all keys that occur in the column. Has to come before the pipelines that use them.
-  template <class Entry, class Table, class T>
-  void reserve(DenseTable<Entry> State::*to, const TableView<Table>& table, const Column<Table, typename Entry::Key, T>& key) {
-    then([to, table, key](State& state, WorkerPool& pool) { (state.*to).reserve(table.largest(key), pool); });
-  }
-  template <class Table, class Plan>
-  void scan(const TableView<Table>& table, Plan&& plan) {
-    then([table, pipeline = compiler_.compile<Table, State>(table.rows(), strategy_, plan, &bounds_)](State& state, WorkerPool& pool) {
-      if (pipeline.run(table, state, pool) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
-    });
-  }
   /// f(State&, WorkerPool&), in C++.
   template <class F>
   void then(F&& f) {
@@ -93,10 +86,15 @@ public:
     steps_.push_back(std::make_unique<Own>(std::forward<F>(f)));
   }
 
-  std::unique_ptr<State> run(WorkerPool& pool) const {
-    auto state = std::make_unique<State>();
-    for (const auto& step : steps_) step->run(*state, pool);
-    return state;
+protected:
+  template <class Table, class Plan, class... Args>
+  void addScan(const TableView<Table>& table, Plan&& plan, const Args&... args) {
+    then([table, pipeline = compiler_.compile<Table, State>(table.rows(), strategy_, plan, &bounds_, args...)](State& state, WorkerPool& pool) {
+      if (pipeline.run(table, state, pool) != Status::Ok) throw std::overflow_error("a sum exceeds 64 bits");
+    });
+  }
+  void runOn(State& state, WorkerPool& pool) const {
+    for (const auto& step : steps_) step->run(state, pool);
   }
 
 private:
@@ -110,7 +108,56 @@ private:
   std::vector<std::unique_ptr<Step>> steps_;
 };
 
-using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
+/// A plan whose State is a struct.
+template <class State>
+class Program : public Steps<State> {
+public:
+  using Steps<State>::Steps;
+
+  /// Makes entries for all keys that occur in the column. Has to come before the pipelines that use them.
+  template <class Entry, class Table, class T>
+  void reserve(DenseTable<Entry> State::*to, const TableView<Table>& table, const Column<Table, typename Entry::Key, T>& key) {
+    this->then([to, table, key](State& state, WorkerPool& pool) { (state.*to).reserve(table.largest(key), pool); });
+  }
+  template <class Table, class Plan>
+  void scan(const TableView<Table>& table, Plan&& plan) { this->addScan(table, plan); }
+
+  std::unique_ptr<State> run(WorkerPool& pool) const {
+    auto state = std::make_unique<State>();
+    this->runOn(*state, pool);
+    return state;
+  }
+};
+
+/// A plan that computes its layouts. All slots have to be there before the first scan, which freezes them. The
+/// states that `run` makes may not outlive the program.
+template <>
+class Program<QueryState> : public Steps<QueryState> {
+public:
+  using Steps::Steps;
+
+  StateLayout& slots() { return layout_; }
+  template <class Table, class Plan>
+  void scan(const TableView<Table>& table, Plan&& plan) {
+    if (!std::exchange(frozen_, true)) layout_.freeze();
+    addScan(table, plan, layout_);
+  }
+  /// How to make the result: f(const QueryState&, WorkerPool&).
+  template <class F>
+  void output(F&& f) { output_ = std::forward<F>(f); }
+
+  std::unique_ptr<QueryState> run(WorkerPool& pool) const {
+    auto state = std::make_unique<QueryState>(layout_);
+    runOn(*state, pool);
+    return state;
+  }
+  Lines result(const QueryState& state, WorkerPool& pool) const { return output_(state, pool); }
+
+private:
+  StateLayout layout_;
+  bool frozen_ = false;
+  std::function<Lines(const QueryState&, WorkerPool&)> output_;
+};
 
 class CompiledQuery {
 public:
@@ -139,8 +186,8 @@ struct Query {
 };
 
 /// Q has kName, kColumns, Params, State, parameterSets(), plan(program, tables, params),
-/// result(state, tables, params) and sql(params). The result can also ask for the workers. Optional are
-/// reference(tables, params) and kBaselines.
+/// result(state, tables, params) and sql(params). The result can also ask for the workers. If the State is a
+/// QueryState, the plan says how to make the result. Optional are reference(tables, params) and kBaselines.
 template <class Q>
 Query makeQuery() {
   static const std::vector<typename Q::Params> kSets = Q::parameterSets();
@@ -152,7 +199,8 @@ Query makeQuery() {
     }
     Lines run(WorkerPool& pool) const override {
       const auto state = program_.run(pool);
-      if constexpr (requires { Q::result(*state, tables_, params_, pool); }) return Q::result(*state, tables_, params_, pool);
+      if constexpr (std::same_as<typename Q::State, QueryState>) return program_.result(*state, pool);
+      else if constexpr (requires { Q::result(*state, tables_, params_, pool); }) return Q::result(*state, tables_, params_, pool);
       else return Q::result(*state, tables_, params_);
     }
 
@@ -173,9 +221,12 @@ Query makeQuery() {
 
 /// All 22, in their order.
 std::span<const Query> tpchQueries();
+/// Plans that compute their layouts, for queries that are also among the 22.
+std::span<const Query> layoutQueries();
 
 // Defined next to each query.
 Query q1(), q2(), q3(), q4(), q5(), q6(), q7(), q8(), q9(), q10(), q11(), q12(), q13(), q14(), q15(), q16(), q17(), q18(), q19(),
     q20(), q21(), q22();
+Query q1Layout(), q3Layout(), q6Layout();
 
 } // namespace umb

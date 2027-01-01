@@ -30,9 +30,9 @@ jobs:
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
-        run: for i in $(seq 1 22); do scripts/check.sh q$i 0.01; done
+        run: for q in $(seq -f q%g 1 22) q1-layout q3-layout q6-layout; do scripts/check.sh $q 0.01; done
       - name: Compare with DuckDB where sums are zero
-        run: scripts/gen_zero.sh 0.01 && for i in $(seq 1 22); do scripts/check.sh q$i 0.01-zero; done
+        run: scripts/gen_zero.sh 0.01 && for q in $(seq -f q%g 1 22) q1-layout q3-layout q6-layout; do scripts/check.sh $q 0.01-zero; done
 
   sanitizers:
     name: Tests with sanitizers (${{ matrix.sanitize }})
@@ -54,6 +54,6 @@ jobs:
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
-        run: for i in $(seq 1 22); do scripts/check.sh q$i 0.01; done
+        run: for q in $(seq -f q%g 1 22) q1-layout q3-layout q6-layout; do scripts/check.sh $q 0.01; done
       - name: Compare with DuckDB where sums are zero
-        run: scripts/gen_zero.sh 0.01 && for i in $(seq 1 22); do scripts/check.sh q$i 0.01-zero; done
+        run: scripts/gen_zero.sh 0.01 && for q in $(seq -f q%g 1 22) q1-layout q3-layout q6-layout; do scripts/check.sh $q 0.01-zero; done

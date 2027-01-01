@@ -14,5 +14,7 @@ struct Memory {
 /// usually comes with the next run of the query.
 Memory takeMemory(size_t bytes);
 void giveMemory(void* data, size_t bytes) noexcept;
+/// How many bytes were taken and not given back yet.
+size_t memoryInUse();
 
 } // namespace umb

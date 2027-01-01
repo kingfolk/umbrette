@@ -2,6 +2,50 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M1, 2026-12-31
+
+The same machine as for M0. "Struct" is the handwritten plan and "layout" the one that computes its layouts, such as
+`q6-layout`. Both become the same machine code, byte for byte, so the times for execution show how exact the
+measurement is.
+
+### Execution
+
+Median in ms, both plans taking turns in one process.
+
+| Query | Strategy | SF1, 1 worker, struct | layout | SF1, 8 workers, struct | layout | SF10, 1 worker, struct | layout | SF10, 8 workers, struct | layout |
+|---|---|---|---|---|---|---|---|---|---|
+| Q6 | A | 9.95 | 9.98 | 1.73 | 1.74 | | | | |
+| | C | 1.37 | 1.35 | 0.68 | 0.69 | 13.2 | 13.1 | 7.38 | 7.32 |
+| Q1 | A | 15.90 | 15.90 | 3.19 | 3.18 | | | | |
+| | C | 17.81 | 17.82 | 3.64 | 3.68 | 178.3 | 178.3 | 35.7 | 35.6 |
+| Q3 | A | 20.16 | 20.13 | 4.25 | 4.28 | | | | |
+| | C | 10.31 | 10.35 | 2.70 | 2.73 | 187.6 | 186.9 | 50.1 | 49.8 |
+
+### Compilation
+
+With a warm compiler in us, strategy C, 40,000 runs of each plan in turns. This includes making and freezing the layouts.
+The plans take turns, so the times are longer than those of `umbrette bench`, which repeats one of them.
+
+| Query | P50, struct | layout | P99, struct | layout |
+|---|---|---|---|---|
+| Q6 | 1.04 | 1.12 | 1.12 | 1.25 |
+| Q1 | 1.62 | 1.83 | 1.79 | 2.04 |
+| Q3 | 3.46 | 3.79 | 4.62 | 5.38 |
+
+### What M1 cost the handwritten plans
+
+They run on frames and explicit merges now. Against the state that completes M0, both versions taking turns:
+
+- **Generated code.** The same instructions for all 22 queries and strategies. Only the offsets differ.
+- **Execution.** The medians of all queries at SF1, with one and eight workers, are within 5% of the old ones, in both
+  directions. Q6 on one thread was 2% slower at first, although its code had not changed: the selection vector is on the
+  stack, and a larger stack frame had moved it away from the beginning of a cache line. Now it is aligned, and Q6 is
+  as fast as before: 1.35 ms against 1.40 at SF1 and 12.96 against 12.97 at SF10.
+- **Warm compilation.** At most 0.08 us more for Q6, Q1, Q3, Q13 and Q8 (P50, best of six processes).
+
+All 772 parameter sets of the handwritten plans and the 302 of the three new ones give the results of DuckDB 2.0.1 at
+SF0.01 and SF1, and at SF0.01 with prices of zero. At SF0.01 this was repeated with the sanitizers.
+
 ## M0, 2026-12-31
 
 Handwritten plans, first parameter set, Apple M1 with four performance and four efficiency cores, 16 GB, macOS 15.5. Measured on

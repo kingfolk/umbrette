@@ -15,7 +15,8 @@ struct Morsel {
   void* const* own = {}; // the worker's array for each of the pipeline's OwnSums
 };
 
-/// Adds the morsel's rows to `state`, which no other thread uses. After Overflow the content of `state` is meaningless.
-using PipelineFn = Status (*)(const Morsel*, void* state) noexcept;
+/// Takes in the morsel's rows. `frame` belongs to the worker: it holds the accesses to tables and the worker's
+/// aggregates, where the code was compiled to look for them. After Overflow the aggregates are meaningless.
+using PipelineFn = Status (*)(const Morsel*, void* frame) noexcept;
 
 } // namespace umb

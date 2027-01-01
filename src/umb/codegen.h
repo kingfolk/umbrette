@@ -2,7 +2,7 @@
 // Typed code generation API. Mistakes that would generate wrong code are C++ type errors here:
 //   Date, Dec<S>        known while generating code; ordinary C++ values
 //   Val<Date>, Pred     known only when the generated code runs; not convertible to bool
-//   Ref<L>              a field in runtime memory; can only be accumulated into
+//   Ref<L>              an aggregate in runtime memory; can only be accumulated into
 //   Place<T>            a T in runtime memory, chosen by the current row, such as its group
 #include <algorithm>
 #include <array>
@@ -171,19 +171,33 @@ inline Val<Year> year(Val<Date> v) {
 template <class L>
 class Ref {
 public:
-  Ref(ir::Function* fn, ir::ValueId target, uint32_t offset) : fn_(fn), target_(target), offset_(offset) {}
-  void operator+=(Val<L> v) { fn_->sum(target_, offset_, v.id()); }
+  Ref(ir::Function* fn, ir::ValueId target, uint32_t offset, const Aggregation& kind = kAddition)
+      : fn_(fn), target_(target), offset_(offset), kind_(&kind) {}
+  void operator+=(Val<L> v) { fn_->sum(target_, offset_, v.id(), *kind_); }
   void operator++()
     requires std::same_as<L, Count>
   {
-    fn_->count(target_, offset_);
+    fn_->count(target_, offset_, *kind_);
   }
 
 private:
   ir::Function* fn_;
   ir::ValueId target_;
   uint32_t offset_;
+  const Aggregation* kind_;
 };
+
+/// Writes a field of an entry that keeps an L as an N.
+template <class L, class N>
+void storeField(ir::Function* fn, ir::ValueId entry, uint32_t offset, Val<L> v) {
+  if (fn->range(v.id()).hi > maxRaw<L>) throw ir::CompileError("value may not be valid for the field");
+  fn->store(entry, offset, sizeof(N), v.id());
+}
+/// The field as it is now. A pipeline cannot read a field that it aggregates.
+template <class L, class N>
+Val<L> loadField(ir::Function* fn, ir::ValueId entry, uint32_t offset) {
+  return {fn, fn->field(entry, offset, sizeof(N), {0, std::min<uint64_t>(maxRaw<L>, std::numeric_limits<N>::max())})};
+}
 
 /// Offset of a data member in bytes.
 template <class T, class F>
@@ -206,8 +220,7 @@ public:
   Place(ir::Function* fn, ir::ValueId address) : fn_(fn), address_(address) {}
   template <class L, class N>
   void set(Stored<L, N> T::*field, Val<L> v) const {
-    if (fn_->range(v.id()).hi > maxRaw<L>) throw ir::CompileError("value may not be valid for the field");
-    fn_->store(address_, offsetOf(field), sizeof(N), v.id());
+    storeField<L, N>(fn_, address_, offsetOf(field), v);
   }
   template <class L, class N>
   void set(Stored<L, N> T::*field, L v) const {
@@ -218,15 +231,14 @@ public:
   void set(L T::*field, L v) const {
     fn_->store(address_, offsetOf(field), sizeof(L), fn_->constant(v.raw));
   }
-  /// The field as it is now. A pipeline cannot read a field that it aggregates.
   template <class L, class N>
   Val<L> get(Stored<L, N> T::*field) const {
-    return {fn_, fn_->field(address_, offsetOf(field), sizeof(N), {0, std::min<uint64_t>(maxRaw<L>, std::numeric_limits<N>::max())})};
+    return loadField<L, N>(fn_, address_, offsetOf(field));
   }
   template <class L>
     requires(sizeof(L) == sizeof(uint64_t))
   Val<L> get(L T::*field) const {
-    return {fn_, fn_->field(address_, offsetOf(field), sizeof(L), {0, maxRaw<L>})};
+    return loadField<L, uint64_t>(fn_, address_, offsetOf(field));
   }
   template <class N>
   void mark(Stored<Flag, N> T::*field) const {
@@ -304,11 +316,11 @@ Val<Combined<First, Rest...>> combined(Val<First> first, Val<Rest>... rest) {
   return {fn, index};
 }
 
-/// Builds the body of `for each row of Table: ...`, accumulating into a State.
-template <class Table, class State>
-class Scan {
+/// The rows of a pipeline: what it reads and which rows it drops.
+template <class Table>
+class TableScan {
 public:
-  explicit Scan(ir::Function* fn) : fn_(fn) {}
+  explicit TableScan(ir::Function* fn) : fn_(fn) {}
 
   template <class L, class T>
     requires(!std::same_as<T, Text>)
@@ -339,6 +351,33 @@ public:
     fn_->filter({all.begin(), out});
   }
 
+protected:
+  /// Where a combination of keys lies among all that their bounds allow, the first being the most significant.
+  /// The offset of the smallest key is left to `element`.
+  template <class First, class... Rest>
+  ir::ValueId groupIndex(Val<First> first, Val<Rest>... rest) const {
+    ir::ValueId index = first.id();
+    const auto append = [&](ir::ValueId key) {
+      const ir::Range r = fn_->range(key);
+      const uint64_t width = r.hi - r.lo + 1;
+      index = fn_->add(fn_->mul(index, fn_->constant(width)), key);
+    };
+    (append(rest.id()), ...);
+    return index;
+  }
+
+  ir::Function* fn_;
+};
+
+/// Builds the body of `for each row of Table: ...`, accumulating into a State, which is a struct. For plans without
+/// one see layout_scan.h.
+template <class Table, class State>
+class Scan : public TableScan<Table> {
+  using TableScan<Table>::fn_;
+
+public:
+  using TableScan<Table>::TableScan;
+
   /// Adds an entry for the current row. Its other fields start as zero.
   template <class Entry>
   Place<Entry> insert(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
@@ -350,7 +389,7 @@ public:
   /// The entry with this key. Rows without one skip the rest of the pipeline.
   template <class Entry>
   Place<Entry> lookup(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
-    return {fn_, fn_->lookup(offsetOf(table), key.id(), kKeyBytes<Entry>)};
+    return {fn_, fn_->lookup(offsetOf(table), sizeof(Entry), key.id(), kKeyBytes<Entry>)};
   }
 
   /// The entry of this key. Rows whose key lies beyond the last entry skip the rest of the pipeline.
@@ -374,28 +413,19 @@ public:
   template <class L>
   Ref<L> state(L State::*field) const {
     static_assert(sizeof(L) == sizeof(uint64_t));
-    return {fn_, {ir::kState}, offsetOf(field)};
+    return {fn_, {ir::kFrame}, offsetOf(field)};
   }
 
   /// The current row's group. Groups are addressed directly by their keys and lie in key order, the
   /// first key being the most significant. The bounds of the keys prove that the array is large enough.
   template <class Group, size_t N, class First, class... Rest>
   Place<Group> groupBy(std::array<Group, N> State::*groups, Val<First> first, Val<Rest>... rest) const {
-    ir::ValueId index = first.id();
-    const auto append = [&](ir::ValueId key) {
-      const ir::Range r = fn_->range(key);
-      const uint64_t width = r.hi - r.lo + 1;
-      // index * width + key; the offset of the smallest key is left to `element`
-      index = fn_->add(fn_->mul(index, fn_->constant(width)), key);
-    };
-    (append(rest.id()), ...);
-    return {fn_, fn_->element(index, offsetOf(groups), sizeof(Group), N)};
+    return {fn_, fn_->element(this->groupIndex(first, rest...), offsetOf(groups), sizeof(Group), N)};
   }
 
 private:
   template <class Entry>
   static constexpr uint8_t kKeyBytes = sizeof(decltype(Entry::header.key));
-  ir::Function* fn_;
 };
 
 /// How a filter is lowered. The plan and the IR do not depend on it.
@@ -417,27 +447,38 @@ constexpr const char* name(Strategy s) {
   return "?";
 }
 
-/// Generated code, the filters that the runtime applies before calling it, and the hash tables it uses.
+/// Generated code, the filters that the runtime applies before calling it, and what has to be in its frame.
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
   static constexpr size_t kMaxTables = 6;
   static constexpr size_t kMaxOwnSums = 4;
+  static constexpr size_t kMaxMerges = 16; // neighboring aggregates count as one
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
   uint32_t tableCount = 0;
   uint32_t ownSumCount = 0;
+  uint32_t mergeCount = 0;
+  uint32_t frameBytes = 0;
   uint32_t columns = 0; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
   std::array<ir::Table, kMaxTables> tables{};
   std::array<ir::OwnSum, kMaxOwnSums> ownSums{};
+  std::array<ir::Merge, kMaxMerges> merges{};
   std::optional<TextFilter> text;
 };
 
-/// Runs the pipeline over rows [0, rows). Each worker adds to a state of its own, and these are added to
-/// `state` at the end. Reserves the hash tables that the pipeline fills before and builds them after.
-Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, void* state, size_t stateBytes,
-                   WorkerPool& pool);
+/// Runs the pipeline over rows [0, rows). `state` owns the tables and the aggregates. Each worker that gets rows
+/// has a frame with aggregates of its own, which are merged into the state at the end. Reserves the hash tables that
+/// the pipeline fills before and builds them after.
+Status runPipeline(const PipelineCode& code, const void* const* columns, uint64_t rows, std::byte* state, WorkerPool& pool);
+
+/// Where the state of a query begins.
+template <class State>
+std::byte* memoryOf(State& state) {
+  static_assert(std::is_standard_layout_v<State>);
+  return reinterpret_cast<std::byte*>(&state);
+}
 
 class Compiler;
 
@@ -445,19 +486,18 @@ class Compiler;
 template <class Table, class State>
 class Pipeline {
 public:
-  Pipeline(Pipeline&& o) noexcept : owner_(o.owner_), code_(std::exchange(o.code_, {})), maxRows_(o.maxRows_) {}
+  Pipeline(Pipeline&& o) noexcept : owner_(o.owner_), code_(o.code_), maxRows_(o.maxRows_) { o.code_.fn = nullptr; }
   Pipeline& operator=(Pipeline&&) = delete;
   inline ~Pipeline();
 
   /// Runs over the whole table and adds to `state`. Several pipelines may add to the same fields. If sums in the
   /// entries of a table could then exceed 64 bits without a check, this throws; see `compile`.
   Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
-    static_assert(std::is_standard_layout_v<State> && sizeof(State) % sizeof(uint64_t) == 0);
     static_assert(columnCount<Table> <= 32);
     for (uint32_t i = 0; table.rows() && i < columnCount<Table>; ++i)
       if (code_.columns >> i & 1 && !table.pointers()[i]) throw std::logic_error("a column that the pipeline reads is not loaded");
     if (table.rows() > maxRows_) throw std::invalid_argument("table has more rows than the pipeline was compiled for");
-    return runPipeline(code_, table.pointers(), table.rows(), &state, sizeof(State), pool);
+    return runPipeline(code_, table.pointers(), table.rows(), memoryOf(state), pool);
   }
   const PipelineCode& code() const { return code_; }
 
@@ -478,11 +518,12 @@ public:
 
   /// `plan(Scan<Table, State>)` describes the pipeline. `bounds` tells how large sums can be after the pipelines
   /// that run before it, and takes note of this one. Without it, tables are taken to hold no sums yet.
-  template <class Table, class State, class Plan>
-  Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan, ir::SumBounds* bounds = nullptr) {
+  /// Further arguments go to the Scan.
+  template <class Table, class State, class Plan, class... Args>
+  Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan, ir::SumBounds* bounds = nullptr, const Args&... args) {
     arena_.release();
     ir::Function fn(&arena_, maxRows);
-    plan(Scan<Table, State>(&fn));
+    plan(Scan<Table, State>(&fn, args...));
     fn.boundSums(bounds ? *bounds : ir::SumBounds{});
     fn.countUses();
     const PipelineCode code = publish(fn, strategy);

@@ -22,21 +22,24 @@ void planQ1(Scan<Lineitem, Q1State> scan, const Q1Params& q) {
   ++group[&Q1Group::rows];
 }
 
-std::vector<std::string> resultQ1(const Q1State& state) {
+namespace {
+/// The line of group number i, which has rows.
+std::string lineQ1(size_t i, Dec<0> quantity, Dec<2> basePrice, Dec<4> discountedPrice, Dec<6> charge, Dec<2> discount, Count rows) {
   constexpr size_t statuses = groupCount(Lineitem::linestatus);
-  const auto average = [](auto sum, unsigned scale, Count rows) {
+  const auto average = [&](auto sum, unsigned scale) {
     return static_cast<double>(sum.raw) / static_cast<double>(rows.raw) / std::pow(10.0, scale);
   };
+  return std::format("{}|{}|{}|{}|{}|{}|{:.6f}|{:.6f}|{:.6f}|{}", static_cast<char>(Lineitem::returnflag.min + i / statuses),
+                     static_cast<char>(Lineitem::linestatus.min + i % statuses), toString(quantity), toString(basePrice),
+                     toString(discountedPrice), toString(charge), average(quantity, 0), average(basePrice, 2), average(discount, 2), rows.raw);
+}
+} // namespace
+
+std::vector<std::string> resultQ1(const Q1State& state) {
   std::vector<std::string> lines;
   for (size_t i = 0; i < state.groups.size(); ++i) {
     const Q1Group& g = state.groups[i];
-    if (!g.rows.raw) continue;
-    lines.push_back(std::format("{}|{}|{}|{}|{}|{}|{:.6f}|{:.6f}|{:.6f}|{}",
-                                static_cast<char>(Lineitem::returnflag.min + i / statuses),
-                                static_cast<char>(Lineitem::linestatus.min + i % statuses), toString(g.quantity),
-                                toString(g.basePrice), toString(g.discountedPrice), toString(g.charge),
-                                average(g.quantity, 0, g.rows), average(g.basePrice, 2, g.rows),
-                                average(g.discount, 2, g.rows), g.rows.raw));
+    if (g.rows.raw) lines.push_back(lineQ1(i, g.quantity, g.basePrice, g.discountedPrice, g.charge, g.discount, g.rows));
   }
   return lines;
 }
@@ -129,5 +132,53 @@ GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus)", toStr
 } // namespace
 
 Query q1() { return makeQuery<Q1>(); }
+
+namespace {
+struct Q1Layout : Q1 {
+  static constexpr std::string_view kName = "q1-layout";
+  using State = QueryState;
+  static void plan(Program<State>& p, const Tpch& t, const Params& q) {
+    Layout group;
+    const auto quantity = group.aggregate<Sum<Dec<0>>>();
+    const auto basePrice = group.aggregate<Sum<Dec<2>>>();
+    const auto discountedPrice = group.aggregate<Sum<Dec<4>>>();
+    const auto charge = group.aggregate<Sum<Dec<6>>>();
+    const auto discount = group.aggregate<Sum<Dec<2>>>();
+    const auto rows = group.aggregate<CountRows>();
+    group.freeze(64); // a power of two, so that a shift finds the group
+    constexpr size_t kCount = groupCount(Lineitem::returnflag, Lineitem::linestatus);
+    const auto groups = p.slots().groups(std::move(group), kCount);
+
+    p.scan(t.lineitem, [&](auto s) {
+      s.filter(s[Lineitem::shipdate] <= q.to);
+      const auto price = s[Lineitem::extendedprice];
+      const auto rebate = s[Lineitem::discount];
+      const auto discounted = price * (1.00_dec - rebate);
+      const auto g = s.groupBy(groups, s[Lineitem::returnflag], s[Lineitem::linestatus]);
+      g[quantity] += s[Lineitem::quantity];
+      g[basePrice] += price;
+      g[discountedPrice] += discounted;
+      g[charge] += discounted * (1.00_dec + s[Lineitem::tax]);
+      g[discount] += rebate;
+      ++g[rows];
+    });
+
+    p.output([=](const State& state, WorkerPool&) {
+      const Layout& layout = state.layout()[groups].group;
+      const auto count = layout.reader(rows);
+      Lines lines;
+      for (uint32_t i = 0; i < kCount; ++i) {
+        const std::byte* const g = state.group(groups, i);
+        if (!count(g).raw) continue;
+        lines.push_back(lineQ1(i, layout.reader(quantity)(g), layout.reader(basePrice)(g), layout.reader(discountedPrice)(g),
+                               layout.reader(charge)(g), layout.reader(discount)(g), count(g)));
+      }
+      return lines;
+    });
+  }
+};
+} // namespace
+
+Query q1Layout() { return makeQuery<Q1Layout>(); }
 
 } // namespace umb

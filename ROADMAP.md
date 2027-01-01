@@ -12,7 +12,7 @@ handwritten plan before adding a SQL front end.
 
 P0 establishes that dynamic plans can preserve the JIT's speed. P1 makes the engine usable on new
 schemas and SQL queries. P2 improves plan selection and reuse once the first SQL path works.
-M0 is done, the others are proposed. Check off each deliverable when its exit criteria are met.
+M0 and M1 are done, the others are proposed. Check off each deliverable when its exit criteria are met.
 
 | Priority | Milestone | Depends on | Evidence of completion |
 |---|---|---|---|
@@ -62,17 +62,17 @@ results against the [measurement protocol](#measurement-protocol).
 - No join passes on more than one match yet. When M4 adds that, the number of matches has to go into
   `Function::boundSums`, the one place that bounds updates.
 - Merging hash table entries is C++ code that cannot report an overflow. A pipeline whose merged sums might not fit
-  64 bits does not compile. The merge operations of M1 can lift this.
+  64 bits does not compile. The hash aggregation of M4 can lift this with the merge operations of M1.
 - There are no nullable columns before M3. Until then `Maybe` stands for NULL in the tests.
 
 ### M1 Dynamic state layout
 
-- [ ] Register typed slots and fields in an append-only layout builder. Align each field, check size
+- [x] Register typed slots and fields in an append-only layout builder. Align each field, check size
   arithmetic, round the final stride to the required alignment and freeze it before emitting accesses.
   Keep layout identity and access mode on handles. Resolve them to byte offsets in the compiler.
-- [ ] Split resource ownership from the views used by generated code. Allocate a frame for each active
+- [x] Split resource ownership from the views used by generated code. Allocate a frame for each active
   worker of a pipeline and isolate frames on cache-line boundaries. Preserve `own` arrays for hot updates.
-- [ ] Give each aggregate initialize, update, merge, finalize and destroy operations. Emit updates inline.
+- [x] Give each aggregate initialize, update, merge, finalize and destroy operations. Emit updates inline.
   Replace [whole-frame addition](src/umb/run.cpp) with explicit merge operations over declared fields. Batch adjacent sums
   and skip padding, pointers and cursors.
 
@@ -100,6 +100,17 @@ can change independently of the offsets inside an order entry.
 **Exit.** The new path runs Q6, Q1 and Q3 without query-specific state or entry structs. Compare IR,
 disassembly and results with the handwritten versions. Reject foreign fields, misaligned atomic
 updates and writes through read-only handles. Test cleanup after an aborted execution.
+
+**Done.** `q6-layout`, `q1-layout` and `q3-layout` compile to the same bytes as the handwritten plans. All plans, also
+the handwritten ones, now run on frames and explicit merges. The results are in [docs/measurements.md](docs/measurements.md).
+Left for later milestones:
+
+- Computed layouts cover single aggregates, arrays of groups and hash tables with unique keys. Dense tables with their
+  `own` arrays and entries that are merged still need a C++ struct. M4 needs both for Q13 and Q8.
+- The results are read through typed handles in C++. The result layout comes with the output step of M2.
+- Writes through read-only handles are C++ type errors. Once a plan is data, the verifier of M2 has to reject them, too.
+- A frame has 512 bytes for tables and single aggregates, and a pipeline merges at most 16 separate ranges. The
+  registers run out first. Both limits have to grow with the wide plans of M4.
 
 ### M2 Dynamic physical plans
 

@@ -126,8 +126,8 @@ as long as the others.
 
 ## Several cores
 
-A pipeline runs on a `WorkerPool`. Every worker calls the same generated code with a state of its own, and
-the runtime adds the states up at the end, so generated code needs no locks and does not know about
+A pipeline runs on a `WorkerPool`. Every worker calls the same generated code with a frame of its own, and
+the runtime merges the aggregates in the frames at the end, so generated code needs no locks and does not know about
 threads. The exception are sums in the entry of a table, which all workers share: those take an atomic
 instruction, or an array per worker (see below). Median in ms with strategy A for Q1 and C for Q3 and Q6, on
 the four performance and four efficiency cores of an M1:
@@ -228,6 +228,40 @@ A sum of zero is not the same as no sum. So a query has to know which groups exi
 and Q10 sets a flag. For Q15, counting would take a quarter longer on one thread at SF10. There a sum above zero proves that
 the supplier is in the result, and only rows without revenue set a flag.
 
+## States, frames and layouts
+
+What a query keeps lies in its state, which one execution owns: tables and final aggregates. Generated code never
+sees it. For each pipeline the compiler lays out a frame with no more than that pipeline uses, which is where the
+tables are and the worker's share of the aggregates. A worker that gets rows makes its frame, and at the end the runtime
+merges the aggregates field by field. In Q1 that is 48 of the 64 bytes of a group, and neighbors go together.
+
+The plans of the 22 queries declare their state and the entries of their tables as C++ structs. That needs a C++
+compiler for every new combination of fields. So there is a second way, in which a plan computes the layouts:
+
+```cpp
+HashEntryLayout<Key<Orders>> order;                      // 12 bytes: the link of the chain and the key
+const auto orderdate = order.field<Date, uint16_t>();    // at 12
+const auto revenue = order.aggregate<Sum<Dec<4>>>();     // at 16
+const auto orders = program.slots().hashTable(std::move(order));
+program.scan(lineitem, [&](auto s) {
+  const auto entry = s.update(orders, s[Lineitem::orderkey]);
+  entry[revenue] += s[Lineitem::extendedprice] * (1.00_dec - s[Lineitem::discount]);
+});
+```
+
+Q1, Q3 and Q6 exist in both ways. `q1-layout`, `q3-layout` and `q6-layout` name the second one, and a test makes sure that
+IR and machine code are the same, byte for byte. Offsets are constants in the code, so the loop does not get slower,
+and computing them takes 0.1 to 0.3 us for each query.
+
+- **Handles know their layout.** A field works only with entries of the layout that made it; anything else does not
+  compile, and neither does a layout that could still grow. This is checked when the query is compiled, because only then
+  do the layouts exist.
+- **Access is part of the type.** `lookup` gives an entry to read, `update` one whose aggregates may change, by
+  atomic instructions, and `insert` and `groupBy` one that belongs to the worker. Writing through the wrong one is an
+  error of the C++ compiler. An atomic update of an unaligned field is an error of ours.
+- **Aggregates have five steps**: initialize, update, merge, finalize and destroy. Update is generated code, the
+  others are C++. An execution that ends early still destroys what it has made.
+
 ## The other queries
 
 Each query is one file in `src/queries/`: its pipelines, a few lines of C++ that sort and print the result, its
@@ -265,17 +299,20 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/umb/schema.h` | the tables of TPC-H, with bounds for the values of each column |
 | `src/umb/table.h` | checks the bounds when a table is loaded; mmap column store |
 | `src/umb/codegen.h` | typed plan API (`Scan`, `Val`, `Pred`, `Place`, `Ref`), `Compiler`, `Pipeline` |
-| `src/umb/ir.h` | the IR; value ranges drive folding and decide which sums need overflow checks |
+| `src/umb/layout.*` | layouts computed for a query, and the state that one execution owns |
+| `src/umb/layout_scan.h` | the plan API for them |
+| `src/umb/aggregate.h` | what the runtime does with aggregates: initialize, merge, destroy |
+| `src/umb/ir.h` | the IR; value ranges drive folding and decide which sums need overflow checks. Lays out the frame |
 | `src/umb/lower_a64.cpp` | IR to AArch64: fixed registers for columns and sums, a small pool for the rest |
 | `src/umb/vector_filter.*` | NEON filter primitives that turn predicates into a selection vector |
 | `src/umb/like.*` | `LIKE` patterns |
 | `src/umb/hash_table.*` | hash table for joins and groups: chained entries, Bloom tags in the directory |
 | `src/umb/dense_table.*` | table with an entry for every key up to the largest one |
 | `src/umb/memory.*` | keeps the memory of tables for the next query |
-| `src/umb/run.cpp` | feeds morsels or selection vectors to generated code, one state per worker |
+| `src/umb/run.cpp` | feeds morsels or selection vectors to generated code, one frame per worker |
 | `src/umb/worker_pool.*` | threads that share the work of a loop |
 | `src/umb/abi.h` | the one function signature between generated code and the runtime |
 | `src/queries/program.h` | a query as a sequence of pipelines, and the list of all queries |
 | `src/queries/tiny.*` | a database with 17 lineitems in which every query finds something |
-| `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6 |
+| `src/queries/q*.cpp` | the plans, the same in SQL, and C++ versions of Q1, Q3 and Q6, which also have a plan with computed layouts |
 | `tools/main.cpp` | the command line |

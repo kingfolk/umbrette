@@ -29,4 +29,9 @@ std::span<const Query> tpchQueries() {
   return kQueries;
 }
 
+std::span<const Query> layoutQueries() {
+  static const Query kQueries[]{q1Layout(), q3Layout(), q6Layout()};
+  return kQueries;
+}
+
 } // namespace umb

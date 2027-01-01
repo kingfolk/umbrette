@@ -93,6 +93,8 @@ void testQueries(WorkerPool& pool) {
   db.expect("select id from d where size <> 10 or size is null", "2\n3\n");
   db.expect("select count(*) from d where size in (10, null)", "2\n");
   db.expect("select count(*) from d where size not in (30, null)", "0\n");
+  db.expect("select size, sum(size) = 1.5, sum(size) <> 1.5, sum(size) not in (1.5, 60) from d group by size", "10|false|true|true\n30|false|true|true\nNULL|NULL|NULL|NULL\n");
+  db.expect("select id from (select id, sum(size) as s from d group by id) x where s <> 1.5", "1\n3\n4\n");
   db.expect("select id from d where id not in (select d from f)", "");
   db.expect("select id from d where id not in (select d from f where d is not null)", "4\n");
   db.expect("select id from d where id not in (select k from none)", "1\n2\n3\n4\n");

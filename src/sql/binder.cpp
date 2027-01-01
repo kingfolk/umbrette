@@ -667,6 +667,8 @@ private:
     if (slot.use != Slot::Use::Equal || slot.lo > -INT64_MAX || slot.hi < INT64_MAX) return holds;
     slot.use = Slot::Use::Fits;
     const Ex* fits = parameter(slot, at);
+    const Ex* otherwise = x_.constant(typeOf<bool>(), op == BinaryOp::NotEqual);
+    if (a->nullable) return x_.choose(fits, holds, x_.choose(x_.unary(UnaryOp::IsNull, a), x_.null(typeOf<bool>()), otherwise));
     return op == BinaryOp::Equal ? x_.both(fits, holds) : x_.either(x_.unary(UnaryOp::Not, fits), holds);
   }
   /// A parameter with a type of its own, for a comparison with `other`. The fewer values it can have, the simpler is the code.

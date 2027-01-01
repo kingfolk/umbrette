@@ -105,6 +105,7 @@ ValueId Function::add(ValueId a, ValueId b) {
   if (range(a).isPoint()) std::swap(a, b);
   const Range r = sumOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
+  if (range(b) == Range{0, 0}) return a;
   return append({.op = Op::Add, .a = a.index, .b = b.index}, r);
 }
 
@@ -118,6 +119,7 @@ ValueId Function::mul(ValueId a, ValueId b) {
   if (range(a).isPoint()) std::swap(a, b);
   const Range r = productOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
+  if (range(b) == Range{1, 1}) return a;
   return append({.op = Op::Mul, .a = a.index, .b = b.index}, r);
 }
 
@@ -204,6 +206,7 @@ void Function::filter(std::span<const ValueId> predicates) {
     return p;
   };
   for (ValueId p : predicates) {
+    if (const Op op = (*this)[p].op; op != Op::InRange && op != Op::Compare) p = inRange(p, {1, kMax}); // a bit
     if (range(fold(p)) == Range{0, 0}) {
       operands_.resize(first, ValueId{0});
       unreachable_ = true;
@@ -426,7 +429,7 @@ void Function::boundSums(const SumBounds& earlier) {
     case Op::Count: return rowBound_;
     case Op::Store:
     case Op::Max: // These replace the value, if need be a smaller one. But merging adds up what new entries hold.
-      if (i.bytes < 8) return 0;
+      if (i.bytes < 8 || i.b == kFrame) return 0;
       if (insts_[i.b].op != Op::Insert) return range({i.a}).hi;
       return i.offset == offsetof(EntryHeader, key) ? 0 : product(range({i.a}).hi, maxRows_); // nobody adds to a key
     default: return 0;
@@ -560,7 +563,7 @@ std::string Function::dump() const {
     case Op::MulChecked: out += std::format("%{} = mul.checked %{}, %{}", n, i.a, i.b); break;
     case Op::Narrow: out += std::format("%{} = narrow %{}, %{}", n, i.a, i.b); break;
     case Op::Float: {
-      constexpr const char* kNames[]{"add", "sub", "mul", "div", "from", "less", "less.equal", "equal"}; // by FloatOp
+      constexpr const char* kNames[]{"add", "sub", "mul", "div", "from", "from.wide", "less", "less.equal", "equal"}; // by FloatOp
       out += std::format("%{} = float.{} %{}, %{}", n, kNames[i.bytes], i.a, i.b);
       break;
     }

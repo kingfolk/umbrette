@@ -42,15 +42,18 @@ namespace {
 /// Remembers the first encoding error, so that emission needs no check per instruction.
 class FirstError : public asmjit::ErrorHandler {
 public:
-  void handle_error(asmjit::Error, const char* message, asmjit::BaseEmitter*) override {
-    if (message_.empty()) message_ = message;
+  void handle_error(asmjit::Error error, const char* message, asmjit::BaseEmitter*) override {
+    if (error_ != asmjit::Error::kOk) return;
+    error_ = error;
+    message_ = message ? message : ""; // asmjit can be built without texts
   }
   void rethrow() const {
-    if (!message_.empty()) throw CompileError("asmjit: " + message_);
+    if (error_ != asmjit::Error::kOk) throw CompileError(std::format("asmjit: error {} {}", static_cast<unsigned>(error_), message_));
   }
-  void clear() { message_.clear(); }
+  void clear() { error_ = asmjit::Error::kOk; }
 
 private:
+  asmjit::Error error_ = asmjit::Error::kOk;
   std::string message_;
 };
 
@@ -89,9 +92,9 @@ public:
       a_.b_lo(loop);
 
       for (uint32_t i = 0; i < insts.size(); ++i)
-        if (inRegister(insts[i])) flush(insts[i], x(slots_[i].fixed));
-        else if ((insts[i].op == Op::Insert || insts[i].op == Op::Append) && slots_[i].fixed != kNone)
-          a_.str(x(slots_[i].fixed), cursorField(insts[i]));
+        if (slots_[i].fixed == kNone) continue; // it is in the frame already
+        else if (inRegister(insts[i])) flush(insts[i], x(slots_[i].fixed));
+        else if (insts[i].op == Op::Insert || insts[i].op == Op::Append) a_.str(x(slots_[i].fixed), cursorField(insts[i]));
     }
     a_.bind(done);
     a_.mov(a64::w0, static_cast<uint32_t>(Status::Ok));
@@ -166,8 +169,8 @@ private:
     return s == Strategy::Branchless && (!fn.tables().empty() || std::ranges::any_of(fn.insts(), needsBranch)) ? Strategy::MergedBranch : s;
   }
   static bool hasEffect(const Inst& i) { return i.op >= Op::Insert; }
-  static a64::Mem cursorField(const Inst& insert) {
-    return a64::ptr(a64::x1, static_cast<int32_t>(insert.b + offsetof(HashTableAccess, cursor)));
+  static a64::Mem cursorField(const Inst& i) { // of an Insert, or of an Append or Upsert
+    return a64::ptr(a64::x1, static_cast<int32_t>(i.b + (i.op == Op::Insert ? offsetof(HashTableAccess, cursor) : offsetof(RowAccess, cursor))));
   }
   static bool inRegister(const Inst& i) { return isAccumulator(i) && i.b == ir::kFrame; }
   /// Where several instructions change the same field, only one of them can have it in a register. No plan does that.
@@ -298,13 +301,8 @@ private:
         break;
       case Op::Map: {
         mapsUsed_ = true;
-        s.fixed = allocFixed();
-        a_.adr(x(s.fixed), maps_);
-        const auto bias = static_cast<int64_t>(inst.b) - static_cast<int64_t>(fn_.range({inst.a}).lo);
-        if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
-          if (bias > 0) a_.add(x(s.fixed), x(s.fixed), by.x);
-          else a_.sub(x(s.fixed), x(s.fixed), by.x);
-        });
+        if (!hasRoom()) break;
+        mapAddress(inst, s.fixed = allocFixed());
         break;
       }
       case Op::RowId:
@@ -356,7 +354,7 @@ private:
     case Op::Byte: return 2;
     case Op::Load:
     case Op::Element: return 1;
-    default: return 0; // Map and Param have to have one
+    default: return 0; // Param has to have one
     }
   }
   /// Calls f with the register that holds what Slot::fixed stands for, or with a temporary one after make(register).
@@ -367,6 +365,15 @@ private:
     make(t);
     f(t);
     freeTemp(t);
+  }
+  /// Where the entry for zero would be.
+  void mapAddress(const Inst& i, uint8_t to) {
+    a_.adr(x(to), maps_);
+    const auto bias = static_cast<int64_t>(i.b) - static_cast<int64_t>(fn_.range({i.a}).lo);
+    if (bias) withImmediate(static_cast<uint64_t>(std::abs(bias)), [&](const auto& by) {
+      if (bias > 0) a_.add(x(to), x(to), by.x);
+      else a_.sub(x(to), x(to), by.x);
+    });
   }
   void loadDirectory(const Inst& i, uint8_t directory, uint8_t shift) {
     static_assert(offsetof(HashTableAccess, shift) == offsetof(HashTableAccess, directory) + 8);
@@ -392,13 +399,34 @@ private:
   bool immediateOperand(const Inst& add) const {
     if (add.op != Op::Add) return false;
     const Range r = fn_.range({add.b});
-    return r.isPoint() && a64::Utils::is_add_sub_imm(r.lo);
+    return r.isPoint() && (a64::Utils::is_add_sub_imm(r.lo) || a64::Utils::is_add_sub_imm(-r.lo));
   }
   /// Multiplications by a power of two are shifts.
   bool shiftOperand(const Inst& mul) const {
     if (mul.op != Op::Mul) return false;
     const Range r = fn_.range({mul.b});
     return r.isPoint() && std::has_single_bit(r.lo);
+  }
+
+  /// Computes a value that is needed soon, but not before others are computed. Until then it may lie on the stack.
+  void prepare(ValueId v) {
+    get(v);
+    slots_[v.index].held = false;
+  }
+  /// The same for a place that is not always reached, so nothing may move there: `t` gets what has no register.
+  uint8_t look(ValueId v, uint8_t t) {
+    const Slot& s = slots_[v.index];
+    if (s.reg != kNone) return s.reg;
+    if (isConstant(s)) a_.mov(x(t), fn_.range(v).lo);
+    else a_.ldr(x(t), spillSlot(s));
+    return t;
+  }
+  /// Registers of two values.
+  std::pair<uint8_t, uint8_t> getBoth(ValueId a, ValueId b) {
+    prepare(a);
+    prepare(b);
+    const uint8_t first = get(a);
+    return {first, get(b)};
   }
 
   /// Register of a value, computed at its first use. It stays the same until `done`.
@@ -455,7 +483,7 @@ private:
     }
     case Op::And:
     case Op::Or: {
-      const uint8_t l = get({i.a}), r = get({i.b});
+      const auto [l, r] = getBoth({i.a}, {i.b});
       done({i.a});
       done({i.b});
       s.reg = allocTemp();
@@ -465,7 +493,7 @@ private:
     }
     case Op::AddChecked:
     case Op::SubChecked: {
-      const uint8_t l = get({i.a}), r = get({i.b});
+      const auto [l, r] = getBoth({i.a}, {i.b});
       done({i.a});
       done({i.b});
       s.reg = allocTemp();
@@ -475,7 +503,8 @@ private:
       break;
     }
     case Op::MulChecked: {
-      const uint8_t l = get({i.a}), r = get({i.b}), high = allocTemp();
+      const auto [l, r] = getBoth({i.a}, {i.b});
+      const uint8_t high = allocTemp();
       a_.smulh(x(high), x(l), x(r));
       done({i.a});
       done({i.b});
@@ -487,8 +516,8 @@ private:
       break;
     }
     case Op::Narrow: {
-      const uint8_t low = get({i.a});
-      a_.cmp(x(get({i.b})), x(low), a64::asr(63));
+      const auto [low, high] = getBoth({i.a}, {i.b});
+      a_.cmp(x(high), x(low), a64::asr(63));
       a_.b_ne(overflow());
       done({i.b});
       done({i.a});
@@ -499,9 +528,11 @@ private:
     case Op::Float: emitFloat(i, s); break;
     case Op::Map: {
       const uint8_t at = get({i.a});
-      done({i.a});
-      s.reg = allocTemp();
-      a_.ldrb(w(s.reg), a64::ptr(x(s.fixed), x(at)));
+      withFixed(s.fixed, [&](uint8_t t) { mapAddress(i, t); }, [&](uint8_t map) {
+        done({i.a});
+        s.reg = allocTemp();
+        a_.ldrb(w(s.reg), a64::ptr(x(map), x(at)));
+      });
       break;
     }
     case Op::Param: throw CompileError("a parameter has no register");
@@ -513,12 +544,13 @@ private:
         done({i.a});
         s.reg = allocTemp(); // may reuse the operand's register
         const uint64_t r = fn_.range({i.b}).lo;
-        if (i.op == Op::Add) a_.add(x(s.reg), x(l), r);
+        if (i.op == Op::Add && a64::Utils::is_add_sub_imm(r)) a_.add(x(s.reg), x(l), r);
+        else if (i.op == Op::Add) a_.sub(x(s.reg), x(l), -r);
         else a_.lsl(x(s.reg), x(l), std::countr_zero(r));
         break;
       }
       const ValueId l{i.a}, r{i.b};
-      const uint8_t rl = get(l), rr = get(r);
+      const auto [rl, rr] = getBoth(l, r);
       done(l);
       done(r);
       s.reg = allocTemp(); // may reuse an operand's register
@@ -584,12 +616,17 @@ private:
 
   void emitFloat(const Inst& i, Slot& s) {
     const auto op = static_cast<ir::FloatOp>(i.bytes);
-    const uint8_t l = get({i.a});
+    const auto [l, r] = getBoth({i.a}, {i.b});
     if (op == ir::FloatOp::FromInt) {
       a_.scvtf(a64::d0, x(l));
+    } else if (op == ir::FloatOp::FromWide) {
+      a_.ucvtf(a64::d0, x(l));
+      a_.scvtf(a64::d1, x(r));
+      a_.scvtf(a64::d2, x(l)); // if that is all of the number, the sum of the two parts would be less exact
+      a_.cmp(x(r), x(l), a64::asr(63));
     } else {
       a_.fmov(a64::d0, x(l));
-      a_.fmov(a64::d1, x(get({i.b})));
+      a_.fmov(a64::d1, x(r));
     }
     done({i.a});
     done({i.b});
@@ -600,6 +637,12 @@ private:
     case ir::FloatOp::Mul: a_.fmul(a64::d0, a64::d0, a64::d1); break;
     case ir::FloatOp::Div: a_.fdiv(a64::d0, a64::d0, a64::d1); break;
     case ir::FloatOp::FromInt: break;
+    case ir::FloatOp::FromWide:
+      a_.mov(x(s.reg), std::bit_cast<uint64_t>(0x1p64));
+      a_.fmov(a64::d3, x(s.reg));
+      a_.fmadd(a64::d0, a64::d1, a64::d3, a64::d0);
+      a_.fcsel(a64::d0, a64::d2, a64::d0, CondCode::kEQ);
+      break;
     default:
       a_.fcmp(a64::d0, a64::d1);
       a_.cset(w(s.reg), op == ir::FloatOp::Less ? CondCode::kMI : op == ir::FloatOp::LessEqual ? CondCode::kLS : CondCode::kEQ);
@@ -649,12 +692,14 @@ private:
       }
     } else if (i.op == Op::Insert) {
       s.reg = allocTemp();
+      s.held = true;
       withFixed(s.fixed, [&](uint8_t t) { a_.ldr(x(t), cursorField(i)); }, [&](uint8_t cursor) {
         a_.mov(x(s.reg), x(cursor));
         a_.add(x(cursor), x(cursor), unsigned{i.offset});
         if (s.fixed == kNone) a_.str(x(cursor), cursorField(i));
       });
       clear(x(s.reg), offsetof(EntryHeader, key) + i.bytes, i.offset);
+      s.held = false;
       if (!s.usesLeft) freeTemp(std::exchange(s.reg, kNone));
     } else if (i.op == Op::Store) {
       const uint8_t v = get({i.a});
@@ -722,18 +767,16 @@ private:
       done({i.b});
     } else {
       withTarget(i, [&](const a64::Mem& field) {
-        const uint8_t high = allocTemp(), sign = allocTemp();
-        const Gp at = i.b == ir::kFrame ? frame_ : x(get({i.b}));
-        const auto upper = a64::ptr(at, unsigned{i.offset} + 8);
+        const uint8_t sign = allocTemp();
+        const auto upper = a64::ptr(i.b == ir::kFrame ? frame_ : x(get({i.b})), unsigned{i.offset} + 8);
         a_.ldr(x(low), field);
-        a_.ldr(x(high), upper);
         a_.asr(x(sign), x(v), 63);
         a_.adds(x(low), x(low), x(v));
-        a_.adc(x(high), x(high), x(sign));
         a_.str(x(low), field);
-        a_.str(x(high), upper);
+        a_.ldr(x(low), upper); // leaves the carry alone
+        a_.adc(x(low), x(low), x(sign));
+        a_.str(x(low), upper);
         freeTemp(sign);
-        freeTemp(high);
       });
     }
     freeTemp(low);
@@ -744,10 +787,11 @@ private:
   void emitAppend(uint32_t index) {
     const Inst& i = fn_.insts()[index];
     Slot& s = slots_[index];
-    const asmjit::Label start = a_.new_label();
-    a_.bind(start);
     s.reg = allocTemp();
+    s.held = true;
     const uint8_t limit = allocTemp();
+    const asmjit::Label start = a_.new_label();
+    a_.bind(start); // after everything that may put registers on the stack, because that must not happen twice
     if (s.fixed == kNone) a_.ldr(x(s.reg), cursorField(i));
     a_.ldr(x(limit), a64::ptr(frame_, static_cast<int32_t>(i.b + offsetof(RowAccess, limit))));
     a_.cmp(x(s.fixed != kNone ? s.fixed : s.reg), x(limit));
@@ -760,6 +804,7 @@ private:
       a_.str(x(limit), cursorField(i));
     }
     freeTemp(limit);
+    s.held = false;
     if (!s.usesLeft) freeTemp(std::exchange(s.reg, kNone));
   }
 
@@ -772,8 +817,9 @@ private:
     uint32_t end = index + 1;
     while (end < insts.size() && insts[end].op == Op::Init) ++end;
     // Whatever is computed here has to be there on both paths.
+    for (uint32_t n = index + 1; n < end; ++n) prepare({insts[n].a});
+    for (ValueId k : keys) prepare(k);
     for (ValueId k : keys) get(k);
-    for (uint32_t n = index + 1; n < end; ++n) get({insts[n].a});
 
     const asmjit::Label start = a_.new_label(), walk = a_.new_label(), next = a_.new_label(), insert = a_.new_label(), found = a_.new_label();
     const uint8_t row = allocTemp(), slot = allocTemp(), t = allocTemp();
@@ -820,7 +866,7 @@ private:
     a_.str(x(row), a64::ptr(x(slot)));
     for (size_t k = 0; k < keys.size(); ++k) a_.str(x(get(keys[k])), a64::ptr(x(row), static_cast<int32_t>(kGroupKeysAt + k * sizeof(uint64_t))));
     clear(x(row), static_cast<uint32_t>(kGroupKeysAt + keys.size() * sizeof(uint64_t)), i.offset);
-    for (uint32_t n = index + 1; n < end; ++n) write(insts[n].bytes, get({insts[n].a}), a64::ptr(x(row), unsigned{insts[n].offset}));
+    for (uint32_t n = index + 1; n < end; ++n) write(insts[n].bytes, look({insts[n].a}, t), a64::ptr(x(row), unsigned{insts[n].offset}));
     a_.bind(found);
     freeTemp(t);
     freeTemp(slot);
@@ -1043,6 +1089,8 @@ private:
     for (ValueId p : fn_.operands(*root)) {
       const Inst& load = insts[fn_[p].a];
       if (fn_[p].op != Op::InRange || load.op != Op::Load || load.bytes > 4 || filters_.size() == PipelineCode::kMaxFilters) continue;
+      if (std::ranges::contains(fn_.texts(), load.a, &TextFilter::into)) continue; // the runtime makes this column afterwards
+      if (std::ranges::any_of(insts, [&](const Inst& i) { return i.op == Op::Bit && i.uses && i.a == p.index; })) continue; // something computes with it
       const Range want = fn_.interval(fn_[p]);
       filters_.push_back({load.a, load.bytes, static_cast<uint32_t>(want.lo), static_cast<uint32_t>(want.hi - want.lo)});
       // Every selected row passes, so later filters need not test it either.
@@ -1068,6 +1116,8 @@ private:
       --slots_[predicate.index].usesLeft;
       constexpr CondCode kPasses[]{CondCode::kLO, CondCode::kLS, CondCode::kEQ, CondCode::kNE}; // by Relation
       const ValueId other{p.b};
+      prepare(other);
+      prepare(v);
       get(other);
       return {get(v), is32(fn_.range(v)) && is32(fn_.range(other)), kPasses[p.bytes], 0, v, other};
     }
@@ -1135,11 +1185,16 @@ private:
     std::pmr::vector<ValueId> predicates(filters_.get_allocator());
     std::ranges::copy_if(all, std::back_inserter(predicates), [&](ValueId p) { return slots_[p.index].usesLeft > 0; });
     if (predicates.empty()) return;
-    if (setsFlags_)
-      for (ValueId p : predicates) {
-        get({fn_[p].a});
-        if (fn_[p].op == Op::Compare) get({fn_[p].b});
-      }
+    if (setsFlags_) {
+      const auto forEachOperand = [&](auto&& f) {
+        for (ValueId p : predicates) {
+          f({fn_[p].a});
+          if (fn_[p].op == Op::Compare) f({fn_[p].b});
+        }
+      };
+      forEachOperand([&](ValueId v) { prepare(v); });
+      forEachOperand([&](ValueId v) { get(v); });
+    }
     // The first comparison takes 12-bit immediates and the others 5-bit ones, so start with the largest.
     const auto first = std::ranges::max_element(predicates, {}, [&](ValueId p) { return immediateOf(p); });
     CondCode passes = compare(test(*first));

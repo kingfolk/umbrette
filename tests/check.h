@@ -1,5 +1,6 @@
 #pragma once
 // No framework: CHECK counts failures, main reports them.
+#include <cstdint>
 #include <print>
 #include <source_location>
 #include <string>
@@ -25,3 +26,5 @@ namespace umb {
 class WorkerPool;
 }
 void testPlans(umb::WorkerPool& pool); // plan_tests.cpp
+/// With the random plans [first, last). typed_plan_tests.cpp
+void testTypedPlans(umb::WorkerPool& pool, uint64_t first, uint64_t last);

@@ -724,7 +724,7 @@ void testReusedMemory(Strategy strategy) {
     HashTable<Entry> table;
   };
   std::mt19937_64 rng(89);
-  std::vector<uint32_t> keys = distinctKeys(3000, true, rng);
+  std::vector<uint32_t> keys = distinctKeys(6000, true, rng);
   const WideData build(keys, keys);
   Compiler compiler;
   const auto fill = compiler.compile<Wide, State>(keys.size(), strategy, [](auto s) {
@@ -735,7 +735,7 @@ void testReusedMemory(Strategy strategy) {
   bool reused = false;
   for (int i = 0; i < 3; ++i) {
     State state;
-    check(fill.run(build.view(), state) == Status::Ok && state.table.size() == 2990, "insert");
+    check(fill.run(build.view(), state) == Status::Ok && state.table.size() == 5990, "insert");
     reused |= std::exchange(memory, state.table.memory) == state.table.memory;
     bool zero = true;
     state.table.forEachSpan(0, state.table.size(), [&](std::span<const Entry> entries) {
@@ -2216,7 +2216,8 @@ void testMissingColumns() {
 
 } // namespace
 
-int main() {
+/// Everything about plans that are code, and what they are made of.
+void testEngine(WorkerPool& pool) {
   testTypes();
   testIr();
   testSelectRows();
@@ -2229,8 +2230,6 @@ int main() {
   testLikePattern();
   testMissingColumns();
   testLayout();
-  WorkerPool pool(6);
-  testPlans(pool);
   for (Strategy s : kStrategies) {
     testQ6Edges(s);
     testMorsels(s);
@@ -2273,6 +2272,15 @@ int main() {
       break;
     }
   }
+}
+
+/// Without an argument, all tests run. With one of these names only some do, so that several can run at the same time.
+int main(int argc, char** argv) {
+  const std::string_view part = argc > 1 ? argv[1] : "";
+  WorkerPool pool(6);
+  if (part.empty() || part == "engine") testEngine(pool);
+  if (part.empty() || part == "plans") testPlans(pool);
+  if (part.empty() || part == "typed") testTypedPlans(pool, argc > 3 ? std::stoull(argv[2]) : 0, argc > 3 ? std::stoull(argv[3]) : 400);
   if (failures) std::println(stderr, "{} checks failed", failures);
   else std::println("all tests passed");
   return failures != 0;

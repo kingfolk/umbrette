@@ -87,7 +87,7 @@ enum class Op : uint8_t {
 };
 
 enum class Relation : uint8_t { Less, LessEqual, Equal, NotEqual };
-enum class FloatOp : uint8_t { Add, Sub, Mul, Div, FromInt, Less, LessEqual, Equal }; // FromInt: a = b = number with a sign
+enum class FloatOp : uint8_t { Add, Sub, Mul, Div, FromInt, FromWide, Less, LessEqual, Equal }; // FromInt: a = b = number with a sign; FromWide: a, b = its lower and upper 64 bits
 
 /// Which entries a lookup passes on. These can be combined.
 enum Match : uint8_t {
@@ -200,10 +200,12 @@ public:
   ValueId narrow(ValueId low, ValueId high);
   ValueId floating(FloatOp op, ValueId a, ValueId b);
   ValueId param(uint32_t stateOffset, Range range);
-  /// Tells that the value is in this range, too. The caller has to be right.
+  /// Tells that the value is in this range, too. The caller has to be right, except about what is never looked at, such as
+  /// the place of a constant null. Then the two ranges may have nothing in common, and the old one stays.
   void assume(ValueId v, Range range) {
     Range& r = ranges_[v.index];
-    r = {std::max(r.lo, range.lo), std::min(r.hi, range.hi)};
+    const Range both{std::max(r.lo, range.lo), std::min(r.hi, range.hi)};
+    if (both.lo <= both.hi) r = both;
   }
   /// A predicate as a value, which is 1 or 0.
   ValueId bit(ValueId predicate);

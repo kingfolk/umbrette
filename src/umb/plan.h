@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <memory_resource>
 #include <span>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -260,6 +261,8 @@ struct Plan {
   std::pmr::vector<TextPattern> patterns;
   NodeId output; // an Output
 };
+/// For people to read. A column is a number after #, and each node names those that it adds.
+std::string toString(const Plan& plan);
 
 // ---- Writing plans in C++ -------------------------------------------------------------------------
 
@@ -280,6 +283,7 @@ public:
   friend Value operator&&(Value a, Value b) { return a.with(BinaryOp::And, b); }
   friend Value operator||(Value a, Value b) { return a.with(BinaryOp::Or, b); }
   friend Value operator!(Value a) { return a.with(UnaryOp::Not); }
+  Value with(BinaryOp op, Value b) const { return {plan_, plan_->add(Expr(Binary{op, id_, b.id_}))}; }
   Value isNull() const { return with(UnaryOp::IsNull); }
   Value toDouble() const { return with(UnaryOp::ToDouble); }
   Value rescale(uint32_t digits) const { return with(UnaryOp::Rescale, digits); }
@@ -305,7 +309,6 @@ public:
 
 private:
   Value with(UnaryOp op, uint32_t amount = 0) const { return {plan_, plan_->add(Expr(Unary{op, id_, amount}))}; }
-  Value with(BinaryOp op, Value b) const { return {plan_, plan_->add(Expr(Binary{op, id_, b.id_}))}; }
   template <class L>
   Value constant(L v) const {
     Constant c{typeOf<L>(), {}};

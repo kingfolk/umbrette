@@ -32,6 +32,7 @@ add_library(umb STATIC
   src/umb/lower_a64.cpp
   src/umb/memory.cpp
   src/umb/plan.cpp
+  src/umb/plan_text.cpp
   src/umb/result.cpp
   src/umb/row_store.cpp
   src/umb/run.cpp
@@ -76,6 +77,8 @@ add_executable(umbrette tools/main.cpp)
 target_link_libraries(umbrette PRIVATE umb)
 
 enable_testing()
-add_executable(umb_tests tests/tests.cpp tests/plan_tests.cpp)
+add_executable(umb_tests tests/tests.cpp tests/plan_tests.cpp tests/typed_plan_tests.cpp)
 target_link_libraries(umb_tests PRIVATE umb)
-add_test(NAME unit COMMAND umb_tests)
+foreach(part engine plans typed)
+  add_test(NAME ${part} COMMAND umb_tests ${part})
+endforeach()

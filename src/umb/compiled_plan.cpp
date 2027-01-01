@@ -205,6 +205,7 @@ private:
     RowsSlot store;                         // Aggregate with a hash table, Collect
     Handle single;                          // the only row in the state
     uint32_t words = 0;                     // keys of a group in `store`, 64 bits each
+    uint32_t rowBytes = 0;                  // in `store`
   };
   enum class Kind : uint8_t { Rows, Values, Sum, Min, Max, Any };
   enum class Form : uint8_t { Plain, Wrapping, Wide, Real }; // of a Sum: not negative; has a sign; 128 bits; doubles
@@ -456,8 +457,8 @@ private:
     match(expr, Overloaded{
         [&](const Constant& c) {
           info.type = c.type, info.nullable = c.null;
-          if (c.null || c.type.kind == Type::Kind::String) return;
-          info.lo = info.hi = c.type.kind == Type::Kind::Double ? Int{c.raw[0]} : Int{static_cast<int64_t>(c.raw[0])};
+          if (c.type.kind == Type::Kind::Double) return isDouble(info);
+          if (!c.null && c.type.kind != Type::Kind::String) info.lo = info.hi = static_cast<int64_t>(c.raw[0]);
         },
         [&](const ColumnRef& r) { take(resolve(r.column)); },
         [&](const Binary& b) {
@@ -472,7 +473,7 @@ private:
             if (!fits) fail(std::format("there is no {} of a {}", u.op == UnaryOp::Not ? "opposite" : u.op == UnaryOp::Year ? "year" : "such form", toString(x.type)));
           };
           switch (u.op) {
-          case UnaryOp::Not: expect(x.type.kind == Type::Kind::Bool); break;
+          case UnaryOp::Not: expect(x.type.kind == Type::Kind::Bool), info.lo = 1 - x.hi, info.hi = 1 - x.lo; break;
           case UnaryOp::IsNull: isCondition(), info.nullable = false; break;
           case UnaryOp::ToDouble:
             expect(x.type.kind == Type::Kind::Decimal);
@@ -845,7 +846,7 @@ private:
                                      [](const auto&) {}});
     }
     for (Pipe& p : pipes_)
-      if (p.scalar && std::holds_alternative<Collect>(node(p.sink))) p.single = result_.layout_.addBlock(result_.layout_[p.store].row.stride());
+      if (p.scalar && std::holds_alternative<Collect>(node(p.sink))) p.single = result_.layout_.addBlock(p.rowBytes);
     result_.layout_.freeze();
     planReleases();
     planFinishes();
@@ -950,6 +951,8 @@ private:
         if (s.kind == Kind::Any && s.bytes == bytes) s.field = row.addField(bytes, bytes);
     }
     if (!row.bytesSoFar()) row.addField(sizeof(uint64_t), alignof(uint64_t));
+    row.freeze(alignof(uint64_t));
+    p.rowBytes = row.stride();
     p.store = result_.layout_.addRows(std::move(row));
   }
 
@@ -1295,7 +1298,7 @@ private:
       default:
         switch (s.form) {
         case Form::Plain: fn_->sum(target, offset, encode(s.argument, {0, sizeof(uint64_t), true})); break;
-        case Form::Real: fn_->sumFloat(target, offset, masked(n.ir, n.valid)); break;
+        case Form::Real: fn_->sumFloat(target, offset, masked(withSign(n), n.valid)); break;
         case Form::Wrapping: fn_->sumWrapping(target, offset, masked(withSign(n), n.valid)); break;
         case Form::Wide: fn_->sumWide(target, offset, masked(withSign(n), n.valid)); break;
         }
@@ -1417,7 +1420,7 @@ private:
     Number x = valueOf(b.a), y = valueOf(b.b);
     if (exprs_[b.a.index].type.kind == Type::Kind::Double) {
       const bool equal = b.op == BinaryOp::Equal || b.op == BinaryOp::NotEqual;
-      const ir::ValueId bit = fn_->floating(equal ? ir::FloatOp::Equal : b.op == BinaryOp::Less ? ir::FloatOp::Less : ir::FloatOp::LessEqual, x.ir, y.ir);
+      const ir::ValueId bit = fn_->floating(equal ? ir::FloatOp::Equal : b.op == BinaryOp::Less ? ir::FloatOp::Less : ir::FloatOp::LessEqual, withSign(x), withSign(y));
       return {wanted == (b.op != BinaryOp::NotEqual) ? bit : opposite(bit), x.valid, y.valid};
     }
     Relation relation = b.op == BinaryOp::Less ? Relation::Less : b.op == BinaryOp::LessEqual ? Relation::LessEqual : b.op == BinaryOp::Equal ? Relation::Equal : Relation::NotEqual;
@@ -1476,7 +1479,7 @@ private:
       return delta > 0 ? fn_->add(n.ir, fn_->constant(static_cast<uint64_t>(delta))) : fn_->sub(n.ir, fn_->constant(static_cast<uint64_t>(-delta)));
     return fn_->wrap(ir::Op::Add, n.ir, fn_->constant(static_cast<uint64_t>(delta)), rangeOf(info, base));
   }
-  /// The value as 64 bits with a sign.
+  /// The value as 64 bits with a sign, or the bits of a double.
   ir::ValueId withSign(const Number& n) {
     if (!n.base) return n.ir;
     if (fn_->range(n.ir).isPoint()) return fn_->constant(fn_->range(n.ir).lo + static_cast<uint64_t>(n.base));
@@ -1595,8 +1598,9 @@ private:
 
   Number compute(BinaryOp op, const Number& x, const Number& y) {
     Number n{.valid = bothOf(x.valid, y.valid)};
-    if (op == BinaryOp::Div) n.valid = normal(bothOf(n.valid, opposite(fn_->floating(ir::FloatOp::Equal, y.ir, real(0)))));
-    n.ir = fn_->floating(op == BinaryOp::Add ? ir::FloatOp::Add : op == BinaryOp::Sub ? ir::FloatOp::Sub : op == BinaryOp::Mul ? ir::FloatOp::Mul : ir::FloatOp::Div, x.ir, y.ir);
+    const ir::ValueId a = withSign(x), b = withSign(y);
+    if (op == BinaryOp::Div) n.valid = normal(bothOf(n.valid, opposite(fn_->floating(ir::FloatOp::Equal, b, real(0)))));
+    n.ir = fn_->floating(op == BinaryOp::Add ? ir::FloatOp::Add : op == BinaryOp::Sub ? ir::FloatOp::Sub : op == BinaryOp::Mul ? ir::FloatOp::Mul : ir::FloatOp::Div, a, b);
     return n;
   }
 
@@ -1696,6 +1700,8 @@ private:
     if (const ir::Range r = fn_->range(v); Int{r.hi} - r.lo > info.hi - info.lo + 1) { // far more than there are values
       base = info.lo - 1;
       v = masked(at(x, info, base), x.valid);
+      const ir::Range known = rangeOf(info, base);
+      if (fn_->range(v).hi > known.hi) fn_->assume(v, {0, known.hi});
     }
     const ir::Range r = fn_->range(v);
     bytes_.resize(r.hi - r.lo + 1);
@@ -1809,13 +1815,15 @@ private:
     default: break;
     }
     if (info.count != kNone && info.nullable) n.valid = fn_->inRange(count(std::min<uint64_t>(p.rowBound, INT64_MAX)), {1, UINT64_MAX});
+    const auto half = [&](uint32_t offset) { return fetch(s.field, offset, 8, ir::Range{0, UINT64_MAX}); };
     const auto sum = [&] { // with a sign
-      const ir::ValueId low = fetch(s.field, 0, 8, ir::Range{0, UINT64_MAX});
-      return s.form != Form::Wide ? low : fn_->narrow(low, fetch(s.field, 8, 8, ir::Range{0, UINT64_MAX}));
+      const ir::ValueId low = half(0);
+      return s.form != Form::Wide ? low : fn_->narrow(low, half(8));
     };
     if (c.function == Function::Average) {
       const ir::ValueId rows = count(std::min<uint64_t>(p.rowBound, INT64_MAX));
-      const ir::ValueId total = s.form == Form::Real ? sum() : fn_->floating(ir::FloatOp::FromInt, sum(), sum());
+      const ir::ValueId low = half(0);
+      const ir::ValueId total = s.form == Form::Real ? low : s.form == Form::Wide ? fn_->floating(ir::FloatOp::FromWide, low, half(8)) : fn_->floating(ir::FloatOp::FromInt, low, low);
       n.ir = fn_->floating(ir::FloatOp::Div, total, fn_->floating(ir::FloatOp::FromInt, rows, rows));
       if (s.form != Form::Real && x.type.scale) n.ir = fn_->floating(ir::FloatOp::Div, n.ir, real(static_cast<double>(powerOfTen(x.type.scale))));
       return n;

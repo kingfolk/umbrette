@@ -1861,7 +1861,9 @@ private:
     const Number n = valueOf(id);
     const Info& info = exprs_[id.index];
     const ir::ValueId v = n.valid != kNever && n.zeroIfNull && n.base == e.base ? n.ir : masked(at(n, info, e.base), n.valid);
-    if (const uint64_t largest = rangeOf(info, e.base).hi; fn_->range(v).hi > largest) fn_->assume(v, {0, largest});
+    const uint64_t largest = rangeOf(info, e.base).hi;
+    if (fn_->range(v).lo > largest) return fn_->constant(largest); // no row gets here, such as with a join on 1 = 2
+    if (fn_->range(v).hi > largest) fn_->assume(v, {0, largest});
     return v;
   }
 

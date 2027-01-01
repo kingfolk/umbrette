@@ -65,7 +65,8 @@ public:
     Key key;
     const __int128 v = number(o.field, row);
     if (o.field.type.kind == Type::Kind::Double) {
-      const auto bits = static_cast<uint64_t>(v);
+      auto bits = static_cast<uint64_t>(v);
+      if (bits == uint64_t{1} << 63) bits = 0; // -0 equals 0
       key = bits >> 63 ? ~bits : bits | uint64_t{1} << 63;
     } else if (o.field.type.kind == Type::Kind::Text) {
       std::array<unsigned char, 15> first{}; // leaves room for null at both ends

@@ -474,6 +474,34 @@ void runSql(const Catalog& catalog, std::string_view text, bool timed) {
   });
 }
 
+/// Compiles each query again and again, runs it some times, and prints a line with the times of each step.
+void timeSql(const Catalog& catalog, std::string_view text, int repeats) {
+  constexpr int kCompilations = 2'000;
+  Compiler compiler;
+  WorkerPool pool;
+  std::println("median us: parse    bind    plan  compile    total      P99   median ms: 1 worker  {} workers", pool.size());
+  forEachStatement(text, [&](std::string_view statement) {
+    std::array<std::vector<uint64_t>, 5> steps;
+    for (int i = 0; i < kCompilations; ++i) {
+      sql::Timings t;
+      const sql::CompiledSql query(compiler, catalog, statement, {}, &t);
+      const std::array all{t.parse, t.bind, t.plan, t.compile, t.total()};
+      for (size_t k = 0; k < all.size(); ++k) steps[k].push_back(all[k]);
+    }
+    const sql::CompiledSql query(compiler, catalog, statement);
+    std::array<std::vector<uint64_t>, 2> runs;
+    for (int i = 0; i < repeats; ++i)
+      for (const bool many : {false, true}) {
+        const uint64_t start = nowNs();
+        query.run(many ? pool : WorkerPool::serial());
+        runs[many].push_back(nowNs() - start);
+      }
+    std::print("          ");
+    for (auto& s : steps) std::print(" {:7.1f}", percentile(s, .5) / 1e3);
+    std::println("  {:7.1f}   {:18.2f}  {:9.2f}", percentile(steps.back(), .99) / 1e3, percentile(runs[0], .5) / 1e6, percentile(runs[1], .5) / 1e6);
+  });
+}
+
 /// Runs queries in all ways that there are, which have to agree, and prints their results once. Returns whether all could run.
 bool checkSql(const Catalog& catalog, std::string_view text) {
   Compiler compiler;
@@ -519,6 +547,7 @@ int usage() {
                        "       umbrette query <dir> [sql]             run queries in SQL, from here or from stdin\n"
                        "       umbrette check <dir> [sql]             run them in all ways, which have to agree\n"
                        "       umbrette explain <dir> [sql]           print the plans\n"
+                       "       umbrette times <dir> [runs]            time each step of the queries from stdin\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
@@ -569,6 +598,7 @@ int main(int argc, char** argv) try {
     if (args[0] == "explain") explainSql(catalog, text);
     return 0;
   }
+  if (args[0] == "times") return timeSql(Catalog(args[1]), readAll(std::cin), repeats), 0;
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
   for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()})

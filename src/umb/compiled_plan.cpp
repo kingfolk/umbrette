@@ -570,11 +570,9 @@ private:
     while (n--) p *= 10;
     return p;
   }
-  static int64_t yearOfDay(Int day) {
-    using namespace std::chrono;
-    constexpr sys_days kFirst = std::chrono::year(1992) / 1 / 1;
-    return static_cast<int>(year_month_day(kFirst + days(static_cast<int>(day))).year());
-  }
+  static constexpr std::chrono::sys_days kFirstDay = std::chrono::year(1992) / 1 / 1;
+  static int64_t yearOfDay(Int day) { return static_cast<int>(std::chrono::year_month_day(kFirstDay + std::chrono::days(static_cast<int>(day))).year()); }
+  static Int firstDayOf(int64_t year) { return (std::chrono::sys_days(std::chrono::year(static_cast<int>(year)) / 1 / 1) - kFirstDay).count(); }
 
   void resolve(const Binary& b, const Info& x, const Info& y, Info& info) const {
     const auto refuse = [&] { fail(std::format("there is no {} {} {}", toString(x.type), nameOf(b.op), toString(y.type))); };
@@ -1593,7 +1591,15 @@ private:
             return compute(BinaryOp::Mul, valueOf(u.a), x, {.ir = fn_->constant(static_cast<uint64_t>(factor.lo))}, factor, info);
           }
           case UnaryOp::Year: {
-            Number n = throughMap(valueOf(u.a), x, [&](Int day) { return static_cast<uint8_t>(yearOfDay(std::clamp(day, x.lo, x.hi)) - info.lo); });
+            Number n = throughMap(valueOf(u.a), x, [&](Int day, std::span<uint8_t> years) { // a year at a time
+              size_t done = 0;
+              for (Int year = info.lo; done < years.size(); ++year) {
+                const Int next = year < info.hi ? firstDayOf(static_cast<int64_t>(year + 1)) - day : static_cast<Int>(years.size());
+                const auto end = static_cast<size_t>(std::clamp(next, static_cast<Int>(done), static_cast<Int>(years.size())));
+                std::memset(years.data() + done, static_cast<int>(year - info.lo), end - done);
+                done = end;
+              }
+            });
             n.base = info.lo;
             return n;
           }
@@ -1603,9 +1609,11 @@ private:
         [&](const Case& c) UMB_INLINE { return choose(c, info); },
         [&](const Mapped& m) UMB_INLINE {
           const auto bytes = items(plan_.bytes, m.bytes);
-          Number n = throughMap(valueOf(m.value), exprs_[m.value.index], [&](Int value) {
-            const Int i = value - m.first;
-            return i >= 0 && i < static_cast<Int>(bytes.size()) ? static_cast<uint8_t>(bytes[static_cast<size_t>(i)] + info.split) : uint8_t{0};
+          Number n = throughMap(valueOf(m.value), exprs_[m.value.index], [&](Int value, std::span<uint8_t> results) {
+            for (uint8_t& r : results) {
+              const Int i = value++ - m.first;
+              r = i >= 0 && i < static_cast<Int>(bytes.size()) ? static_cast<uint8_t>(bytes[static_cast<size_t>(i)] + info.split) : uint8_t{0};
+            }
           });
           if (info.split) {
             n.base = -1;
@@ -1723,7 +1731,8 @@ private:
     return {.ir = fn_->wrap(ir::Op::Add, below, fn_->constant(uint64_t{1} << 63), rangeOf(result, kSmallest)), .valid = valid, .base = kSmallest};
   }
 
-  /// f(value) for each value, with the result as the distance from zero. It is also called for values out of range.
+  /// Looks the value up in a table. f(first, results) fills in the results for consecutive values, each as the distance from
+  /// zero. Some of these can be out of the range that `info` has.
   template <class F>
   Number throughMap(const Number& x, const Info& info, F&& f) {
     Number n{.valid = x.valid};
@@ -1737,7 +1746,7 @@ private:
     }
     const ir::Range r = fn_->range(v);
     bytes_.resize(r.hi - r.lo + 1);
-    for (uint64_t i = 0; i < bytes_.size(); ++i) bytes_[i] = f(base + r.lo + i);
+    f(base + r.lo, std::span(bytes_));
     n.ir = fn_->map(v, bytes_);
     return n;
   }

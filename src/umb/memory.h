@@ -21,7 +21,9 @@ void giveReserved(void* data, size_t bytes, size_t counted) noexcept;
 /// How many bytes were taken and not given back yet, and the most that were at the same time since the last reset.
 size_t memoryInUse();
 size_t memoryPeak(bool reset = false);
-/// How many bytes intermediate results may take before a query gives up: most of what the machine has.
+/// How many bytes intermediate results may take before a query gives up: most of what the machine has, if nothing else is set.
 size_t memoryLimit();
+/// Zero goes back to most of what the machine has. Plans that are compiled already keep the tables they have decided on.
+void setMemoryLimit(size_t bytes);
 
 } // namespace umb

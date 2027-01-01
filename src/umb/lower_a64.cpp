@@ -205,7 +205,10 @@ private:
   }
   uint8_t allocTemp() { return alloc(kTempFirst); }
   /// Whether `n` more registers can be fixed without leaving too few for what changes with each row.
-  bool hasRoom(int n = 1) const { return std::popcount(freeRegs_ & (kFixedFirst | kCalleeSaved)) >= n && std::popcount(freeRegs_) - n >= kLeftFree; }
+  bool hasRoom(int n = 1) const {
+    n += (wantsHashFactor_ && hashFactor_ == kNone) + (wantsTags_ && tags_ == kNone); // they are fixed in any case
+    return std::popcount(freeRegs_ & (kFixedFirst | kCalleeSaved)) >= n && std::popcount(freeRegs_) - n >= kLeftFree;
+  }
 
   /// Puts the value that was not used for the longest time on the stack and returns its register.
   uint8_t spill() {
@@ -266,6 +269,7 @@ private:
       a_.ldr(x(state), a64::ptr(morsel_, offsetof(Morsel, state)));
     }
     a_.ldr(morsel_, a64::ptr(morsel_, offsetof(Morsel, columns)));
+    wantsHashFactor_ = uses({Op::Lookup, Op::Upsert}), wantsTags_ = uses({Op::Lookup});
     if (uses({Op::Add, Op::Mul}))
       for (uint32_t i = 0; i < insts.size(); ++i)
         if (slots_[i].usesLeft && (immediateOperand(insts[i]) || shiftOperand(insts[i]))) --slots_[insts[i].b].usesLeft;
@@ -295,16 +299,23 @@ private:
         continue;
       }
       switch (inst.op) {
-      case Op::Param:
-        s.reg = allocFixed();
-        s.usesLeft = kForever;
+      case Op::Param: {
+        const bool fixed = hasRoom(); // else it is read from the stack where it is needed
+        s.reg = fixed ? allocFixed() : allocTemp();
         if (inst.b < 32760 && inst.b % 8 == 0) {
           a_.ldr(x(s.reg), a64::ptr(x(state), inst.b));
         } else {
           a_.mov(x(s.reg), inst.b);
           a_.ldr(x(s.reg), a64::ptr(x(state), x(s.reg)));
         }
+        if (fixed) {
+          s.usesLeft = kForever;
+        } else {
+          store(s);
+          freeTemp(std::exchange(s.reg, kNone));
+        }
         break;
+      }
       case Op::At:
         if (inst.bytes & ir::kOwn) break;
         s.fixed = allocFixed();
@@ -365,7 +376,7 @@ private:
     case Op::Byte: return 2;
     case Op::Load:
     case Op::Element: return 1;
-    default: return 0; // Param has to have one
+    default: return 0;
     }
   }
   /// Calls f with the register that holds what Slot::fixed stands for, or with a temporary one after make(register).
@@ -1425,6 +1436,7 @@ private:
   uint32_t spilled_ = 0, clock_ = 0;
   std::pmr::vector<Growth> growths_{filters_.get_allocator()};
   uint8_t hashFactor_ = kNone, tags_ = kNone; // set if there is a lookup
+  bool wantsHashFactor_ = false, wantsTags_ = false; // some instruction needs them
   asmjit::Label maps_; // if there is one
   size_t codeBytes_ = 0;
   uint32_t freeRegs_ = kFixedFirst | kTempFirst | kCalleeSaved, usedRegs_ = 0;

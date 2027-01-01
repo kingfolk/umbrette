@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -196,6 +197,8 @@ struct TestData {
 
 /// The number does not fit. The compiled plan may compute it or not, because it is free to leave out what nobody needs.
 struct TooLarge {};
+/// Joins on joins can have billions of rows, and here each takes a kilobyte.
+struct TooManyRows {};
 
 bool matchesNaively(std::string_view s, std::string_view pattern) {
   if (pattern.empty()) return s.empty();
@@ -217,6 +220,8 @@ public:
   Interpreter(const Plan& plan, const TestData& data, std::span<const std::string> patterns) : plan_(plan), data_(data), patterns_(patterns) {}
 
   std::vector<std::vector<Cell>> run() {
+    for (const Expr& e : plan_.exprs) // generated code reads them before the first row, also if none comes
+      if (const auto* scalar = std::get_if<Scalar>(&e)) evaluate(*scalar, {});
     const auto& output = std::get<Output>(plan_.nodes[plan_.output.index]);
     std::vector<std::vector<Cell>> rows;
     for (const Row& r : rowsOf(output.input)) {
@@ -423,14 +428,18 @@ private:
       rows = rowsOf(project->input);
     } else if (const auto* filter = std::get_if<Filter>(&n)) {
       for (Row& r : rowsOf(filter->input))
-        if (std::ranges::all_of(list(filter->predicates), [&](ExprId p) { const Cell c = valueOf(p, r); return !c.null && c.number; })) rows.push_back(std::move(r));
+        if (std::ranges::count_if(list(filter->predicates), [&](ExprId p) { const Cell c = valueOf(p, r); return !c.null && c.number; }) == filter->predicates.count) // all are computed
+          rows.push_back(std::move(r));
     } else if (const auto* probe = std::get_if<HashProbe>(&n)) {
       const auto table = tableOf(probe->build);
       for (Row& r : rowsOf(probe->input)) {
         const Key key = keyOf(probe->keys, r);
         const auto [first, last] = hasNull(key) ? std::pair(table.end(), table.end()) : table.equal_range(key);
         const bool found = first != last;
-        const auto pass = [&](std::shared_ptr<const Row> e) { rows.push_back(r), rows.back().entry[id.index] = std::move(e); };
+        const auto pass = [&](std::shared_ptr<const Row> e) {
+          if (rows.size() == 200'000) throw TooManyRows();
+          rows.push_back(r), rows.back().entry[id.index] = std::move(e);
+        };
         switch (probe->join) {
         case Join::Inner:
         case Join::Outer:
@@ -933,7 +942,7 @@ private:
 
 std::string toString(const std::vector<Cell>& row) {
   std::string s;
-  for (const Cell& c : row) s += c.null ? " null" : c.real != 0 ? std::format(" {}", c.real) : std::format(" {}", static_cast<int64_t>(c.number));
+  for (const Cell& c : row) s += c.null ? " null" : c.real != 0 ? std::format(" {}", c.real) : std::format(" {}", c.number);
   return s;
 }
 
@@ -992,11 +1001,13 @@ void compare(const CompiledPlan& plan, const TestData& data, std::span<const Typ
       if (got.size() != want->size()) difference = std::format("{} rows instead of {}", got.size(), want->size());
       for (size_t r = 0; difference.empty() && r < got.size(); ++r)
         for (size_t c = 0; c < types.size(); ++c)
-          if (!isClose(types[c], got[r][c], (*want)[r][c])) difference = std::format("row {} is{} instead of{}", r, toString(got[r]), toString((*want)[r]));
+          if (!isClose(types[c], got[r][c], (*want)[r][c])) difference = std::format("column {} of row {} is{} instead of{}", c, r, toString(got[r]), toString((*want)[r]));
       check(difference.empty(), std::format("{}: {}", title, difference));
     }
   } catch (const std::overflow_error&) {
     check(!want, std::format("{}: overflow", title));
+  } catch (const std::runtime_error& e) { // some of the plans ask for huge tables
+    check(std::string_view(e.what()).contains("too much memory"), std::format("{}: {}", title, e.what()));
   }
   check(memoryInUse() == before, std::format("{}: everything is given back", title));
 }
@@ -1011,21 +1022,20 @@ extern "C" void onCrash(int signal) {
   std::raise(signal);
 }
 
-} // namespace
-
-void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
+void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds) {
   const TestData usual({1500, 120, 25}, 5), empty({0, 3, 0}, 6), large({30'000, 200, 10}, 7), noPartners({300, 0, 1}, 8);
   Compiler compiler;
-  if (last - first == 1) compiler.onCompile = [](const char* table, const ir::Function& fn) { std::println(stderr, "{}:\n{}", table, fn.dump()); };
+  if (seeds.size() == 1) compiler.onCompile = [](const char* table, const ir::Function& fn) { std::println(stderr, "{}:\n{}", table, fn.dump()); };
   for (int signal : {SIGSEGV, SIGBUS, SIGILL}) std::signal(signal, onCrash);
-  uint64_t found = 0, overflows = 0, refused = 0;
-  for (uint64_t seed = first; seed < last; ++seed) {
+  setMemoryLimit(size_t{512} << 20);
+  uint64_t found = 0, overflows = 0, refused = 0, skipped = 0;
+  for (const uint64_t seed : seeds) {
     currentPlan = seed;
     const TestData& data = seed % 20 == 3 ? empty : seed % 20 == 7 ? noPartners : seed % 40 == 11 ? large : usual;
     Plan plan;
     RandomPlan random(plan, data, seed);
     const bool ordered = random.make();
-    if (last - first == 1) std::println(stderr, "{}", toString(plan));
+    if (seeds.size() == 1) std::println(stderr, "{}", toString(plan));
     Interpreter interpreter(plan, data, random.patterns());
     const std::vector<Type> types = interpreter.types();
     std::optional<Table> want;
@@ -1038,6 +1048,9 @@ void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
       if (!ordered) std::ranges::stable_sort(*want, [&](const auto& a, const auto& b) { return comesBefore(types, a, b); });
     } catch (const TooLarge&) {
       ++overflows;
+    } catch (const TooManyRows&) {
+      ++skipped;
+      continue;
     }
     for (Strategy strategy : kStrategies) {
       const std::string title = std::format("typed plan {} with strategy {}", seed, name(strategy));
@@ -1051,6 +1064,22 @@ void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
       }
     }
   }
-  const uint64_t plans = last - first;
-  check(found > plans * 10 && overflows < plans / 4 && refused < plans, std::format("typed plans: {} rows, {} overflows, {} refused", found, overflows, refused));
+  setMemoryLimit(0);
+  const uint64_t plans = seeds.size();
+  check(plans < 100 || (found > plans * 10 && overflows < plans / 4 && refused < plans && skipped <= plans / 20), std::format("typed plans: {} rows, {} overflows, {} refused, {} skipped", found, overflows, refused, skipped));
+}
+
+} // namespace
+
+void testTypedPlans(WorkerPool& pool) {
+  std::vector<uint64_t> seeds(400);
+  std::iota(seeds.begin(), seeds.end(), 0);
+  // Each of these has found an error that the others do not find. They are of no use when the generator has changed.
+  for (uint64_t seed : {40802, 41874, 54874, 55410, 59171, 62429, 68640, 71159, 82364, 98115, 106758, 158898, 169075, 216615, 238741}) seeds.push_back(seed);
+  testSeeds(pool, seeds);
+}
+void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
+  std::vector<uint64_t> seeds(last - first);
+  std::iota(seeds.begin(), seeds.end(), first);
+  testSeeds(pool, seeds);
 }

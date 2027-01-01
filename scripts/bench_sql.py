@@ -24,7 +24,7 @@ def main():
         times = subprocess.run([binary, "times", data, runs], input=plain, check=True, capture_output=True, text=True).stdout.split("\n")[1].split()
         hand = subprocess.run([binary, "bench", f"q{n}", data, runs], check=True, capture_output=True, text=True).stdout
         medians = [float(m) for m in re.findall(r"JIT C, vector filter +\d+ +[\d.]+ +([\d.]+)", hand)]
-        *steps, one, many = times
+        *steps, one, many, _ = times
         print(f"| Q{n} | {' | '.join(steps)} | {one} | {medians[0]:.2f} | {many} | {medians[1]:.2f} |", flush=True)
 
 

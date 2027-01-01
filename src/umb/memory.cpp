@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -71,7 +72,13 @@ Memory takeMemory(size_t bytes) {
 
 void giveMemory(void* data, size_t bytes) noexcept { giveReserved(data, bytes, bytes); }
 
+namespace {
+std::atomic<size_t> chosenLimit = 0;
+}
+void setMemoryLimit(size_t bytes) { chosenLimit = bytes; }
+
 size_t memoryLimit() {
+  if (const size_t chosen = chosenLimit.load(std::memory_order_relaxed)) return chosen;
   static const size_t limit = [] {
     uint64_t installed = 0;
     size_t size = sizeof installed;

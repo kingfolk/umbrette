@@ -2404,7 +2404,8 @@ int main(int argc, char** argv) {
   if (part.empty() || part == "engine") testEmitter(), testCatalog(), testEngine(pool);
   if (part.empty() || part == "plans") testPlans(pool);
   if (part.empty() || part == "sql") testSql(pool);
-  if (part.empty() || part == "typed") testTypedPlans(pool, argc > 3 ? std::stoull(argv[2]) : 0, argc > 3 ? std::stoull(argv[3]) : 400);
+  if (part == "typed" && argc > 3) testTypedPlans(pool, std::stoull(argv[2]), std::stoull(argv[3]));
+  else if (part.empty() || part == "typed") testTypedPlans(pool);
   if (failures) std::println(stderr, "{} checks failed", failures);
   else std::println("all tests passed");
   return failures != 0;

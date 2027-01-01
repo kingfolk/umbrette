@@ -972,6 +972,12 @@ void testAbortedPlans(Strategy strategy, WorkerPool& pool) {
 }
 
 void testResults(WorkerPool& pool) {
+  Batch batch(2, 3);
+  batch.column(0)[1] = static_cast<uint64_t>(-2); // the numbers of this column are known to fit 64 bits
+  const __int128 wide = __int128{5} << 70;
+  batch.setNumber(1, 0, wide), batch.setNumber(1, 1, -wide - 1), batch.setNumber(1, 2, -7);
+  check(batch.number(0, 1) == -2 && batch.number(1, 0) == wide && batch.number(1, 1) == -wide - 1 && batch.number(1, 2) == -7 && batch.number(0, 0) == 0, "numbers with up to 128 bits in a batch");
+
   check(kTableNumber<Region> == 0 && kTableNumber<Lineitem> == 7 && std::string_view(kTables[kTableNumber<Orders>].name) == "orders", "numbers of tables");
   const auto inOrder = []<class... T>(std::tuple<T...>*) {
     const auto columns = []<class Table>(std::type_identity<Table>) {

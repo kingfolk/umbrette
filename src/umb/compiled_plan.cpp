@@ -162,7 +162,8 @@ private:
     uint32_t firstColumn = kNone, lastColumn = kNone; // those that somebody needs
     ir::ValueId entry{kNone}; // address of what a probe has found, or of a row
     ir::ValueId found{kNone}; // whether there is one, if that is not sure
-    ir::ValueId present{kNone}; // in a direct table: what Pipe::present has
+    ir::ValueId present{kNone}; // the field of the entry that is zero if there is no row, if it has been read
+    Handle presentField;        // which one that is
   };
   struct Number {
     ir::ValueId ir{kNone};
@@ -1321,8 +1322,6 @@ private:
                                           },
                                           [&](const auto&) UMB_INLINE -> const Layout* { return &layout[p.store].row; }});
   }
-  /// The field that tells for the entries of this pipeline whether there is a row.
-  const Handle& presentIn(const Pipe& p) const { return std::holds_alternative<GroupJoin>(node(p.sink)) ? states_[p.count].field : p.present; }
   /// Where a field lies in a row of this pipeline: in the group, in the entry or, if it is a single one, in the state.
   uint32_t offsetOf(const Pipe& p, const Handle& field) const { return p.fields ? p.fields->offsetOf(field) : result_.layout_.offsetOf(field); }
 
@@ -1448,6 +1447,7 @@ private:
       ir::ValueId& present = nodes_[id.index].present;
       if (joined) { // only these entries have a row
         const Pipe& from = pipeOf(probe.build);
+        nodes_[id.index].presentField = states_[from.count].field;
         present = fn_->field(nodes_[id.index].entry, offsetOf(from, states_[from.count].field), sizeof(uint64_t), {0, std::min<uint64_t>(from.rowBound, INT64_MAX)});
       }
       if (keeps && probe.join != Join::Anti) return;
@@ -1559,6 +1559,7 @@ private:
     info.found = kNever;
     filtersText_ = false;
     if (!reads) return kNever;
+    info.presentField = filling.present;
     info.present = fn_->field(info.entry, table.entry.offsetOf(filling.present), filling.presentBytes, {0, filling.presentLargest});
     return fn_->inRange(info.present, {1, UINT64_MAX});
   }
@@ -1615,8 +1616,9 @@ private:
       const Int distance = parts[i].lo - n.base;
       ir::ValueId key = n.ir;
       if (exprs_[e.index].nullable ? !(n.zeroIfNull && distance == 0) : distance < 0) key = encode(e, {parts[i].lo, sizeof(uint64_t), exprs_[e.index].nullable});
-      const uint64_t smallest = key == n.ir ? static_cast<uint64_t>(distance) : 0;
-      fn_->assume(key, {smallest, smallest + parts[i].width - 1});
+      const uint64_t smallest = key == n.ir ? static_cast<uint64_t>(distance) : 0, largest = smallest + parts[i].width - 1;
+      if (const ir::Range r = fn_->range(key); r.hi < smallest || r.lo > largest) key = fn_->constant(smallest); // no row comes here
+      fn_->assume(key, {smallest, largest});
       index = i ? fn_->add(fn_->mul(index, fn_->constant(parts[i].width)), key) : key;
       first = first * parts[i].width + smallest;
     }
@@ -2144,7 +2146,7 @@ private:
   Number make(const Column& column, const ColumnInfo& info) {
     const auto field = [&](const Pipe& from, const Handle& handle, uint32_t more, uint8_t bytes, ir::Range r) {
       const NodeInfo& at = nodes_[column.node.index];
-      if (at.present.index != kNone && !more && handle == presentIn(from)) return at.present;
+      if (at.present.index != kNone && !more && handle == at.presentField) return at.present;
       return fn_->field(at.entry, offsetOf(from, handle) + more, bytes, r);
     };
     const auto inEntry = [&](const Pipe& from, const ColumnInfo& kept, bool optional) {
@@ -2183,13 +2185,16 @@ private:
             return n;
           }
           if (const auto* a = std::get_if<Aggregated>(&plan_.columns[id.index].value)) {
-            n = ofAggregate(from, *a, kept, [&](const Handle& h, uint32_t more, uint8_t bytes, ir::Range r) { return field(from, h, more, bytes, r); });
+            n = ofAggregate(from, *a, kept, optional, [&](const Handle& h, uint32_t more, uint8_t bytes, ir::Range r) { return field(from, h, more, bytes, r); });
             if (optional) n.zeroIfNull |= a->function == Function::Count || a->function == Function::CountRows, n.valid = bothOf(n.valid, foundBy(column.node));
             return n;
           }
           n = inEntry(from, kept, optional);
-          if (optional && !kept.encoding.nullable) n.valid = foundBy(column.node);
-          else if (optional && std::holds_alternative<GroupJoin>(node(probe->build))) n.valid = bothOf(n.valid, foundBy(column.node)); // the entry may be there without a row
+          if (!optional) return n;
+          const bool joined = std::holds_alternative<GroupJoin>(node(probe->build)); // then the entry may be there without a row
+          if (!kept.encoding.nullable) n.valid = foundBy(column.node);
+          else if (joined) n.valid = bothOf(n.valid, foundBy(column.node));
+          if (joined) n.zeroIfNull = false;
           return n;
         },
         [&](const Found&) UMB_INLINE -> Number { return {.ir = foundBy(column.node)}; },
@@ -2197,7 +2202,7 @@ private:
         [&](const Aggregated& c) UMB_INLINE {
           const Pipe& from = pipeOf(column.node);
           const ir::ValueId row = nodes_[column.node.index].entry;
-          return ofAggregate(from, c, info, [&](const Handle& field, uint32_t more, uint8_t bytes, ir::Range r) { return fn_->field(row, offsetOf(from, field) + more, bytes, r); });
+          return ofAggregate(from, c, info, false, [&](const Handle& field, uint32_t more, uint8_t bytes, ir::Range r) { return fn_->field(row, offsetOf(from, field) + more, bytes, r); });
         }});
   }
 
@@ -2206,7 +2211,7 @@ private:
     const Column& column = plan_.columns[s.column.index];
     const Pipe& from = pipeOf(column.node);
     if (const auto* a = std::get_if<Aggregated>(&column.value))
-      return ofAggregate(from, *a, info, [&](const Handle& field, uint32_t more, uint8_t, ir::Range r) { return fn_->param(offsetOf(from, field) + more, r); });
+      return ofAggregate(from, *a, info, false, [&](const Handle& field, uint32_t more, uint8_t, ir::Range r) { return fn_->param(offsetOf(from, field) + more, r); });
     Number n = decode(info, info.encoding, true, [&](ir::Range r) { return fn_->param(result_.layout_.offsetOf(from.single) + offsetOf(from, info.field), r); });
     n.valid = normal(n.valid);
     return n;
@@ -2214,7 +2219,7 @@ private:
 
   /// `fetch` reads a field of the finished aggregate.
   template <class Fetch>
-  Number ofAggregate(const Pipe& p, const Aggregated& c, const ColumnInfo& info, Fetch&& fetch) {
+  Number ofAggregate(const Pipe& p, const Aggregated& c, const ColumnInfo& info, bool mayBeMissing, Fetch&& fetch) {
     const auto count = [&](uint64_t largest) { return fetch(countOf(p, info).field, 0, 8, ir::Range{0, largest}); };
     if (c.function == Function::CountRows || c.function == Function::Count) return {.ir = count(static_cast<uint64_t>(info.hi))};
     const State_& s = states_[info.aggregate];
@@ -2224,13 +2229,13 @@ private:
     switch (s.kind) {
     case Kind::Any: {
       const Encoding e = encodingOf(x);
-      n = decode(x, e, false, [&](ir::Range r) { return fetch(s.field, 0, e.bytes, r); });
+      n = decode(x, e, mayBeMissing, [&](ir::Range r) { return fetch(s.field, 0, e.bytes, r); });
       n.valid = normal(n.valid);
       return n;
     }
     case Kind::Max:
     case Kind::Min:
-      n.ir = fetch(s.field, 0, 8, ir::Range{info.nullable ? 0u : 1u, most()});
+      n.ir = fetch(s.field, 0, 8, ir::Range{info.nullable || mayBeMissing ? 0u : 1u, most()});
       if (info.nullable) n.valid = fn_->inRange(n.ir, {1, UINT64_MAX});
       n.base = x.lo - 1;
       n.zeroIfNull = true;

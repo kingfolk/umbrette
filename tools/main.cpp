@@ -329,6 +329,13 @@ void bench(const Query& query, const Tpch& tables, uint64_t loading, int repeats
     if (rows) std::print("  {:7.2f}", best / static_cast<double>(rows));
     std::println("");
   }
+  std::print("\nmost memory for tables and intermediate rows (MB)");
+  for (WorkerPool* pool : {&WorkerPool::serial(), &all}) {
+    memoryPeak(true);
+    compiled.back()->run(*pool);
+    std::print("  {} worker{}: {:.2f}", pool->size(), pool->size() == 1 ? "" : "s", static_cast<double>(memoryPeak()) / 1e6);
+  }
+  std::println("");
 }
 
 using StrategyTimes = std::array<double, kStrategies.size()>;
@@ -479,7 +486,7 @@ void timeSql(const Catalog& catalog, std::string_view text, int repeats) {
   constexpr int kCompilations = 2'000;
   Compiler compiler;
   WorkerPool pool;
-  std::println("median us: parse    bind    plan  compile    total      P99   median ms: 1 worker  {} workers", pool.size());
+  std::println("median us: parse    bind    plan  compile    total      P99   median ms: 1 worker  {} workers   peak MB", pool.size());
   forEachStatement(text, [&](std::string_view statement) {
     std::array<std::vector<uint64_t>, 5> steps;
     for (int i = 0; i < kCompilations; ++i) {
@@ -496,9 +503,12 @@ void timeSql(const Catalog& catalog, std::string_view text, int repeats) {
         query.run(many ? pool : WorkerPool::serial());
         runs[many].push_back(nowNs() - start);
       }
+    memoryPeak(true);
+    query.run(pool);
+    const double peak = static_cast<double>(memoryPeak()) / 1e6;
     std::print("          ");
     for (auto& s : steps) std::print(" {:7.1f}", percentile(s, .5) / 1e3);
-    std::println("  {:7.1f}   {:18.2f}  {:9.2f}", percentile(steps.back(), .99) / 1e3, percentile(runs[0], .5) / 1e6, percentile(runs[1], .5) / 1e6);
+    std::println("  {:7.1f}   {:18.2f}  {:9.2f}  {:8.2f}", percentile(steps.back(), .99) / 1e3, percentile(runs[0], .5) / 1e6, percentile(runs[1], .5) / 1e6, peak);
   });
 }
 

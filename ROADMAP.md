@@ -12,7 +12,7 @@ handwritten plan before adding a SQL front end.
 
 P0 establishes that dynamic plans can preserve the JIT's speed. P1 makes the engine usable on new
 schemas and SQL queries. P2 improves plan selection and reuse once the first SQL path works.
-M0, M1 and M2 are done, the others are proposed. Check off each deliverable when its exit criteria are met.
+All of them are done. Each one lists what it did not reach.
 
 | Priority | Milestone | Depends on | Evidence of completion |
 |---|---|---|---|
@@ -214,7 +214,7 @@ and P99 separately from execution. No query-name dispatch is allowed on the SQL 
 **Done.** All 22 queries run from SQL text, with a P50 of 4 to 43 us to published code. Q6, Q1 and Q3 run as fast as the
 handwritten plans. Left for later milestones:
 
-- Parameters are parsed and then rejected. They come with M7.
+- Parameters are parsed and then rejected. M7 adds them.
 - The join order is already searched with a cost model and not fixed, because that took no more work. Explaining and
   comparing the choices is part of M6, and so are the queries that are much slower than by hand.
 - There are no outer joins to both sides, joins without an equal key, set operations or window functions.
@@ -249,14 +249,27 @@ a reference. All 22 queries run from SQL. The results are in [docs/measurements.
 
 ### M7 Prepared queries and reuse
 
-- [ ] Support specialized literals and typed runtime parameters. Hoist invariant parameter loads out
+- [x] Support specialized literals and typed runtime parameters. Hoist invariant parameter loads out
   of row loops. Cache immutable machine code and metadata with a bounded lifetime.
-- [ ] Validate schema and encoding versions, dictionaries, proven ranges, row-count bounds, specialized
+- [x] Validate schema and encoding versions, dictionaries, proven ranges, row-count bounds, specialized
   constants and CPU features before reuse. Recompile or use a conservative plan when assumptions change.
 
 **Exit.** Run one compiled plan concurrently with different parameters and independent execution states.
 Grow a table past its proven row bound and change a dictionary. Confirm stale code is never used and
 eviction leaves in-flight executions valid. Report cache hits and misses separately.
+
+**Done.** `sql::QueryCache` gives code for a text and checks it against the tables of now. Unit tests run one compiled plan in
+several threads with different parameters, replace tables at random and compare each result with code made anew, let a table grow
+past its bound, change a dictionary, and drop queries while they run, also under the thread sanitizer. Hits, tables that
+were exchanged, misses and stale code are counted apart, and their times are in [docs/measurements.md](docs/measurements.md). What was not reached:
+
+- **The key is the exact text.** Two queries that differ in a literal or a space have code of their own. Finding the literals automatically
+  would need a decision when code for any value is good enough.
+- **CPU features are not checked**, because the cache lives no longer than the process. Code on disk would need that.
+- There are no parameters for `LIKE`, `LIMIT`, the result of a string expression, or where nothing says which type they have. Each is an
+  error that says so.
+- If a table is replaced, its old version stays in memory until somebody asks for the query again or calls `refresh`.
+- The plan stays as it was when the data changes within its bounds, also if another one would be faster now.
 
 ## Measurement protocol
 

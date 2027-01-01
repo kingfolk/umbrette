@@ -55,8 +55,8 @@ const Ex* Expressions::intern(Ex e) {
   all_.push_back(made);
   slots_[at] = {hash, made};
   if (all_.size() * 2 > slots_.size()) {
-    std::pmr::vector<Slot> larger(slots_.size() * 2, arena_);
-    for (const Slot& s : slots_) {
+    std::pmr::vector<Entry> larger(slots_.size() * 2, arena_);
+    for (const Entry& s : slots_) {
       if (!s.hash) continue;
       size_t to = s.hash & (larger.size() - 1);
       while (larger[to].hash) to = (to + 1) & (larger.size() - 1);
@@ -193,6 +193,13 @@ const Ex* Expressions::aggregate(Function function, const Ex* value, bool distin
 const Ex* Expressions::scalar(Block* block) {
   const Ex* value = block->select[0];
   return intern({.kind = Kind::Scalar, .nullable = true, .type = value->type, .block = block, .lo = value->lo, .hi = value->hi});
+}
+
+const Ex* Expressions::parameter(uint32_t position, const Slot& slot) {
+  const bool says = slot.use == Slot::Use::IsNull || slot.use == Slot::Use::Fits; // something about the value
+  Ex e{.kind = Kind::Parameter, .nullable = !says, .type = says ? typeOf<bool>() : slot.type, .column = position, .lo = slot.lo, .hi = slot.hi};
+  if (e.type.kind == Type::Kind::Bool) e.lo = 0, e.hi = 1;
+  return intern(e);
 }
 
 const Ex* Expressions::with(const Ex* e, const Ex* a, const Ex* b, const Ex* c) {

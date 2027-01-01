@@ -17,6 +17,7 @@
 #include "queries/program.h"
 #include "queries/q6.h"
 #include "queries/tiny.h"
+#include "sql/cache.h"
 #include "sql/csv.h"
 #include "sql/sql.h"
 
@@ -586,6 +587,58 @@ void timeChoices(const Catalog& catalog, std::string_view text, int repeats) {
   });
 }
 
+/// The same queries with the literals in comparisons as parameters: how long the cache takes if it has the code, if only the
+/// tables are others, and if it has to make the code; and how fast that code is next to the one that knows the literals.
+void timePrepared(const std::filesystem::path& dir, std::string_view text, int repeats) {
+  constexpr int kLookups = 2'000;
+  Catalog catalog(dir);
+  const Catalog twin(dir); // other tables with the same rows
+  const std::array versions{catalog.tables(), twin.tables()};
+  Compiler compiler;
+  WorkerPool pool;
+  std::println("us, P50 / P99:          hit        rebound           miss   code bytes   median ms, {0} worker and {1}: literals  parameters  parameters that were expected\n* made again for other tables", 1, pool.size());
+  forEachStatement(text, [&](std::string_view statement) {
+    const sql::Options options{.hideLiterals = true};
+    sql::QueryCache cache(catalog);
+    std::array<std::vector<uint64_t>, 3> times; // as in the heading
+    bool again = false; // for other tables, too
+    const auto get = [&](size_t to, sql::QueryCache::Outcome want) {
+      using enum sql::QueryCache::Outcome;
+      sql::QueryCache::Outcome outcome;
+      const uint64_t start = nowNs();
+      const auto query = cache.get(compiler, statement, options, &outcome);
+      times[to].push_back(nowNs() - start);
+      if (outcome == Stale && want == Rebound) again = true; // so many strings that they are not compared
+      else if (outcome != want) throw std::runtime_error("the cache does something else than it should");
+      return query->plan().codeBytes();
+    };
+    size_t bytes = 0;
+    for (int i = 0; i < kLookups; ++i) {
+      cache.clear();
+      bytes = get(2, sql::QueryCache::Outcome::Miss);
+      get(0, sql::QueryCache::Outcome::Hit);
+      for (const auto& table : versions[static_cast<size_t>(i + 1) % 2]) catalog.add(table);
+      get(1, sql::QueryCache::Outcome::Rebound);
+    }
+
+    const std::vector<sql::Argument> none;
+    const std::array<sql::CompiledSql, 3> queries{{{compiler, catalog, statement}, {compiler, catalog, statement, options}, {compiler, catalog, statement, {.expected = &none, .hideLiterals = true}}}};
+    std::array<std::array<std::vector<uint64_t>, 2>, 3> runs;
+    for (int i = 0; i < repeats; ++i)
+      for (size_t q = 0; q < queries.size(); ++q)
+        for (const bool many : {false, true}) {
+          const uint64_t start = nowNs();
+          queries[q].run(many ? pool : WorkerPool::serial());
+          runs[q][many].push_back(nowNs() - start);
+        }
+    std::print("            ");
+    for (auto& t : times) std::print(" {:6.2f} /{:6.2f}", percentile(t, .5) / 1e3, percentile(t, .99) / 1e3);
+    std::print(" {:12}{} ", bytes, again ? '*' : ' ');
+    for (auto& r : runs) std::print("  {:8.2f} {:6.2f}", percentile(r[0], .5) / 1e6, percentile(r[1], .5) / 1e6);
+    std::println("");
+  });
+}
+
 int usage() {
   std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
@@ -597,6 +650,7 @@ int usage() {
                        "       umbrette explain <dir> [sql]           print the plans\n"
                        "       umbrette times <dir> [runs]            time each step of the queries from stdin\n"
                        "       umbrette choices <dir> [runs]          time them with each choice of the planner, and without it\n"
+                       "       umbrette prepared <dir> [runs]         time them with parameters and a cache for the code\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
@@ -635,7 +689,7 @@ int main(int argc, char** argv) try {
   const std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 2) return usage();
   preferPerformanceCores();
-  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity" || args[0] == "times" || args[0] == "choices") ? std::max(1, std::stoi(args[2])) : 31;
+  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity" || args[0] == "times" || args[0] == "choices" || args[0] == "prepared") ? std::max(1, std::stoi(args[2])) : 31;
   if (args[0] == "import" && args.size() == 3)
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
   if (args[0] == "create" && args.size() == 3) return createTable(args[1], args[2]), 0;
@@ -649,6 +703,7 @@ int main(int argc, char** argv) try {
   }
   if (args[0] == "times") return timeSql(Catalog(args[1]), readAll(std::cin), repeats), 0;
   if (args[0] == "choices") return timeChoices(Catalog(args[1]), readAll(std::cin), repeats), 0;
+  if (args[0] == "prepared") return timePrepared(args[1], readAll(std::cin), repeats), 0;
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
   for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()})

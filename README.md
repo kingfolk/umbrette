@@ -154,6 +154,41 @@ What is not there: outer joins to both sides or without an equal key, set operat
 `FROM`, subqueries in `SELECT` that depend on the query around them, the smallest or largest double, comparing strings
 of different dictionaries, and keys of more than 64 bits in a join or 256 in a group.
 
+### Parameters and reuse
+
+```cpp
+sql::QueryCache cache(catalog);                // shared by all threads
+auto query = cache.get(compiler, "select count(*) from sales where day >= ? and price < ?");
+const std::vector<sql::Argument> values{"1995-03-15", sql::Argument::decimal(999, 2)}; // 9.99
+Result r = query->run(values, pool);
+```
+
+A parameter is `?` or `$1`, and its type follows from what it is compared with, or from a cast such as `?::date`. The
+code reads it from the state of the execution, once before the loop over the rows. So the code never changes, and any number of
+threads can run it at once with different values. Filters on a column become vector filters as with a literal: before a
+pipeline starts, the value turns into an interval of stored numbers. If that is empty, no row is read.
+
+**The value adapts to the column, not the code to the value.** `price < 9.995` becomes `price < 10.00` if prices have
+two digits, a string is looked up in the sorted dictionary of its column, and a number outside of the range of a column becomes the nearest
+one that is still outside.
+
+A lookup takes the exact text and the options, and checks what the code relies on:
+
+| Since the code was made | What happens |
+|---|---|
+| nothing | a hit |
+| another table took the place of one, with the same types, encodings, strings and promises (unique, not null), with values inside of the proven ranges and no more rows than the code was proven for | the same code with the new table, unless there are so many strings that comparing them takes longer than compiling |
+| anything else, such as a value outside of a range, another string, more rows or a null | the code is made again |
+
+The cache asks for code that also works for a table with half as many rows more, so that tables can grow. Queries that are running keep their code and their tables, also
+if the cache drops them. It holds up to 1,000 queries or 16 MiB of code, and drops those that were not used for the longest time.
+
+A hit takes about 0.1 us, the same code for other tables 1 to 5, and a miss 7 to 48. If the planner gets expected values, 20 of the 22 queries
+are as fast with parameters as with their literals. The numbers are in [docs/measurements.md](docs/measurements.md).
+
+A plan for parameters knows less: the planner guesses how many rows pass, unless it gets values that are `expected`. There are no parameters
+for `LIKE`, `LIMIT` and casts of strings yet.
+
 ## Which strategy when
 
 `build/umbrette selectivity data/sf1` varies how many rows match. Nanoseconds per row on an Apple M1:
@@ -422,6 +457,7 @@ takes memory for each possible key, 480 MB for the orders of Q18 at SF10.
 | `src/sql/binder.cpp`, `bound.h`, `expressions.cpp` | names, types, constant folding and subqueries |
 | `src/sql/keys.cpp` | which columns decide the others |
 | `src/sql/planner.*` | join order, and a plan that is data |
+| `src/sql/parameters.*`, `cache.*` | values for parameters; code of queries that have run before |
 | `src/sql/sql.*`, `csv.*` | from text to code that runs; tables from CSV |
 | `src/umb/plan.*` | plans that are data, and their builder |
 | `src/umb/compiled_plan.*` | checks such a plan, turns it into pipelines and runs them |

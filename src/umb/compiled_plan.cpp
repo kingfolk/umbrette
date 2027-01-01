@@ -593,6 +593,13 @@ private:
         [&](const Scalar& s) UMB_INLINE {
           take(resolve(s.column));
           info.nullable = true;
+        },
+        [&](const Parameter& p) UMB_INLINE {
+          if (p.type.kind == Type::Kind::String || p.type.kind == Type::Kind::Text) fail(std::format("there are no parameters of the type {}", toString(p.type)));
+          info.type = p.type, info.nullable = p.nullable;
+          if (p.type.kind == Type::Kind::Double) return isDouble(info);
+          info.lo = std::max<Int>(p.lo, kSmallest), info.hi = p.hi;
+          if (info.lo > info.hi) fail("a parameter has no value that it can take");
         }});
     close(info, depth);
   }
@@ -976,6 +983,9 @@ private:
           const uint32_t here = (pass_ - 1) % static_cast<uint32_t>(pipes_.size());
           if (made >= here) fail("needs a value that is not there yet");
           pipes_[here].after |= uint64_t{1} << made | pipes_[made].after;
+        },
+        [&](const Parameter& p) UMB_INLINE {
+          if (!std::ranges::contains(result_.bounds_, id.index, &CompiledPlan::Bound::expression)) result_.bounds_.push_back({.expression = id.index, .parameter = p, .slot = {}, .base = 0});
         }});
   }
   void see(ColumnId id) const {
@@ -988,6 +998,11 @@ private:
 
   void layOut() {
     bool arrays = false;
+    for (CompiledPlan::Bound& b : result_.bounds_) {
+      const Info& info = exprs_[b.expression];
+      b.slot = result_.layout_.addBlock(sizeof(uint64_t));
+      b.base = static_cast<uint64_t>(encodingOf(info).base);
+    }
     for (Pipe& p : pipes_) {
       at_ = p.sink;
       if (isDirect(node(p.sink))) {
@@ -1985,7 +2000,13 @@ private:
           return n;
         },
         [&](const TextTest&) UMB_INLINE { return condition(id, info); },
-        [&](const Scalar& s) UMB_INLINE { return valueOfScalar(s); }});
+        [&](const Scalar& s) UMB_INLINE { return valueOfScalar(s); },
+        [&](const Parameter&) UMB_INLINE {
+          const auto bound = std::ranges::find(result_.bounds_, id.index, &CompiledPlan::Bound::expression);
+          Number n = decode(info, encodingOf(info), false, [&](ir::Range r) { return fn_->param(result_.layout_.offsetOf(bound->slot), r); });
+          n.valid = normal(n.valid);
+          return n;
+        }});
   }
 
   /// A predicate that always holds is none.
@@ -2340,11 +2361,19 @@ void CompiledPlan::finish(const Finish& f, std::byte* state, WorkerPool& pool) c
   if (rows.size()) std::memcpy(state + f.to, rows.data()[0], f.stride);
 }
 
-Result CompiledPlan::run(std::span<const TableData> tables, WorkerPool& pool) const {
+Result CompiledPlan::run(std::span<const TableData> tables, std::span<const ParameterValue> parameters, WorkerPool& pool) const {
   for (const Input& i : inputs_)
     if (i.table >= tables.size() || tables[i.table].schema != i.schema || tables[i.table].rows > i.maxRows)
       throw std::invalid_argument("the plan was compiled for another table");
   QueryState state(layout_);
+  for (const Bound& b : bounds_) {
+    if (b.parameter.index >= parameters.size()) throw std::invalid_argument(std::format("parameter {} has no value", b.parameter.index + 1));
+    const auto [value, null] = parameters[b.parameter.index];
+    const bool fits = null ? b.parameter.nullable : b.parameter.type.kind == Type::Kind::Double || (value >= std::max(b.parameter.lo, -INT64_MAX) && value <= b.parameter.hi);
+    if (!fits) throw std::invalid_argument(std::format("parameter {} is outside of its range", b.parameter.index + 1));
+    const uint64_t encoded = null ? 0 : static_cast<uint64_t>(value) - b.base;
+    std::memcpy(state.memory() + layout_.offsetOf(b.slot), &encoded, sizeof encoded);
+  }
   for (uint32_t i = 0; i < pipelines_.size(); ++i) {
     const Pipeline& p = pipelines_[i];
     for (const Reserve& r : reserves_) {

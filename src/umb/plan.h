@@ -106,7 +106,21 @@ struct Scalar {
   ColumnId column;
   bool operator==(const Scalar&) const = default;
 };
-using Expr = std::variant<Constant, ColumnRef, Binary, Unary, Case, Mapped, TextTest, Scalar>;
+/// A value that is known only when the plan runs, and then the same in all rows. The code knows its type and its range, and
+/// running the plan checks these. So a plan can run several times at once with different ones. There are none for strings and texts.
+struct Parameter {
+  uint32_t index; // of the values that run() gets
+  Type type;
+  int64_t lo = INT64_MIN, hi = INT64_MAX; // not for doubles
+  bool nullable = false;
+  bool operator==(const Parameter&) const = default;
+};
+using Expr = std::variant<Constant, ColumnRef, Binary, Unary, Case, Mapped, TextTest, Scalar, Parameter>;
+/// What a Parameter stands for in one execution.
+struct ParameterValue {
+  int64_t value = 0; // of a double its bits
+  bool null = false;
+};
 
 // ---- Columns --------------------------------------------------------------------------------------
 
@@ -419,6 +433,7 @@ public:
   ColumnId found(NodeId node) { return plan_->add(Column{node, Found{}}); }
   template <Literal L>
   Value constant(L v) { return {plan_, plan_->add(Expr(constantOf(v)))}; }
+  Value parameter(const Parameter& p) { return {plan_, plan_->add(Expr(p))}; }
   Value null(Type type) { return {plan_, plan_->add(Expr(Constant{.type = type, .raw = {}, .null = true}))}; }
   /// The column in an expression.
   Value value(ColumnId column) { return {plan_, plan_->add(Expr(ColumnRef{column}))}; }

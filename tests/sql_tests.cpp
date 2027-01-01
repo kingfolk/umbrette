@@ -171,6 +171,25 @@ void testManyMatches(WorkerPool& pool) {
   }
 }
 
+/// The sum of a key that is never null, where the plan takes the other one that can be: then it also counts those that are not
+/// null, and a worker can have only so many numbers of its own.
+void testSumOfJoinedKey(WorkerPool& pool) {
+  Database db(pool);
+  std::string rows, keys;
+  int64_t sums[2][3] = {};
+  for (int i = 0; i < 400; ++i) {
+    const int key = i * 7 % 60;
+    rows += key < 40 ? std::format("{},{},{}\n", i % 2, key, i) : std::format("{},,{}\n", i % 2, i);
+    if (key < 40) sums[i % 2][0] += key, sums[i % 2][1] += 3 * key, sums[i % 2][2] += i;
+  }
+  for (int key = 0; key < 40; ++key) keys += std::format("{},{}\n", key, 3 * key);
+  db.create("create table f (g bigint not null, n bigint, v bigint not null)", rows);
+  db.create("create table d (id bigint not null unique, w bigint not null)", keys);
+  std::string want;
+  for (int g = 0; g < 2; ++g) want += std::format("{}|{}|{}|{}\n", g, sums[g][0], sums[g][1], sums[g][2]);
+  db.expect("select g, sum(id), sum(w), sum(v) from f, d where n = id group by g", want);
+}
+
 /// The groups of Q3 can be in the entries of the join, unless an order is there twice.
 void testGroupsInJoin(WorkerPool& pool) {
   constexpr int kOrders = 3000, kLines = 12'000;
@@ -328,6 +347,7 @@ void testSql(WorkerPool& pool) {
   testCsv();
   testQueries(pool);
   testManyMatches(pool);
+  testSumOfJoinedKey(pool);
   testGroupsInJoin(pool);
   testWidePlans(pool);
   testErrors(pool);

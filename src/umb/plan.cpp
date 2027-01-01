@@ -39,7 +39,8 @@ uint64_t hashOf(const Expr& expr) {
     const auto& t = *std::get_if<TextTest>(&expr);
     return mix(h, uint64_t{t.column.index} << 32 | t.pattern);
   }
-  default: return mix(h, std::get_if<Scalar>(&expr)->column.index);
+  case 7: return mix(h, std::get_if<Scalar>(&expr)->column.index);
+  default: return mix(h, std::get_if<Parameter>(&expr)->index);
   }
 }
 uint64_t hashOf(const Column& column) {

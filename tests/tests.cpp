@@ -307,6 +307,33 @@ void testRepeatedPredicate(Strategy strategy) {
             got == q6Reference(data.view(), {{0}, {9999}, {0}, {4}, {30}}), "predicate used by two filters");
 }
 
+/// Comparisons with a number that is known only later, against the same with more bits.
+void testBoundFilters() {
+  using Test = BoundFilter::Test;
+  constexpr uint64_t kAll = UINT64_MAX;
+  const std::array<uint64_t, 12> numbers{0, 1, 5, 254, 255, 256, 300, 65'535, 65'536, kAll - 255, kAll - 1, kAll};
+  for (const uint32_t bytes : {1u, 2u, 4u})
+    for (const Test test : {Test::Less, Test::LessEqual, Test::Equal, Test::Greater, Test::GreaterEqual})
+      for (const uint64_t k : numbers)
+        for (const uint64_t add : {uint64_t{0}, uint64_t{1}, uint64_t{255}, uint64_t{70'000}})
+          for (const uint64_t plus : {uint64_t{0}, uint64_t{3}}) {
+            if (k > kAll - plus) continue;
+            const BoundFilter filter{.column = 0, .bytes = bytes, .test = test, .at = 8, .add = add, .plus = plus};
+            const std::array<uint64_t, 2> state{1, k};
+            uint32_t lo = 0, hi = 0;
+            const bool any = filter.resolve(reinterpret_cast<const std::byte*>(state.data()), lo, hi);
+            bool same = true;
+            const uint64_t largest = kAll >> (64 - 8 * bytes);
+            for (const uint64_t from : {uint64_t{0}, largest > 70'000 ? uint64_t{69'990} : uint64_t{0}, largest - std::min<uint64_t>(largest, 1000)})
+              for (uint64_t v = from; v <= std::min(largest, from + 1000); ++v) {
+                const __int128 left = __int128{v} + add, right = __int128{k} + plus;
+                const bool want = test == Test::Less ? left < right : test == Test::LessEqual ? left <= right : test == Test::Equal ? left == right : test == Test::Greater ? left > right : left >= right;
+                same &= want == (any && v >= lo && v <= hi);
+              }
+            check(same, std::format("{} bytes, test {}, {} + {} and {}", bytes, static_cast<int>(test), k, plus, add));
+          }
+}
+
 /// Accumulators before, between and after two filters see different rows.
 void testTwoFilters(Strategy strategy) {
   struct State {
@@ -2339,6 +2366,7 @@ void testEngine(WorkerPool& pool) {
   testTypes();
   testIr();
   testSelectRows();
+  testBoundFilters();
   testHashTable();
   testShortString();
   testWorkerPool();
@@ -2398,11 +2426,12 @@ void testEngine(WorkerPool& pool) {
 /// Without an argument, all tests run. With one of these names only some do, so that several can run at the same time.
 int main(int argc, char** argv) {
   const std::string_view part = argc > 1 ? argv[1] : "";
-  constexpr std::string_view parts[] = {"", "engine", "plans", "sql", "typed"};
+  constexpr std::string_view parts[] = {"", "engine", "plans", "prepared", "sql", "typed"};
   if (std::ranges::find(parts, part) == std::end(parts)) return std::println(stderr, "there are no tests with the name {}", part), 2;
   WorkerPool pool(6);
   if (part.empty() || part == "engine") testEmitter(), testCatalog(), testEngine(pool);
   if (part.empty() || part == "plans") testPlans(pool);
+  if (part.empty() || part == "prepared") testPrepared(pool);
   if (part.empty() || part == "sql") testSql(pool);
   if (part == "typed" && argc > 3) testTypedPlans(pool, std::stoull(argv[2]), std::stoull(argv[3]));
   else if (part.empty() || part == "typed") testTypedPlans(pool);

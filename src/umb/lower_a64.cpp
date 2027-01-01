@@ -61,7 +61,7 @@ private:
 class Lowering {
 public:
   Lowering(const ir::Function& fn, Strategy strategy, Emitter& a, std::pmr::memory_resource* arena)
-      : fn_(fn), strategy_(canRun(strategy, fn)), a_(a), slots_(fn.insts().size(), Slot{}, arena), filters_(arena) {
+      : fn_(fn), strategy_(canRun(strategy, fn)), a_(a), slots_(fn.insts().size(), Slot{}, arena), filters_(arena), bounds_(arena), guards_(arena) {
     Slot* s = slots_.data();
     for (const Inst& i : fn.insts()) {
       s++->usesLeft = i.uses;
@@ -76,6 +76,7 @@ public:
     const asmjit::Label body = a_.new_label(), loop = a_.new_label(), done = a_.new_label(), exit = a_.new_label();
     a_.bind(body);
     if (used_ >= bitOf(Op::Insert)) { // it has an effect
+      liftGuards();
       if (strategy_ == Strategy::VectorFilter) pushDownFilter();
       emitSetup();
       a_.cmp(cursor_, end_);
@@ -136,6 +137,8 @@ public:
 
   /// Predicates left to the runtime.
   std::span<const ColumnFilter> filters() const { return filters_; }
+  std::span<const BoundFilter> bounds() const { return bounds_; }
+  std::span<const Guard> guards() const { return guards_; }
 
 private:
   static constexpr uint8_t kNone = 0xff;
@@ -189,7 +192,7 @@ private:
   bool isShared(const Inst& i) const {
     return i.op >= Op::Sum && i.b != ir::kFrame && (fn_[{i.b}].op == Op::Lookup || fn_[{i.b}].op == Op::At);
   }
-  bool selects() const { return !filters_.empty() || fn_.filtersText(); }
+  bool selects() const { return !filters_.empty() || !bounds_.empty() || fn_.filtersText(); }
 
   uint8_t alloc(uint32_t preferred) {
     const uint32_t free = freeRegs_ & preferred ? freeRegs_ & preferred : freeRegs_ & kCalleeSaved;
@@ -732,7 +735,8 @@ private:
       emitClaim(i);
     } else if (i.op == Op::Filter) {
       if (strategy_ == Strategy::ShortCircuit) {
-        for (ValueId p : fn_.operands(i)) a_.b(asmjit::arm::negate_cond(compare(test(p))), skip_);
+        for (ValueId p : fn_.operands(i))
+          if (slots_[p.index].usesLeft) a_.b(asmjit::arm::negate_cond(compare(test(p))), skip_);
       } else if (setsFlags_) {
         // Operands have to be there before the first comparison, so there should not be too many.
         for (auto all = fn_.operands(i); !all.empty(); all = all.subspan(std::min<size_t>(all.size(), 3)))
@@ -1133,17 +1137,71 @@ private:
     if (!table.usesLeft) freeTemp(std::exchange(table.reg, kNone));
   }
 
-  /// Moves predicates on plain columns out of the first filter, unless an accumulator comes before it.
+  /// The predicates of the first filter, unless something has an effect before.
+  std::span<const ValueId> firstPredicates() const {
+    const auto root = std::ranges::find_if(fn_.insts(), [](const Inst& i) { return i.op >= Op::Filter; });
+    return root->op == Op::Filter ? fn_.operands(*root) : std::span<const ValueId>();
+  }
+  /// Whether something computes with the outcome.
+  bool isValue(ValueId predicate) const {
+    return fn_[predicate].uses > 1 && std::ranges::any_of(fn_.insts(), [&](const Inst& i) { return i.op == Op::Bit && i.uses && i.a == predicate.index; });
+  }
+
+  /// Takes predicates that have the same outcome for all rows out of the first filter.
+  void liftGuards() {
+    if (!uses({Op::Param})) return;
+    for (ValueId p : firstPredicates()) {
+      if (fn_[p].op != Op::InRange || fn_[{fn_[p].a}].op != Op::Param || isValue(p)) continue;
+      guards_.push_back({fn_[{fn_[p].a}].b, fn_.interval(fn_[p]).lo, fn_.interval(fn_[p]).hi});
+      slots_[fn_[p].a].usesLeft -= std::exchange(slots_[p.index].usesLeft, 0);
+    }
+  }
+
+  /// An operand of a comparison as the sum of another one and a constant.
+  struct Shifted {
+    ValueId v;
+    uint64_t by = 0;
+  };
+  Shifted shifted(uint32_t index) const {
+    const Inst& i = fn_[{index}];
+    return i.op == Op::Add && fn_[{i.b}].op == Op::Const ? Shifted{{i.a}, fn_.range({i.b}).lo} : Shifted{{index}};
+  }
+  /// Whether the runtime makes the column, after the filters.
+  bool isDerived(const Inst& load) const { return std::ranges::contains(fn_.texts(), load.a, &TextFilter::into); }
+  /// A comparison of a column and a parameter.
+  void pushDownBound(ValueId p) {
+    Shifted x = shifted(fn_[p].a), k = shifted(fn_[p].b);
+    const bool swapped = fn_[x.v].op == Op::Param;
+    if (swapped) std::swap(x, k);
+    const Inst &load = fn_[x.v], &param = fn_[k.v];
+    if (load.op != Op::Load || load.bytes > 4 || param.op != Op::Param || isDerived(load)) return;
+    if (x.by > INT64_MAX || fn_.range(k.v).hi > UINT64_MAX - k.by) return;
+    using Test = BoundFilter::Test;
+    Test test;
+    switch (static_cast<ir::Relation>(fn_[p].bytes)) {
+    case ir::Relation::Less: test = swapped ? Test::Greater : Test::Less; break;
+    case ir::Relation::LessEqual: test = swapped ? Test::GreaterEqual : Test::LessEqual; break;
+    case ir::Relation::Equal: test = Test::Equal; break;
+    default: return;
+    }
+    bounds_.push_back({load.a, load.bytes, test, param.b, x.by, k.by});
+    for (const uint32_t operand : {fn_[p].a, fn_[p].b}) drop(operand, slots_[p.index].usesLeft);
+    slots_[p.index].usesLeft = 0;
+  }
+  /// Somebody does not need the value any more, and if nobody does, it does not need its operands.
+  void drop(uint32_t index, uint32_t uses) {
+    if ((slots_[index].usesLeft -= uses) || fn_[{index}].op != Op::Add) return;
+    drop(fn_[{index}].a, 1), drop(fn_[{index}].b, 1);
+  }
+
+  /// Moves predicates on plain columns out of the first filter.
   void pushDownFilter() {
-    const auto insts = fn_.insts();
-    const auto root = std::ranges::find_if(insts, [](const Inst& i) { return i.op >= Op::Filter; });
-    if (root->op != Op::Filter) return;
-    for (ValueId p : fn_.operands(*root)) {
-      const Inst& load = insts[fn_[p].a];
-      if (fn_[p].op != Op::InRange || load.op != Op::Load || load.bytes > 4 || filters_.size() == PipelineCode::kMaxFilters) continue;
-      if (std::ranges::contains(fn_.texts(), load.a, &TextFilter::into)) continue; // the runtime makes this column afterwards
-      const auto needs = [&](const Inst& i) { return i.op == Op::Bit && i.uses && i.a == p.index; };
-      if (fn_[p].uses > 1 && std::ranges::any_of(insts, needs)) continue; // something computes with it
+    for (ValueId p : firstPredicates()) {
+      if (filters_.size() + bounds_.size() == PipelineCode::kMaxFilters) return;
+      if (isValue(p)) continue;
+      if (fn_[p].op == Op::Compare) pushDownBound(p);
+      const Inst& load = fn_[{fn_[p].a}];
+      if (fn_[p].op != Op::InRange || !slots_[p.index].usesLeft || load.op != Op::Load || load.bytes > 4 || isDerived(load)) continue;
       const Range want = fn_.interval(fn_[p]);
       filters_.push_back({load.a, load.bytes, static_cast<uint32_t>(want.lo), static_cast<uint32_t>(want.hi - want.lo)});
       // Every selected row passes, so later filters need not test it either.
@@ -1419,6 +1477,8 @@ private:
   Emitter& a_;
   std::pmr::vector<Slot> slots_;
   std::pmr::vector<ColumnFilter> filters_;
+  std::pmr::vector<BoundFilter> bounds_;
+  std::pmr::vector<Guard> guards_;
   const Gp morsel_ = a64::x0, frame_ = a64::x1, cursor_ = a64::x2, end_ = a64::x3;
   Gp row_ = cursor_; // VectorFilter: a temporary with the selected row
   const asmjit::Label nextRow_ = a_.new_label();
@@ -1483,6 +1543,8 @@ PipelineCode Compiler::generate(const ir::Function& fn, Strategy strategy, CodeB
   PipelineCode result;
   result.filterCount = static_cast<uint32_t>(lowering.filters().size());
   std::ranges::copy(lowering.filters(), result.filters.begin());
+  result.bounds.assign(lowering.bounds());
+  result.guards.assign(lowering.guards());
   if (!fn.texts().empty()) result.texts.assign(fn.texts().begin(), fn.texts().end());
   if (!fn.rowMerges().empty()) result.rowMerges.assign(fn.rowMerges().begin(), fn.rowMerges().end());
   const auto reads = [&](uint32_t column) {

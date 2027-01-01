@@ -487,7 +487,11 @@ private:
     if (accept("-")) return make(Expr{.kind = Kind::Minus, .position = position, .a = factor()});
     if (accept("+")) return factor();
     const Expr* a = primary();
-    while (accept("::")) a = make(Expr{.kind = Kind::Cast, .position = position, .a = a, .type = type()});
+    while (accept("::")) {
+      Expr cast{.kind = Kind::Cast, .position = position, .a = a};
+      cast.type = type(), cast.amount = digits_;
+      a = make(cast);
+    }
     return a;
   }
 
@@ -514,6 +518,7 @@ private:
       if (accept("$")) {
         e.kind = Kind::Parameter, e.amount = integer() - 1;
         if (e.amount < 0) failAt(text_, t.position, "parameters are counted from 1");
+        if (e.amount >= 1000) failAt(text_, t.position, "there can be at most 1000 parameters");
         return make(e);
       }
       fail(std::format("expected an expression and not {}", found()));
@@ -526,7 +531,7 @@ private:
           need("(");
           e.kind = Kind::Cast, e.a = expression();
           need("as");
-          e.type = type();
+          e.type = type(), e.amount = digits_;
           need(")");
           return make(e);
         }
@@ -633,16 +638,19 @@ private:
   Type type() {
     const Token t = token();
     const std::string_view word = name("a type");
-    const auto number = [](int64_t scale) { return Type{.kind = Type::Kind::Decimal, .scale = static_cast<uint8_t>(scale)}; };
-    for (const char* whole : {"integer", "int", "bigint", "smallint", "tinyint", "int4", "int8"})
-      if (word == whole) return number(0);
+    const auto number = [&](int64_t scale, int64_t digits) {
+      digits_ = digits;
+      return Type{.kind = Type::Kind::Decimal, .scale = static_cast<uint8_t>(scale)};
+    };
+    for (const auto& [whole, digits] : {std::pair{"integer", 10}, {"int", 10}, {"bigint", 19}, {"smallint", 5}, {"tinyint", 3}, {"int4", 10}, {"int8", 19}})
+      if (word == whole) return number(0, digits);
     if (word == "decimal" || word == "numeric") {
-      if (!accept("(")) return number(3); // as in DuckDB
+      if (!accept("(")) return number(3, 18); // as in DuckDB
       const int64_t precision = integer(), scale = accept(",") ? integer() : 0;
       need(")");
       if (precision < 1 || precision > 38 || scale > precision) failAt(text_, t.position, std::format("there is no decimal({}, {})", precision, scale));
       if (scale > 18) failAt(text_, t.position, "a decimal can only have 18 digits behind the point");
-      return number(scale);
+      return number(scale, precision);
     }
     if (word == "varchar" || word == "text" || word == "char" || word == "character" || word == "string") {
       if (word == "character") accept("varying");
@@ -663,6 +671,7 @@ private:
   size_t at_ = 0;
   uint32_t depth_ = 0;
   int64_t parameters_ = 0;
+  int64_t digits_ = 0; // of the decimal that type() has found last
 };
 } // namespace
 

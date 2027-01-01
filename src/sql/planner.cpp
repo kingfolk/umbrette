@@ -122,7 +122,11 @@ private:
   // ---- Values ---------------------------------------------------------------------------------------
 
   Value of(ExprId id) { return {&plan_, id}; }
-  ExprId constant(const Ex* e) { return plan_.add(Expr(Constant{e->type, {static_cast<uint64_t>(e->value)}, e->isNull})); }
+  /// A value that is the same in all rows, before the query has read any.
+  ExprId fixed(const Ex* e) {
+    if (e->kind == Kind::Parameter) return plan_.add(Expr(Parameter{e->column, e->type, e->lo, e->hi, e->nullable}));
+    return plan_.add(Expr(Constant{e->type, {static_cast<uint64_t>(e->value)}, e->isNull}));
+  }
   ExprId refer(ColumnId c, const Pipe& p) {
     if (p.through.index != UINT32_MAX) c = plan_.add(plan::Column{p.through, FromEntry{c}});
     return p.scalar ? plan_.add(Expr(Scalar{c})) : plan_.add(Expr(ColumnRef{c}));
@@ -143,7 +147,7 @@ private:
 
   /// The value in the rows of this pipeline. What it needs is added to the nodes before it, so nothing else is kept.
   ExprId value(Pipe& p, const Ex* e) {
-    if (e->kind == Kind::Constant) return constant(e);
+    if (isFixed(e)) return fixed(e);
     if (e->kind == Kind::Scalar) return scalar(e);
     if (e->uses || e->aggregates)
       for (Source& s : p.sources) {
@@ -213,7 +217,7 @@ private:
     }
     case Kind::Column: throw SqlError("a column is not available where it is needed");
     case Kind::Aggregate: throw SqlError("an aggregate is not available where it is needed");
-    default: return constant(e);
+    default: return fixed(e);
     }
   }
 
@@ -235,7 +239,7 @@ private:
         }
         const ExprId part = value(*s.inner, e);
         const ColumnId all = aggregated(counts ? Function::Sum : e->function, part);
-        if (counts && s.keys.empty()) return (of(refer(all, p)).isNull().choose(of(constant(x_.constant(e->type, 0))), of(refer(all, p)))).id();
+        if (counts && s.keys.empty()) return (of(refer(all, p)).isNull().choose(of(fixed(x_.constant(e->type, 0))), of(refer(all, p)))).id();
         return refer(all, p);
       }
       if (e->function == Function::CountRows) return counted(aggregated(e->function, {}));
@@ -342,7 +346,7 @@ private:
       return n && n == equalAs(k.build) && std::ranges::any_of(found, [&](const KeyPair& x) { return equalAs(x.probe) == n && equalAs(x.build) == n; });
     });
     if (std::ranges::contains(mine, ExprId{UINT32_MAX}) || (join != Join::Inner && !rest.empty())) return false;
-    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(constant(x_.null(found[0].probe->type)))).id();
+    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(fixed(x_.null(found[0].probe->type)))).id();
     if (join == Join::Inner && isUnique(p, swapped(pairs))) p.roots |= b.roots;
     p.node = plan_.add(HashProbe{p.node, groups, plan_.list(mine), join});
     p.groups = {UINT32_MAX};
@@ -526,8 +530,8 @@ private:
     if (b->multiplies) b = materialize(*b);
     std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
     for (const KeyPair& k : pairs) mine.push_back(value(p, k.probe)), theirs.push_back(value(*b, k.build));
-    if (pairs.empty()) mine.push_back(constant(x_.constant(typeOf<Dec<0>>(), 0))), theirs.push_back(mine[0]);
-    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(constant(x_.null(pairs.empty() ? typeOf<Dec<0>>() : pairs[0].probe->type)))).id();
+    if (pairs.empty()) mine.push_back(fixed(x_.constant(typeOf<Dec<0>>(), 0))), theirs.push_back(mine[0]);
+    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(fixed(x_.null(pairs.empty() ? typeOf<Dec<0>>() : pairs[0].probe->type)))).id();
     const NodeId build = addTable(*b, theirs, pairs, unique ? Duplicates::Refuse : passesOn ? Duplicates::Keep : Duplicates::Drop, p, p.rows);
     p.node = plan_.add(HashProbe{p.node, build, plan_.list(mine), join});
     if (passesOn || join == Join::Mark)
@@ -597,16 +601,22 @@ private:
     case BinaryOp::NotEqual: return 1 - 1 / distinct(a, b);
     default: break;
     }
-    if (isDouble(a) || (a->kind != Kind::Constant && b->kind != Kind::Constant)) return .4;
-    const Ex *k = a->kind == Kind::Constant ? a : b, *v = k == a ? b : a;
+    if (isDouble(a) || (!isFixed(a) && !isFixed(b))) return .4;
+    const Ex *k = isFixed(a) ? a : b, *v = k == a ? b : a;
+    int64_t bound = k->value;
+    if (k->kind == Kind::Parameter) {
+      if (q_.expected.empty()) return kUnknownBound;
+      if (q_.expected[k->column].null) return 0;
+      bound = q_.expected[k->column].value;
+    }
     if (v->kind == Kind::Aggregate && v->function != Function::Min && v->function != Function::Max && v->function != Function::Average && (!v->a || v->a->lo >= 0)) {
       // A sum has no largest value that would say something, but what it is on average.
       const double one = v->function == Function::Sum ? (static_cast<double>(v->a->lo) + static_cast<double>(v->a->hi)) / 2 : 1;
-      const double above = std::exp(-static_cast<double>(k->value) / std::max(one * perGroup_, 1.0));
+      const double above = std::exp(-static_cast<double>(bound) / std::max(one * perGroup_, 1.0));
       return std::clamp(k == b ? 1 - above : above, 0.0, 1.0);
     }
     const double width = static_cast<double>(v->hi) - static_cast<double>(v->lo) + 1;
-    double below = (static_cast<double>(k->value) - static_cast<double>(v->lo) + ((e->binary == BinaryOp::LessEqual) == (k == b))) / width;
+    double below = (static_cast<double>(bound) - static_cast<double>(v->lo) + ((e->binary == BinaryOp::LessEqual) == (k == b))) / width;
     below = std::clamp(below, 0.0, 1.0);
     return k == b ? below : 1 - below;
   }
@@ -625,7 +635,8 @@ private:
         for (size_t j = 0; j < i && !paired; ++j)
           if (boundedBy(conditions[j]) == v && (conditions[j]->a == v) != (e->a == v)) {
             const double other = selectivity(conditions[j]);
-            if (other > 0) all = all / other * std::max(s + other - 1, 1 / std::max(distinct(v), 1e3)), paired = true;
+            const bool unknown = q_.expected.empty() && (hasParameter(e) || hasParameter(conditions[j]));
+            if (other > 0) all = all / other * (unknown ? kUnknownInterval : std::max(s + other - 1, 1 / std::max(distinct(v), 1e3))), paired = true;
           }
       if (!paired) all *= s;
     }
@@ -633,8 +644,12 @@ private:
   }
   static const Ex* boundedBy(const Ex* e) {
     if (e->kind != Kind::Binary || (e->binary != BinaryOp::Less && e->binary != BinaryOp::LessEqual)) return nullptr;
-    return e->b->kind == Kind::Constant ? e->a : e->a->kind == Kind::Constant ? e->b : nullptr;
+    return isFixed(e->b) ? e->a : isFixed(e->a) ? e->b : nullptr;
   }
+  static bool isFixed(const Ex* e) { return e->kind == Kind::Constant || e->kind == Kind::Parameter; }
+  static bool hasParameter(const Ex* comparison) { return comparison->a->kind == Kind::Parameter || comparison->b->kind == Kind::Parameter; }
+  // How many rows pass a comparison with a parameter that can be anything, and how many two of them for one value.
+  static constexpr double kUnknownBound = .3, kUnknownInterval = .1;
   double groupsOf(std::span<const Ex* const> keys, double rows) {
     double n = 1;
     for (const Ex* k : keys) n = std::min(n * distinct(k), 1e18);
@@ -1198,7 +1213,7 @@ private:
     const auto holds = [&](const Ex* bound) { return swaps ? with.with(e->binary, kept(bound)) : kept(bound).with(e->binary, with); };
     // x < y for some x if it is for the smallest one, and y < x if it is for the largest one.
     const Value found = e->binary == BinaryOp::NotEqual ? holds(least) || holds(most) : holds(swaps ? most : least);
-    const Value yes = of(constant(x_.constant(typeOf<bool>(), 1))), no = of(constant(x_.constant(typeOf<bool>(), 0)));
+    const Value yes = of(fixed(x_.constant(typeOf<bool>(), 1))), no = of(fixed(x_.constant(typeOf<bool>(), 0)));
     if (r.join == Join::Semi) return filter(p, found.id());
     if (r.join == Join::Anti) return filter(p, found.choose(no, yes).id());
     throw SqlError("a subquery refers to the query around it in a way that is not supported");
@@ -1235,10 +1250,21 @@ private:
     if (isCounted) combinations = std::min(combinations, most);
     const double shared = combinations * bytes, hashed = groups * (bytes + 32);
     if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return Grouping::Hash;
-    const bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    if (local) {
+      for (const Ex* a : aggregates) states += a->a && !a->a->nullable && canBeNull(input, a->a);
+      local = states <= 4;
+    }
     note("{:.0f} rows with {:.0f} of {:.0f} possible groups: {:.0f} KB in an array, {:.0f} KB in a hash table", input.rows, groups, combinations, shared / 1024, hashed / 1024);
     if (isCounted || options_.shared == Use::IfPossible || shared <= std::max(kSmallTable, hashed * kMostEmpty)) return local ? Grouping::Local : Grouping::Shared;
     return Grouping::Hash;
+  }
+  /// Whether what the plan computes for it can be null. Instead of the key of a join it can take the other one, which is null
+  /// in rows that have no partner, and the plan does not know that they are gone.
+  static bool canBeNull(const Pipe& p, const Ex* e) {
+    return e->nullable || std::ranges::any_of(p.sources, [&](const Source& s) {
+      return std::ranges::any_of(s.pairs, [&](const KeyPair& k) { return k.build->uses & e->uses && canBeNull(p, k.probe); }) || (s.inner && canBeNull(*s.inner, e)) || (s.view && canBeNull(*s.view, e));
+    });
   }
   /// Whether it is how many rows some groups have, or zero instead of null.
   bool isCount(const Ex* e) const {

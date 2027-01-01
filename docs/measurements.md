@@ -2,6 +2,88 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## M7, 2027-01-01
+
+Queries whose literals became parameters, and a cache for their code. The machine is the same as for M0.
+
+### What a lookup takes
+
+`umbrette prepared data/sf1 9`: P50 and P99 of 2,000 lookups in us. Every literal that something is compared with is a parameter.
+
+- **Hit**: the text is known and nothing has changed.
+- **Other tables**: all tables were replaced by others with the same rows, so that everything has to be checked that the code relies on.
+- **Miss**: from text to code, and into the cache.
+
+| Query | Hit, P50 | P99 | Other tables, P50 | P99 | Miss, P50 | P99 | Bytes of code |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 0.12 | 0.12 | 1.29 | 1.50 | 10.21 | 12.21 | 252 |
+| Q2 | 0.17 | 0.17 | 4.62 | 5.71 | 36.04 | 39.00 | 2174 |
+| Q3 | 0.12 | 0.17 | 2.62 | 3.25 | 14.50 | 16.83 | 460 |
+| Q4 | 0.12 | 0.12 | 2.33 | 2.75 | 9.46 | 10.12 | 344 |
+| Q5 | 0.12 | 0.17 | 4.29 | 4.96 | 33.75 | 36.79 | 748 |
+| Q6 | 0.08 | 0.12 | 1.04 | 1.17 | 7.04 | 7.46 | 112 |
+| Q7 | 0.17 | 0.21 | 3.83 | 4.71 | 34.12 | 38.71 | 3930 |
+| Q8 | 0.17 | 0.17 | 5.29 | 5.92 | 48.21 | 52.50 | 4466 |
+| Q9 | 0.12 | 0.17 | 4.50 | 5.00 | 33.75 | 36.50 | 3330 |
+| Q10 | 0.12 | 0.17 | 3.33 | 3.92 | 23.79 | 26.33 | 900 |
+| Q11 | 0.12 | 0.17 | 2.62 | 3.04 | 17.75 | 19.79 | 1168 |
+| Q12 | 0.12 | 0.17 | 1.96 | 2.33 | 14.17 | 15.00 | 528 |
+| Q13 | 0.08 | 0.12 | 1.67 | 1.88 | 7.71 | 8.21 | 276 |
+| Q14 | 0.12 | 0.12 | 1.75 | 2.17 | 14.29 | 15.54 | 764 |
+| Q15 | 0.12 | 0.17 | 1.96 | 2.17 | 13.08 | 13.71 | 496 |
+| Q16 | 0.12 | 0.17 | 2.58 | 3.04 | 19.83 | 21.33 | 1108 |
+| Q17 | 0.08 | 0.12 | 1.75 | 2.12 | 10.83 | 11.58 | 892 |
+| Q18 | 0.12 | 0.17 | 2.33 | 2.54 | 14.75 | 15.62 | 420 |
+| Q19 | 0.17 | 0.21 | 2.38 | 2.62 | 29.71 | 32.29 | 1560 |
+| Q20 | 0.12 | 0.17 | 4.08 | 4.67 | 18.62 | 20.08 | 892 |
+| Q21 | 0.17 | 0.17 |  |  | 26.33 | 30.29 | 1916 |
+| Q22 | 0.12 | 0.17 | 2.46 | 2.62 | 12.67 | 13.04 | 570 |
+
+The clock ticks every 42 ns, so a hit takes two to four of its ticks. Q21 groups by the names of 10,000 suppliers. To compare so many strings would take as long as
+a miss, so its code is made again.
+
+### Code for any value against code for one
+
+Medians in ms with one and with eight workers, in turns: with the literals in the code, with parameters for which the planner has to guess, and with parameters
+whose usual values it was told (`expected`). Only the queries where something differs by more than 8% at that size are here.
+
+| Query | SF | Literals | Parameters | Expected parameters |
+|---|---:|---:|---:|---:|
+| Q1 | 1 | 15.8 / 3.12 | 17.8 / 3.56 | 15.9 / 3.13 |
+| Q1 | 10 | 158.5 / 30.4 | 177.6 / 34.9 | 158.8 / 30.5 |
+| Q7 | 1 | 7.58 / 2.26 | 7.37 / 3.08 | 7.51 / 2.25 |
+| Q7 | 10 | 113.7 / 29.0 | 114.6 / 36.0 | 113.7 / 29.0 |
+| Q8 | 1 | 8.85 / 2.28 | 9.11 / 2.49 | 8.88 / 2.24 |
+| Q8 | 10 | 101.0 / 22.9 | 81.4 / 18.1 | 101.2 / 23.0 |
+| Q16 | 1 | 5.52 / 3.00 | 6.26 / 3.23 | 6.24 / 3.24 |
+| Q16 | 10 | 64.3 / 25.5 | 71.8 / 26.5 | 71.7 / 26.4 |
+| Q18 | 1 | 20.4 / 4.07 | 26.5 / 11.5 | 20.7 / 4.11 |
+| Q19 | 1 | 2.33 / 0.92 | 3.20 / 1.02 | 3.20 / 1.01 |
+| Q19 | 10 | 22.4 / 8.54 | 31.1 / 9.22 | 31.1 / 9.25 |
+
+- **With expected values there is hardly a difference**: 20 queries are as fast as with literals. To read a value from the state instead of an instruction
+  happens once before the loop, and filters on a column run on vectors either way.
+- **Without them, the plan can be another one.** The planner guesses that 30% of the rows pass a comparison, and 10% two that enclose a column. Q1 filters
+  with vectors although nearly all rows pass. Q18 expects that many orders pass `HAVING` and joins them with their customers before. With eight workers at SF1,
+  that takes almost three times as long. Q7 and Q8 expect fewer orders in two years than there are, and join lineitem later or earlier.
+- **Q8 is faster with the wrong guess at SF10**, by a fifth. So the planner does not find the best order for the literals either.
+- **Q16 and Q19 always lose something.** The eight sizes of Q16 are bits in a map if they are known, and eight comparisons if not. Some
+  comparisons of Q19, such as that a size is at least 1, hold for all rows, and nobody knows that if they are parameters.
+
+Compiling the plans of M2 takes what it did: 1.62, 2.62 and 4.00 us for Q6, Q1 and Q3 with making the plan, and the 112 dumps of machine code are
+the same byte for byte.
+
+### Correctness
+
+- All 22 queries match DuckDB 2.0.1 with all 772 parameter sets at SF0.01, also where nearly all prices are zero, and at SF1, and ten
+  of them at SF10. Each also ran with its literals as parameters, with one and with eight workers.
+- About 24,000 random queries match DuckDB in the same way, and four on which it contradicts itself are left out. 360 of them ran under the address sanitizer.
+- 112,000 random plans match the interpreter. Half of them have parameters in place of some constants.
+- 1,500 random steps exchange, grow and change tables between queries, and each result is the same as with code made for these tables. Six threads
+  ask a cache with room for three queries for five different ones, while another thread replaces the table. Then they run one piece of code at once with different parameters. Both also
+  ran under the thread sanitizer.
+
+
 ## M6, 2027-01-01
 
 All 22 queries from SQL, with the plans that the planner chooses for eight workers. The machine is the same as for M0.

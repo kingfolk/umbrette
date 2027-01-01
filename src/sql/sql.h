@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "sql/bound.h"
+#include "sql/parameters.h"
 #include "sql/planner.h"
 #include "umb/catalog.h"
 #include "umb/compiled_plan.h"
@@ -23,27 +24,60 @@ struct Options {
   PlannerOptions planner = {};
   std::optional<Strategy> strategy = {};  // else the planner chooses
   std::string* explanation = nullptr; // gets the plan
+
+  // Values for the parameters. Then the code works only for these, as if they were in the text,
+  const std::vector<Argument>* constants = nullptr;
+  // or for all, but the planner takes them for what usually comes.
+  const std::vector<Argument>* expected = nullptr;
+  // The literals that values are compared with become parameters. The code still works only for these.
+  bool hideLiterals = false;
+  // The code also works for a table with half as many rows more.
+  bool headroom = false;
 };
 
-/// Can run several times, also at once in several threads. Keeps the tables as they were when it was made.
+/// Can run several times, also at once in several threads and with different parameters. Keeps the tables as they were
+/// when it was made.
 class CompiledSql {
 public:
   /// Throws SqlError if the text is wrong or needs something that is not there yet.
   CompiledSql(Compiler& compiler, const Catalog& catalog, std::string_view text, const Options& options = {}, Timings* timings = nullptr);
 
-  Result run(WorkerPool& pool = WorkerPool::serial()) const;
+  /// Throws SqlError unless there is a suitable value for each parameter.
+  Result run(std::span<const Argument> arguments, WorkerPool& pool = WorkerPool::serial()) const;
+  Result run(WorkerPool& pool = WorkerPool::serial()) const { return run({}, pool); }
+
+  /// The same code for the tables that are in the catalog now. Null if it could be wrong for them, and then `why` gets the
+  /// reason; see PinnedTable::replacedBy. This one still has the old ones.
+  std::shared_ptr<const CompiledSql> withTablesOf(const Catalog& catalog, std::string* why = nullptr) const;
+  /// Whether the catalog still has these tables.
+  bool isCurrent(const Catalog& catalog) const;
+
   /// Of the columns of the result.
-  const std::vector<std::string>& names() const { return names_; }
-  const plan::CompiledPlan& plan() const { return *plan_; }
-  Strategy strategy() const { return strategy_; }
+  const std::vector<std::string>& names() const { return code_->names; }
+  const plan::CompiledPlan& plan() const { return *code_->plan; }
+  Strategy strategy() const { return code_->strategy; }
+  /// How many values it needs to run.
+  uint32_t parameters() const { return code_->parameters; }
 
 private:
-  std::vector<std::string> names_;
+  /// What does not depend on the data, apart from what withTablesOf checks. Never changes.
+  struct Code {
+    std::vector<std::string> names;
+    std::vector<uint64_t> maxRows; // of each table
+    std::vector<std::shared_ptr<const void>> owners; // of dictionaries that are only here
+    std::vector<Slot> slots;
+    std::vector<Argument> literals;
+    uint32_t parameters = 0;
+    Strategy strategy = Strategy::ShortCircuit;
+    std::optional<plan::CompiledPlan> plan;
+  };
+  CompiledSql() = default;
+  const Dictionary* current(const Dictionary* names) const;
+  static plan::ParameterValue valueOf(Slot slot, const Code& code, std::span<const Argument> arguments);
+
+  std::shared_ptr<const Code> code_;
   std::vector<PinnedTable> tables_;
   std::vector<TableData> data_;
-  std::vector<std::shared_ptr<const void>> owners_; // of dictionaries
-  std::unique_ptr<plan::CompiledPlan> plan_;
-  Strategy strategy_;
 };
 
 /// Something that is forced instead of what the planner would choose.
@@ -56,6 +90,6 @@ std::span<const Way> allWays();
 
 /// The rows as text. Runs the query in all ways, both with one worker and with those of `pool`, and throws
 /// std::runtime_error if the results differ. Only the order of the rows may.
-Lines runInAllWays(Compiler& compiler, const Catalog& catalog, std::string_view text, WorkerPool& pool);
+Lines runInAllWays(Compiler& compiler, const Catalog& catalog, std::string_view text, WorkerPool& pool, const std::vector<Argument>& arguments = {});
 
 } // namespace umb::sql

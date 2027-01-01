@@ -217,7 +217,8 @@ public:
     std::map<uint32_t, Cell> values;
   };
 
-  Interpreter(const Plan& plan, const TestData& data, std::span<const std::string> patterns) : plan_(plan), data_(data), patterns_(patterns) {}
+  Interpreter(const Plan& plan, const TestData& data, std::span<const std::string> patterns, std::span<const ParameterValue> parameters)
+      : plan_(plan), data_(data), patterns_(patterns), parameters_(parameters) {}
 
   std::vector<std::vector<Cell>> run() {
     for (const Expr& e : plan_.exprs) // generated code reads them before the first row, also if none comes
@@ -240,7 +241,7 @@ public:
   Type typeOf(ExprId id) const {
     return std::visit(
         [&]<class E>(const E& e) -> Type {
-          if constexpr (std::is_same_v<E, Constant>) return e.type;
+          if constexpr (std::is_same_v<E, Constant> || std::is_same_v<E, Parameter>) return e.type;
           if constexpr (std::is_same_v<E, ColumnRef> || std::is_same_v<E, Scalar>) return typeOf(e.column);
           if constexpr (std::is_same_v<E, Binary>) {
             if (e.op >= BinaryOp::Less) return kBool;
@@ -303,6 +304,10 @@ private:
   Cell evaluate(const Constant& c, const Row&) {
     if (c.null) return {};
     return c.type.kind == Kind::Double ? real(std::bit_cast<double>(c.raw[0])) : number(static_cast<int64_t>(c.raw[0]));
+  }
+  Cell evaluate(const Parameter& p, const Row& row) {
+    const auto [value, null] = parameters_[p.index];
+    return evaluate(Constant{p.type, {static_cast<uint64_t>(value)}, null}, row);
   }
   Cell evaluate(const ColumnRef& r, const Row& row) { return narrow(valueOf(r.column, row)); }
   Cell evaluate(const Binary& b, const Row& row) {
@@ -534,6 +539,7 @@ private:
   const Plan& plan_;
   const TestData& data_;
   const std::span<const std::string> patterns_;
+  const std::span<const ParameterValue> parameters_;
   std::map<uint32_t, std::vector<Row>> finished_;
   std::map<uint32_t, Cell> scalars_; // by column
 };
@@ -543,7 +549,8 @@ private:
 /// Everything that plan.h has can occur. There is no regard for whether it is of any use.
 class RandomPlan {
 public:
-  RandomPlan(Plan& plan, const TestData& data, uint64_t seed) : plan_(plan), b_(plan), data_(data), rng_(seed) {}
+  /// With `parameters`, there is one in place of every other constant.
+  RandomPlan(Plan& plan, const TestData& data, uint64_t seed, bool parameters) : plan_(plan), b_(plan), data_(data), rng_(seed), parametersRng_(seed + 1), withParameters_(parameters) {}
 
   /// Returns whether the order of the result is defined.
   bool make() {
@@ -564,6 +571,7 @@ public:
     return finish(s);
   }
   const std::vector<std::string>& patterns() const { return patterns_; }
+  const std::vector<ParameterValue>& parameters() const { return parameters_; }
 
 private:
   struct Term {
@@ -587,6 +595,15 @@ private:
   int64_t between(int64_t lo, int64_t hi) { return lo + static_cast<int64_t>(pick(static_cast<uint64_t>(hi - lo + 1))); }
 
   Value constant(Type type, int64_t v, bool null = false) {
+    if (withParameters_ && parametersRng_() % 2) {
+      Parameter p{.index = static_cast<uint32_t>(parameters_.size()), .type = type, .lo = 0, .hi = type.kind == Kind::Bool ? 1 : 4, .nullable = null || parametersRng_() % 2};
+      const auto distance = [&] { return static_cast<int64_t>(parametersRng_() % std::array{1, 100, 5000}[parametersRng_() % 3]); };
+      if (type.kind == Kind::Decimal || type.kind == Kind::Date) p.lo = v - distance(), p.hi = v + distance();
+      if (type.kind == Kind::Decimal && parametersRng_() % 5 == 0) p.lo = INT64_MIN, p.hi = INT64_MAX;
+      if (type.kind == Kind::Double) p.lo = INT64_MIN, p.hi = INT64_MAX;
+      parameters_.push_back({type.kind == Kind::Double ? std::bit_cast<int64_t>(static_cast<double>(v) / 8) : v, null});
+      return b_.parameter(p);
+    }
     return {&plan_, plan_.add(Expr(Constant{type, {type.kind == Kind::Double ? std::bit_cast<uint64_t>(static_cast<double>(v) / 8) : static_cast<uint64_t>(v)}, null}))};
   }
 
@@ -847,7 +864,8 @@ private:
   Value positive(const Stream& s) {
     for (const Term& t : s.terms)
       if (t.positive && chance(2)) return t.value;
-    return condition(s, 1).choose(constant(decimal(2), between(0, 5)), constant(decimal(2), between(0, 3)));
+    const int64_t then = between(0, 5), otherwise = between(0, 3);
+    return condition(s, 1).choose(b_.constant(Dec<2>{static_cast<uint64_t>(then)}), b_.constant(Dec<2>{static_cast<uint64_t>(otherwise)}));
   }
   void aggregate(Stream& s, std::span<const Term> keys, Grouping grouping) {
     std::vector<Value> values;
@@ -933,7 +951,9 @@ private:
   Plan& plan_;
   Builder b_;
   const TestData& data_;
-  std::mt19937_64 rng_;
+  std::mt19937_64 rng_, parametersRng_;
+  const bool withParameters_;
+  std::vector<ParameterValue> parameters_;
   std::vector<std::pair<Value, Type>> scalars_;
   std::vector<std::string> patterns_;
 };
@@ -990,10 +1010,10 @@ Table tableOf(const Result& result, const TestData& data, std::span<const Type> 
 }
 
 /// `want` is empty if a number is too large.
-void compare(const CompiledPlan& plan, const TestData& data, std::span<const Type> types, const std::optional<Table>& want, bool ordered, WorkerPool& pool, const std::string& title) {
+void compare(const CompiledPlan& plan, const TestData& data, std::span<const ParameterValue> parameters, std::span<const Type> types, const std::optional<Table>& want, bool ordered, WorkerPool& pool, const std::string& title) {
   const size_t before = memoryInUse();
   try {
-    const Result result = plan.run(data.data(), pool);
+    const Result result = plan.run(data.data(), parameters, pool);
     if (want) {
       Table got = tableOf(result, data, types);
       if (!ordered) std::ranges::stable_sort(got, [&](const auto& a, const auto& b) { return comesBefore(types, a, b); });
@@ -1022,7 +1042,7 @@ extern "C" void onCrash(int signal) {
   std::raise(signal);
 }
 
-void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds) {
+void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds, bool parameters) {
   const TestData usual({1500, 120, 25}, 5), empty({0, 3, 0}, 6), large({30'000, 200, 10}, 7), noPartners({300, 0, 1}, 8);
   Compiler compiler;
   if (seeds.size() == 1) compiler.onCompile = [](const char* table, const ir::Function& fn) { std::println(stderr, "{}:\n{}", table, fn.dump()); };
@@ -1033,10 +1053,10 @@ void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds) {
     currentPlan = seed;
     const TestData& data = seed % 20 == 3 ? empty : seed % 20 == 7 ? noPartners : seed % 40 == 11 ? large : usual;
     Plan plan;
-    RandomPlan random(plan, data, seed);
+    RandomPlan random(plan, data, seed, parameters && seed % 2);
     const bool ordered = random.make();
     if (seeds.size() == 1) std::println(stderr, "{}", toString(plan));
-    Interpreter interpreter(plan, data, random.patterns());
+    Interpreter interpreter(plan, data, random.patterns(), random.parameters());
     const std::vector<Type> types = interpreter.types();
     std::optional<Table> want;
     try {
@@ -1056,7 +1076,7 @@ void testSeeds(WorkerPool& pool, std::span<const uint64_t> seeds) {
       const std::string title = std::format("typed plan {} with strategy {}", seed, name(strategy));
       try {
         const CompiledPlan compiled(compiler, plan, data.data(), strategy);
-        for (WorkerPool* p : {&WorkerPool::serial(), &pool}) compare(compiled, data, types, want, ordered, *p, std::format("{}, {} workers", title, p->size()));
+        for (WorkerPool* p : {&WorkerPool::serial(), &pool}) compare(compiled, data, random.parameters(), types, want, ordered, *p, std::format("{}, {} workers", title, p->size()));
       } catch (const ir::CompileError& e) {
         const std::string_view what = e.what();
         if (what.contains("the keys take more than 64 bits") || what.contains("too many values for a")) ++refused; // counts strategies; there is no way around this limit yet
@@ -1076,10 +1096,11 @@ void testTypedPlans(WorkerPool& pool) {
   std::iota(seeds.begin(), seeds.end(), 0);
   // Each of these has found an error that the others do not find. They are of no use when the generator has changed.
   for (uint64_t seed : {40802, 41874, 54874, 55410, 59171, 62429, 68640, 71159, 82364, 98115, 106758, 158898, 169075, 216615, 238741}) seeds.push_back(seed);
-  testSeeds(pool, seeds);
+  testSeeds(pool, seeds, false);
+  testSeeds(pool, std::span(seeds).first(400), true);
 }
 void testTypedPlans(WorkerPool& pool, uint64_t first, uint64_t last) {
   std::vector<uint64_t> seeds(last - first);
   std::iota(seeds.begin(), seeds.end(), first);
-  testSeeds(pool, seeds);
+  testSeeds(pool, seeds, true);
 }

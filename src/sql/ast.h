@@ -44,7 +44,7 @@ struct Expr {
     IsNull,   // a is [not] null
     Case,     // list: condition, value, condition, value ...; c = else, if there is one; a = what it compares, perhaps
     Call,     // name([distinct] list)
-    Cast,     // a as `type`
+    Cast,     // a as `type`, which has `amount` digits if it is a decimal
     Extract,  // `name` is the field of a
     Exists,   // [not] exists (query)
     Scalar,   // (query)

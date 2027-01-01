@@ -17,7 +17,7 @@ namespace {
 
 class Binder {
 public:
-  Binder(Query& query, std::string_view text, const Catalog& catalog) : q_(query), x_(query.expressions), text_(text), catalog_(catalog) {}
+  Binder(Query& query, std::string_view text, const Catalog& catalog, const BindOptions& options) : q_(query), x_(query.expressions), text_(text), catalog_(catalog), options_(options) {}
 
   Block* bind(const ast::Select* select) { return bindSelect(select, nullptr, nullptr); }
 
@@ -129,6 +129,7 @@ private:
     if (s->orderByAll)
       for (const Ex* e : block->select) block->orderBy.push_back({e, false, false}); // `orders` needs no entry, since `select` is checked
     const auto count = [&](const ast::Expr* e) {
+      if (e->kind == Node::Parameter && !options_.constants) fail(e, "the number of rows cannot be a parameter");
       const Ex* n = bindExpr(e, scope);
       if (n->kind != Ex::Kind::Constant || n->isNull || n->type != typeOf<Dec<0>>() || n->value < 0) fail(e, "the number of rows has to be a whole number");
       return static_cast<uint64_t>(n->value);
@@ -544,7 +545,7 @@ private:
     case Node::Interval: fail(e, "an interval can only be added to a date");
     case Node::Bool: return x_.constant(typeOf<bool>(), e->amount);
     case Node::Null: return x_.null(typeOf<Dec<0>>());
-    case Node::Parameter: fail(e, "parameters are not supported here");
+    case Node::Parameter: fail(e, "the type of this parameter is not known, which needs a cast such as cast(? as decimal(12, 2))");
     case Node::Not: return x_.unary(UnaryOp::Not, bindCondition(e->a, scope));
     case Node::Minus: {
       const Ex* a = bindExpr(e->a, scope);
@@ -570,14 +571,14 @@ private:
     case Node::Exists: return bindMark(e, scope, true);
     case Node::Like: {
       const Ex* a = bindAny(e->a, scope);
-      if (e->b->kind != Node::String) fail(e->b, "the pattern has to be a string");
+      if (e->b->kind != Node::String) fail(e->b, e->b->kind == Node::Parameter ? "a pattern cannot be a parameter" : "the pattern has to be a string");
       if (!isString(a)) fail(e, std::format("a {} is not like a string", describe(a)));
       const LikePattern pattern(e->b->name);
       const Ex* like = a->type.kind == Kind::Text ? x_.test(a, TextFilter::Test::Like, pattern) : among(a, [&](std::string_view s) { return pattern.matches(s); });
       return e->negated ? x_.unary(UnaryOp::Not, like) : like;
     }
     case Node::IsNull: {
-      const Ex* isNull = x_.unary(UnaryOp::IsNull, bindExpr(e->a, scope));
+      const Ex* isNull = e->a->kind == Node::Parameter ? parameter(Slot{.parameter = numberOf(e->a), .use = Slot::Use::IsNull, .type = typeOf<bool>()}, e) : x_.unary(UnaryOp::IsNull, bindExpr(e->a, scope));
       return e->negated ? x_.unary(UnaryOp::Not, isNull) : isNull;
     }
     case Node::Case: return bindCase(e, scope);
@@ -608,16 +609,92 @@ private:
   // Dates are days since 1992-01-01.
   static constexpr std::chrono::sys_days kFirstDay = std::chrono::year{1992} / 1 / 1;
   int64_t day(std::string_view s, const ast::Expr* at) const {
-    int y = 0;
-    unsigned m = 0, d = 0;
-    const auto part = [&](size_t from, size_t n, auto& to) {
-      return s.size() >= from + n && std::from_chars(s.data() + from, s.data() + from + n, to).ptr == s.data() + from + n;
-    };
-    const std::chrono::year_month_day date = part(0, 4, y) && part(5, 2, m) && part(8, 2, d) && s.size() == 10 && s[4] == '-' && s[7] == '-'
-                                                 ? std::chrono::year{y} / std::chrono::month{m} / std::chrono::day{d} : std::chrono::year_month_day{};
-    if (!date.ok() || !y) fail(at, std::format("'{}' is not a date such as 1995-03-15", s));
-    return (std::chrono::sys_days{date} - kFirstDay).count();
+    const auto known = parseDay(s);
+    if (!known) fail(at, std::format("'{}' is not a date such as 1995-03-15", s));
+    return *known;
   }
+
+  // ---- Parameters -----------------------------------------------------------------------------------
+
+  uint32_t numberOf(const ast::Expr* e) {
+    const auto n = static_cast<uint32_t>(e->amount);
+    q_.parameters = std::max(q_.parameters, n + 1);
+    return n;
+  }
+  const Ex* parameter(const Slot& slot, const ast::Expr* at) {
+    if (options_.constants && slot.parameter < kLiterals) {
+      try {
+        const auto [value, null] = valueFor(slot, *options_.constants);
+        return null ? x_.null(slot.type) : x_.constant(slot.use == Slot::Use::Fits ? typeOf<bool>() : slot.type, value);
+      } catch (const SqlError& e) {
+        fail(at, e.what());
+      }
+    }
+    const auto known = std::ranges::find(q_.slots, slot);
+    const auto position = static_cast<uint32_t>(known - q_.slots.begin());
+    if (known == q_.slots.end()) q_.slots.push_back(slot);
+    return x_.parameter(position, slot);
+  }
+  /// With a type that is in the query. `digits` are those of a decimal.
+  const Ex* typedParameter(const ast::Expr* e, const Type& type, int64_t digits, const ast::Expr* at) {
+    Slot slot{.parameter = numberOf(e), .type = type};
+    if (type.kind == Kind::Text) fail(at, "a parameter can only be a string where it is compared with a column");
+    if (type.kind == Kind::Date) slot.lo = *parseDay("0001-01-01"), slot.hi = *parseDay("9999-12-31");
+    if (type.kind == Kind::Decimal) {
+      slot.hi = INT64_MAX;
+      if (digits < 19)
+        for (slot.hi = 1; digits > 0; --digits) slot.hi *= 10;
+      slot.hi -= digits < 19, slot.lo = -slot.hi;
+    }
+    return parameter(slot, at);
+  }
+  /// Just outside of what `e` can be.
+  static int64_t below(const Ex* e) { return e->lo > -INT64_MAX ? e->lo - 1 : -INT64_MAX; }
+  static int64_t above(const Ex* e) { return e->hi < INT64_MAX ? e->hi + 1 : INT64_MAX; }
+
+  /// With a parameter, which is the left side if `swapped`. It gets the type of `a`.
+  const Ex* compareWithParameter(BinaryOp op, const Ex* a, uint32_t number, bool swapped, const ast::Expr* at) {
+    if (a->isNull) return x_.null(typeOf<bool>());
+    a = q_.ranked(a);
+    Slot slot{.parameter = number, .type = a->type};
+    if (a->type.kind != Kind::Double && a->type.kind != Kind::Bool) {
+      slot.use = op == BinaryOp::Equal || op == BinaryOp::NotEqual ? Slot::Use::Equal : (op == BinaryOp::Less) != swapped ? Slot::Use::Above : Slot::Use::Below;
+      slot.lo = below(a), slot.hi = above(a), slot.clamps = true;
+    }
+    const Ex* p = parameter(slot, at);
+    if (p->isNull) return x_.null(typeOf<bool>());
+    const Ex* holds = swapped ? relate(op, p, a) : relate(op, a, p);
+    if (slot.use != Slot::Use::Equal || slot.lo > -INT64_MAX || slot.hi < INT64_MAX) return holds;
+    slot.use = Slot::Use::Fits;
+    const Ex* fits = parameter(slot, at);
+    return op == BinaryOp::Equal ? x_.both(fits, holds) : x_.either(x_.unary(UnaryOp::Not, fits), holds);
+  }
+  /// A parameter with a type of its own, for a comparison with `other`. The fewer values it can have, the simpler is the code.
+  const Ex* narrowed(const Ex* p, const Ex* other) {
+    if (p->kind != Ex::Kind::Parameter || (p->type.kind != Kind::Decimal && p->type.kind != Kind::Date)) return p;
+    Slot slot = q_.slots[p->column];
+    slot.lo = std::max(slot.lo, below(other)), slot.hi = std::min(slot.hi, above(other)), slot.clamps = true;
+    return slot.lo <= slot.hi ? parameter(slot, nullptr) : p;
+  }
+  /// Whether this literal should be a parameter.
+  bool varies(const Ex* literal, const Ex* other) const { return options_.literals && literal->kind == Ex::Kind::Constant && other->kind != Ex::Kind::Constant && other->type.kind != Kind::Text; }
+  uint32_t literal(Argument a) {
+    std::vector<Argument>& all = *options_.literals;
+    const auto known = std::ranges::find(all, a); // as in GROUP BY a < 5, where the same expression is in SELECT
+    const auto number = static_cast<uint32_t>(known - all.begin());
+    if (known == all.end()) all.push_back(std::move(a));
+    return kLiterals + number;
+  }
+  uint32_t literal(const Ex* e) {
+    switch (e->type.kind) {
+    case Kind::Date: return literal(dayToString(e->value));
+    case Kind::Bool: return literal(Argument(e->value != 0));
+    case Kind::Double: return literal(Argument(std::bit_cast<double>(e->value)));
+    default: return literal(Argument::decimal(e->value, e->type.scale));
+    }
+  }
+
+  // ---- Arithmetic and comparisons -------------------------------------------------------------------
 
   const Ex* bindBinary(const ast::Expr* e, Scope& scope) {
     switch (e->op) {
@@ -644,35 +721,58 @@ private:
     return x_.binary(e->op == Op::Add ? BinaryOp::Add : e->op == Op::Sub ? BinaryOp::Sub : BinaryOp::Mul, a, b);
   }
   const Ex* addInterval(const ast::Expr* e, Scope& scope) {
-    const Ex* a = bindExpr(e->a, scope);
-    if (a->type.kind != Kind::Date || a->kind != Ex::Kind::Constant || (e->op != Op::Add && e->op != Op::Sub)) fail(e, "an interval can only be added to a date that is known");
+    const Ex* a = e->a->kind == Node::Parameter ? typedParameter(e->a, typeOf<Date>(), 0, e->a) : bindExpr(e->a, scope);
+    const bool varies = a->kind == Ex::Kind::Parameter;
+    if (a->type.kind != Kind::Date || (a->kind != Ex::Kind::Constant && !varies) || (e->op != Op::Add && e->op != Op::Sub)) fail(e, "an interval can only be added to a date that is known");
+    if (a->isNull) return a;
     const int64_t n = e->op == Op::Add ? e->b->amount : -e->b->amount;
     if (n > 100'000 || n < -100'000) fail(e, "the interval is too long");
-    if (e->b->name == "day") return x_.constant(a->type, a->value + n);
-    if (e->b->name == "week") return x_.constant(a->type, a->value + 7 * n);
-    const std::chrono::year_month_day from{kFirstDay + std::chrono::days{a->value}};
-    std::chrono::year_month_day to = from + std::chrono::months{e->b->name == "year" ? 12 * n : n};
-    if (!to.ok()) to = to.year() / to.month() / std::chrono::last; // the month is shorter
-    return x_.constant(a->type, (std::chrono::sys_days{to} - kFirstDay).count());
+    const std::string_view unit = e->b->name;
+    const auto months = static_cast<int32_t>(unit == "year" ? 12 * n : unit == "month" ? n : 0), days = static_cast<int32_t>(unit == "week" ? 7 * n : unit == "day" ? n : 0);
+    if (!varies) return x_.constant(a->type, addToDay(a->value, months, days));
+    Slot slot = q_.slots[a->column];
+    if (months && (slot.months || slot.days)) fail(e, "months can only be added to a parameter before anything else");
+    slot.months += months, slot.days += days;
+    return parameter(slot, e);
   }
 
   const Ex* compare(BinaryOp op, const ast::Expr* a, const ast::Expr* b, const ast::Expr* at, Scope& scope) {
-    if (b->kind == Node::String && a->kind != Node::String) return compareWith(op, bindExpr(a, scope), b->name, false, b);
-    if (a->kind == Node::String && b->kind != Node::String) return compareWith(op, bindExpr(b, scope), a->name, true, a);
+    const auto hasNoType = [](const ast::Expr* e) { return e->kind == Node::String || e->kind == Node::Parameter; }; // on its own
+    if (hasNoType(b) && !hasNoType(a)) return compareTo(op, bindExpr(a, scope), b, at, scope);
+    if (hasNoType(a) && !hasNoType(b)) return compareTo(op, bindExpr(b, scope), a, at, scope, true);
     return compare(op, bindAny(a, scope), bindAny(b, scope), at);
+  }
+  /// With `b`, which is the left side if `swapped`.
+  const Ex* compareTo(BinaryOp op, const Ex* a, const ast::Expr* b, const ast::Expr* at, Scope& scope, bool swapped = false) {
+    if (b->kind == Node::Parameter) return compareWithParameter(op, a, numberOf(b), swapped, b);
+    if (b->kind == Node::String) return compareWith(op, a, b->name, swapped, b);
+    const Ex* other = bindExpr(b, scope);
+    return swapped ? compare(op, other, a, at) : compare(op, a, other, at);
   }
   const Ex* compare(BinaryOp op, const Ex* a, const Ex* b, const ast::Expr* at) {
     if (a->isNull || b->isNull) return x_.null(typeOf<bool>());
+    if (isNumber(a) == isNumber(b) && !isString(a) && !isString(b)) {
+      if (varies(b, a) && (isNumber(a) || a->type == b->type)) return compareWithParameter(op, a, literal(b), false, at);
+      if (varies(a, b) && (isNumber(a) || a->type == b->type)) return compareWithParameter(op, b, literal(a), true, at);
+    }
     if (isNumber(a) && isNumber(b)) {
       if (a->type.kind == Kind::Double || b->type.kind == Kind::Double) return x_.binary(op, x_.toDouble(a), x_.toDouble(b));
       a = shortened(a, b->type.scale), b = shortened(b, a->type.scale);
       const unsigned scale = std::max(a->type.scale, b->type.scale);
-      return x_.binary(op, x_.rescale(a, scale), x_.rescale(b, scale));
+      a = x_.rescale(a, scale), b = x_.rescale(b, scale);
+      return x_.binary(op, narrowed(a, b), narrowed(b, a));
     }
     if (a->type.kind == Kind::Text && b->type.kind == Kind::Text) a = q_.ranked(a), b = q_.ranked(b);
     if (isString(a) && isString(b) && a->type != b->type) fail(at, "these strings have different dictionaries, so they cannot be compared yet");
     if (a->type != b->type) fail(at, std::format("a {} cannot be compared with a {}", describe(a), describe(b)));
-    return x_.binary(op, a, b);
+    return relate(op, narrowed(a, b), narrowed(b, a));
+  }
+  /// A comparison of two values of the same type. Plans only have some of them for conditions.
+  const Ex* relate(BinaryOp op, const Ex* a, const Ex* b) {
+    if (a->type.kind != Kind::Bool || (op != BinaryOp::Equal && op != BinaryOp::NotEqual)) return x_.binary(op, a, b);
+    const auto negated = [&](const Ex* e) { return x_.unary(UnaryOp::Not, e); };
+    const Ex* same = x_.either(x_.both(a, b), x_.both(negated(a), negated(b)));
+    return op == BinaryOp::Equal ? same : negated(same);
   }
   /// The same number with fewer zeros behind the point, if it has more digits there than `scale`: 0.0600 is 0.06. That
   /// makes no difference for a comparison, except that larger numbers fit.
@@ -701,6 +801,7 @@ private:
   /// With a string, which is the left side if `swapped`.
   const Ex* compareWith(BinaryOp op, const Ex* a, std::string_view s, bool swapped, const ast::Expr* at) {
     if (a->isNull) return x_.null(typeOf<bool>());
+    if (options_.literals && a->kind != Ex::Kind::Constant && (a->type.kind == Kind::Date || a->type.kind == Kind::Enum)) return compareWithParameter(op, a, literal(Argument(s)), swapped, at);
     if (a->type.kind == Kind::Date) {
       const Ex* k = x_.constant(a->type, day(s, at));
       return swapped ? x_.binary(op, k, a) : x_.binary(op, a, k);
@@ -775,7 +876,7 @@ private:
     Exs parts(q_.arena);
     bool known = a->type.kind == Kind::Decimal && !a->isNull && a->hi - static_cast<__int128>(a->lo) < 1 << 16; // and then a table can have all values
     for (const ast::Expr* item : e->list) {
-      const Ex* part = item->kind == Node::String ? compareWith(BinaryOp::Equal, a, item->name, false, item) : compare(BinaryOp::Equal, a, bindExpr(item, scope), item);
+      const Ex* part = compareTo(BinaryOp::Equal, a, item, item, scope);
       known &= part->kind == Ex::Kind::Constant || (part->kind == Ex::Kind::Binary && part->a == a && part->b->kind == Ex::Kind::Constant);
       known &= !part->isNull;
       parts.push_back(part);
@@ -893,7 +994,7 @@ private:
     if (e->name == "nullif") {
       arguments(2, 2);
       const Ex* a = q_.ranked(bindAny(e->list[0], scope));
-      const Ex* same = e->list[1]->kind == Node::String ? compareWith(BinaryOp::Equal, a, e->list[1]->name, false, e) : compare(BinaryOp::Equal, a, bindExpr(e->list[1], scope), e);
+      const Ex* same = compareTo(BinaryOp::Equal, a, e->list[1], e, scope);
       return x_.choose(same, x_.null(a->type), a);
     }
     if (e->name == "abs") {
@@ -950,6 +1051,7 @@ private:
   const Ex* bindCast(const ast::Expr* e, Scope& scope) {
     const Type& to = e->type;
     if (e->a->kind == Node::String && to.kind == Kind::Date) return x_.constant(to, day(e->a->name, e->a));
+    if (e->a->kind == Node::Parameter) return typedParameter(e->a, to, e->amount, e);
     const Ex* a = bindAny(e->a, scope);
     if (a->isNull) return x_.null(to.kind == Kind::Text ? Type{.kind = Kind::Enum, .names = namesOf({""})} : to);
     if (a->type == to || (to.kind == Kind::Text && isString(a))) return a;
@@ -1041,6 +1143,7 @@ private:
   Expressions& x_;
   std::string_view text_;
   const Catalog& catalog_;
+  const BindOptions& options_;
   bool nullIsFalse_ = false; // for the next call of bindExpr
   uint64_t columnsSeen_ = 0; // how often a column was mentioned so far
   std::vector<std::pair<std::vector<std::string>, const Dictionary*>> made_;
@@ -1048,6 +1151,6 @@ private:
 
 } // namespace
 
-void bind(Query& query, std::string_view text, const ast::Select* select, const Catalog& catalog) { query.root = Binder(query, text, catalog).bind(select); }
+void bind(Query& query, std::string_view text, const ast::Select* select, const Catalog& catalog, const BindOptions& options) { query.root = Binder(query, text, catalog, options).bind(select); }
 
 } // namespace umb::sql

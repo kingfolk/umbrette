@@ -1,4 +1,5 @@
 #include "umb/catalog.h"
+#include "umb/like.h"
 
 #include <unistd.h>
 
@@ -495,11 +496,7 @@ uint32_t Table::part(uint32_t text, uint32_t from, uint32_t length) const {
   const bool nullable = schemas_[text].nullable;
   schemas_[column].base = nullable ? -1 : 0, schemas_[column].nullable = nullable;
   columns_[column].source.load = [this, text, column, from, length] {
-    return number(text, column, [&](std::string_view s) {
-      for (char c : s)
-        if (c & 0x80) throw std::runtime_error(std::format("column {}: parts of strings are only supported for ASCII", columns_[text].source.name));
-      return s.substr(std::min<size_t>(from, s.size()), length);
-    });
+    return number(text, column, [&](std::string_view s) { return substring(s, from, length); });
   };
   load(column);
   parts_.push_back(part);

@@ -7,6 +7,9 @@
 
 namespace umb {
 
+/// At most `length` characters of UTF-8 from position `from` on, counted from 0.
+std::string_view substring(std::string_view s, size_t from, size_t length);
+
 /// A pattern such as `PROMO%` or `%special%requests%`. '%' stands for any text and '_' for one character.
 class LikePattern {
 public:

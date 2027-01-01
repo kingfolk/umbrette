@@ -157,7 +157,10 @@ class Queries:
             return self.condition(s, 1), "bool"
         if p < .75 and s.of("few"):
             return f"(case when {self.condition(s, 0)} then {r.choice(s.of('few'))[0]} end)", "few"
-        if p < .78:
+        if p < .78 and s.of("few", "many"):
+            n, _ = r.choice(s.of("few", "many"))
+            return f"substring({n} from {r.randint(1, 3)} for {r.randint(0, 3)})", "few"
+        if p < .8:
             return f"(case when {self.condition(s, 0)} then 'yes' when {self.condition(s, 0)} then 'no' else 'maybe' end)", "few"
         n, c = r.choice(s.columns)
         return n, c.kind
@@ -306,6 +309,11 @@ class Queries:
                 v, k = self.value(s, 0) if r.random() < .3 else (lambda x: (x[0], x[1].kind))(r.choice(s.columns))
                 if k != "double" and not v[0].isdigit() and v[0] != "-" and v[1:2] != "-":
                     keys.append((v, k))
+            if r.random() < .1:  # keys that are the same in all rows; without rows there is still no group
+                same_everywhere = [("(3 + 4)", "int"), ("(2.5 * 2)", "dec")]
+                if any(n == "f_id" for n, _ in s.columns):
+                    same_everywhere.append(("(f_id - f_id)", "int"))
+                keys += r.sample(same_everywhere, r.randint(1, len(same_everywhere)))
             items = keys + [self.aggregate(s) for _ in range(r.randint(1, 4))]
             if r.random() < .15:
                 n, c = r.choice(s.columns)
@@ -348,17 +356,13 @@ def same(a, b, kinds):
 
 
 def split(output):
+    """The lines of each query. An empty line is an empty string, so none of them is left out."""
     results = {}
-    for line in output.split("\n"):
+    for line in output.removesuffix("\n").split("\n"):
         if line.startswith("#query "):
             current = results[int(line[7:])] = []
-        elif line:
-            current.append(line)
         elif results:
             current.append(line)
-    for lines in results.values():
-        while lines and lines[-1] == "":
-            lines.pop()
     return results
 
 
@@ -389,7 +393,7 @@ def check(seed, count, binary):
     for i, (q, kinds, complete) in enumerate(texts):
         want, got = a.get(i, []), b.get(i)
         if got is None:
-            problems.append(f"seed {seed}, query {i}: umbrette ended: {ours.stderr[:300]}\n  {q}")
+            problems.append(f"seed {seed}, query {i}: umbrette ended with {ours.returncode}: {ours.stderr[:300]}\n  {q}")
             break
         if got and got[0].startswith("error: "):
             if "another result" in got[0]:

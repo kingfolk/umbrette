@@ -75,13 +75,16 @@ private:
     scope.phase = Phase::After;
     const size_t relations = block->relations.size();
     std::pmr::vector<const ast::Expr*> items(q_.arena); // of `select`, null if it was a *
+    Exs constants(q_.arena); // the items that mention no column
     for (const ast::Item& item : s->items) {
       if (item.value->kind == Node::Star) {
         expandStar(item.value, scope);
         items.resize(block->select.size());
         continue;
       }
+      const uint64_t before = columnsSeen_;
       block->select.push_back(bindAny(item.value, scope));
+      if (columnsSeen_ == before) constants.push_back(block->select.back());
       block->names.push_back(!item.alias.empty() ? item.alias : item.value->kind == Node::Column || item.value->kind == Node::Call ? item.value->name : std::string_view("?"));
       items.push_back(item.value);
     }
@@ -101,16 +104,19 @@ private:
     };
     if (s->groupByAll) {
       for (const Ex* e : block->select)
-        if (!e->aggregates) addOnce(block->groupBy, e);
+        if (!e->aggregates && !std::ranges::contains(constants, e)) addOnce(block->groupBy, e);
     }
+    const Ex* constant = nullptr;
     for (const ast::Expr* e : s->groupBy) {
       const Ex* key = itemAt(e);
       if (!key && !(e->kind == Node::Column && e->qualifier.empty() && !find({}, e->name, e, scope, false))) key = bindAny(e, scope);
       if (!key) key = itemNamed(e);
       if (!key) fail(e, std::format("there is no column {}", e->name));
       if (key->aggregates) fail(e, "an aggregate cannot be a key of a group");
-      if (key->uses || s->groupBy.size() == 1) addOnce(block->groupBy, key); // else it is the same everywhere
+      if (key->uses) addOnce(block->groupBy, key); // else it is the same everywhere
+      else constant = key;
     }
+    if (constant && block->groupBy.empty()) block->groupBy.push_back(constant); // without rows there are no groups
     if (s->having) addConditions(s->having, scope, block->having);
     for (const ast::Order& o : s->orderBy) {
       const Ex* value = itemAt(o.value);
@@ -511,6 +517,7 @@ private:
     const bool nullIsFalse = std::exchange(nullIsFalse_, false); // only for this one and not for its operands
     switch (e->kind) {
     case Node::Column: {
+      ++columnsSeen_;
       const Ex* found = find(e->qualifier, e->name, e, scope, true);
       if (!found) fail(e, e->qualifier.empty() ? std::format("there is no column {}", e->name) : std::format("there is no column {}.{}", e->qualifier, e->name));
       return found;
@@ -902,10 +909,7 @@ private:
     const Dictionary& names = *a->type.names;
     std::vector<std::string> parts;
     for (uint64_t i = 0; i < names.size; ++i) {
-      const std::string_view s = names.at(i);
-      for (char c : s)
-        if (c & 0x80) fail(at, "parts of strings are only supported for ASCII");
-      parts.emplace_back(s.substr(std::min(from, s.size()), length));
+      parts.emplace_back(umb::substring(names.at(i), from, length));
     }
     const Type type{.kind = Kind::Enum, .names = namesOf(parts)};
     if (type.names->size > 255) fail(at, "there are too many different parts of these strings");
@@ -1023,6 +1027,7 @@ private:
   std::string_view text_;
   const Catalog& catalog_;
   bool nullIsFalse_ = false; // for the next call of bindExpr
+  uint64_t columnsSeen_ = 0; // how often a column was mentioned so far
   std::vector<std::pair<std::vector<std::string>, const Dictionary*>> made_;
 };
 

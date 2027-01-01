@@ -10,6 +10,7 @@
 
 #include "check.h"
 #include "umb/catalog.h"
+#include "umb/like.h"
 
 using namespace umb;
 
@@ -48,6 +49,32 @@ std::string valueAt(PinnedTable& table, uint32_t column, uint64_t row) {
 std::string valueOf(const RawColumn& c, uint64_t row) {
   if (!c.nulls.empty() && c.nulls[row]) return "null";
   return c.type.kind == Kind::Text ? "'" + c.strings[row] + "'" : std::to_string(c.numbers[row]);
+}
+
+/// Those that were there when the table was made. Behind them are those that it makes from texts.
+uint32_t givenColumns(const Table& t) {
+  uint32_t n = t.columns();
+  for (uint32_t c = 0; c < n; ++c)
+    if (t.schema().columns[c].type.kind == Kind::Text) n = std::min(n, t.ranked(c));
+  return n;
+}
+
+/// Positions and parts of texts stand for the right strings, and the positions have their order.
+void checkTexts(const std::shared_ptr<const Table>& table, const RawTable& raw) {
+  PinnedTable mine(table);
+  for (uint32_t i = 0; i < raw.columns.size(); ++i) {
+    const uint32_t c = *table->find(raw.columns[i].name);
+    if (table->schema().columns[c].type.kind != Kind::Text) continue;
+    const uint32_t ranked = table->ranked(c), part = table->part(c, 1, 2);
+    check(table->part(c, 1, 2) == part && table->part(c, 2, 1) != part, "a part of texts is made once");
+    bool same = true;
+    for (uint64_t row = 0; row < raw.rows; ++row) {
+      const std::string want = valueOf(raw.columns[i], row);
+      same &= valueAt(mine, ranked, row) == want;
+      same &= valueAt(mine, part, row) == (want == "null" ? want : "'" + std::string(substring(raw.columns[i].strings[row], 1, 2)) + "'");
+    }
+    check(same, std::format("positions and parts of the texts in {}", raw.columns[i].name));
+  }
 }
 
 RawTable randomTable(std::mt19937_64& rng, uint64_t rows) {
@@ -99,6 +126,7 @@ void testCatalog() {
         check(same, std::format("{} of {} rows comes back", c.name, rows));
         check(table->distinct(*number) >= 1, "there is some value");
       }
+      checkTexts(table, raw);
       if (rows == 5000) {
         const auto schema = [&](const char* name) { return pinned.need(*table->find(name)); };
         check(schema("small").bytes == 1 && schema("small").base == 0 && !schema("small").nullable, "small numbers take one byte");
@@ -108,6 +136,8 @@ void testCatalog() {
     }
     checkThrows<std::invalid_argument>([&] { writeTable(raw, dir); }, "a table that exists already");
   }
+
+  check(substring("aäbc", 1, 2) == "äb" && substring("aä", 1, 9) == "ä" && substring("aä", 2, 1).empty() && substring("ab", 0, 0).empty() && substring("", 3, 1).empty(), "parts are counted in characters");
 
   // Keys.
   const Type number{.kind = Kind::Decimal};
@@ -136,12 +166,12 @@ void testCatalog() {
     for (int t = 0; t < 4; ++t)
       threads.emplace_back([&] {
         PinnedTable mine(table);
-        for (uint32_t c = 0; c < table->columns(); ++c) sum += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
+        for (uint32_t c = 0; c < givenColumns(*table); ++c) sum += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
       });
     for (std::thread& t : threads) t.join();
     PinnedTable mine(table);
     uint64_t one = 0;
-    for (uint32_t c = 0; c < table->columns(); ++c) one += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
+    for (uint32_t c = 0; c < givenColumns(*table); ++c) one += mine.need(c).max + reinterpret_cast<uintptr_t>(mine.data().columns[c]);
     check(sum == 4 * one, "all threads see the same column");
   }
 
@@ -160,7 +190,7 @@ void testCatalog() {
     checkThrows<std::runtime_error>([&] {
       const Catalog spoiled(dir);
       PinnedTable t(spoiled.find("t"));
-      for (uint32_t c = 0; c < t.table()->columns(); ++c) t.need(c);
+      for (uint32_t c = 0; c < givenColumns(*t.table()); ++c) t.need(c);
     }, std::string("a changed ") + file);
   };
   for (const char* file : {"0.bin", "9.bin", "8.names.bin", "9.valid.bin", "3.bin"}) {

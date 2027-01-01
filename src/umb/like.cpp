@@ -25,6 +25,12 @@ size_t characterAt(std::string_view s, size_t i) {
   return end - i;
 }
 
+/// Where the n-th character after the one at `i` begins.
+size_t skip(std::string_view s, size_t i, size_t n) {
+  for (; n && i < s.size(); --n) i += characterAt(s, i);
+  return i;
+}
+
 /// Goes back to the last '%' when something does not fit, and lets it stand for one more character.
 bool matchesSlowly(std::string_view s, std::string_view p) {
   size_t i = 0, k = 0, star = p.npos, from = 0;
@@ -47,6 +53,11 @@ bool matchesSlowly(std::string_view s, std::string_view p) {
   return std::ranges::all_of(p.substr(k), [](char c) { return c == '%'; });
 }
 } // namespace
+
+std::string_view substring(std::string_view s, size_t from, size_t length) {
+  const size_t begin = skip(s, 0, from);
+  return s.substr(begin, skip(s, begin, length) - begin);
+}
 
 bool LikePattern::matches(std::string_view s) const {
   if (anyCharacter_) return matchesSlowly(s, text_);

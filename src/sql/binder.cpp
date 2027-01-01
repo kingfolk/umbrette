@@ -118,15 +118,16 @@ private:
     }
     if (constant && block->groupBy.empty()) block->groupBy.push_back(constant); // without rows there are no groups
     if (s->having) addConditions(s->having, scope, block->having);
+    std::pmr::vector<uint32_t> orders(q_.arena); // the positions of `orderBy` in the text
     for (const ast::Order& o : s->orderBy) {
       const Ex* value = itemAt(o.value);
       if (!value) value = itemNamed(o.value);
       if (!value) value = bindAny(o.value, scope);
       if (s->distinct && std::ranges::find(block->select, value) == block->select.end()) fail(o.value, "the order of different rows can only depend on their values");
-      if (value->uses || value->aggregates) block->orderBy.push_back({value, o.descending, o.nullsFirst});
+      if (value->uses || value->aggregates) block->orderBy.push_back({value, o.descending, o.nullsFirst}), orders.push_back(o.value->position);
     }
     if (s->orderByAll)
-      for (const Ex* e : block->select) block->orderBy.push_back({e, false, false});
+      for (const Ex* e : block->select) block->orderBy.push_back({e, false, false}); // `orders` needs no entry, since `select` is checked
     const auto count = [&](const ast::Expr* e) {
       const Ex* n = bindExpr(e, scope);
       if (n->kind != Ex::Kind::Constant || n->isNull || n->type != typeOf<Dec<0>>() || n->value < 0) fail(e, "the number of rows has to be a whole number");
@@ -138,6 +139,14 @@ private:
     block->distinct = s->distinct;
     block->groups = s->having || s->groupByAll || !s->groupBy.empty() || std::ranges::any_of(block->select, &Ex::aggregates) || std::ranges::any_of(block->orderBy, [](const Sort& o) { return o.value->aggregates; });
     if (block->groups && block->relations.size() != relations) failAt(text_, s->position, "a subquery that depends on a group is not supported");
+    if (block->groups) {
+      const auto require = [&](const Ex* e, uint32_t position) {
+        if (!hasOneValue(*block, e)) failAt(text_, position, "this is neither a key of the groups nor an aggregate");
+      };
+      for (size_t i = 0; i < block->select.size(); ++i) require(block->select[i], i < items.size() && items[i] ? items[i]->position : s->position);
+      for (const Ex* e : block->having) require(e, s->having->position);
+      for (size_t i = 0; i < orders.size(); ++i) require(block->orderBy[i].value, orders[i]);
+    }
     simplify(*block);
     if (block->groups) {
       block->keys = q_.neededKeys(*block);
@@ -146,6 +155,12 @@ private:
     if (block->distinct)
       for (size_t i = 0; i < block->select.size(); ++i) groupTexts(*block, block->select[i]);
     return block;
+  }
+  /// Whether all rows of a group agree about it because of how it is written.
+  static bool hasOneValue(const Block& block, const Ex* e) {
+    if (e->kind == Ex::Kind::Aggregate || std::ranges::contains(block.groupBy, e)) return true;
+    if (e->kind == Ex::Kind::Column) return !(e->uses & block.ids);
+    return (!e->a || hasOneValue(block, e->a)) && (!e->b || hasOneValue(block, e->b)) && (!e->c || hasOneValue(block, e->c));
   }
   /// Texts cannot be keys, but their positions in a dictionary can.
   void groupTexts(Block& block, const Ex* text) {

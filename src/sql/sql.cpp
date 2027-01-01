@@ -1,7 +1,11 @@
 #include "sql/sql.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
+#include <optional>
+#include <stdexcept>
 
 namespace umb::sql {
 
@@ -46,6 +50,25 @@ Result CompiledSql::run(WorkerPool& pool) const {
     if (t.kind == Type::Kind::Count) t = typeOf<Dec<0>>();
   result.owners = owners_;
   return result;
+}
+
+Lines runInAllWays(Compiler& compiler, const Catalog& catalog, std::string_view text, WorkerPool& pool) {
+  std::optional<Lines> first, want; // as it came, and sorted
+  const auto check = [&](const Options& options, const std::string& what) {
+    const CompiledSql query(compiler, catalog, text, options);
+    for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
+      Lines got = printResult(query.run(*p), *p);
+      if (!first) first = got;
+      std::ranges::sort(got);
+      if (!want) want = got;
+      if (got != *want) throw std::runtime_error(std::format("with {} and {} workers there is another result for\n{}", what, p->size(), text));
+    }
+  };
+  for (Strategy s : kStrategies) check({.strategy = s}, std::format("strategy {}", name(s)));
+  check({.planner = {.searchOrder = false}}, "joins as they are written");
+  check({.planner = {.fuse = false}}, "groups outside of joins");
+  check({.planner = {.arrays = false}}, "groups in hash tables");
+  return *first;
 }
 
 } // namespace umb::sql

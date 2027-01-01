@@ -42,4 +42,8 @@ private:
   std::unique_ptr<plan::CompiledPlan> plan_;
 };
 
+/// The rows as text. Runs the query with each strategy and without each of the planner's choices, both with one worker and
+/// with those of `pool`, and throws std::runtime_error if the results differ. Only the order of the rows may.
+Lines runInAllWays(Compiler& compiler, const Catalog& catalog, std::string_view text, WorkerPool& pool);
+
 } // namespace umb::sql

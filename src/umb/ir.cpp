@@ -102,6 +102,7 @@ ValueId Function::compare(Relation relation, ValueId a, ValueId b) {
 }
 
 ValueId Function::add(ValueId a, ValueId b) {
+  if (unreachable_) return constant(0); // its range means nothing, and nothing uses it
   if (range(a).isPoint()) std::swap(a, b);
   const Range r = sumOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
@@ -110,12 +111,14 @@ ValueId Function::add(ValueId a, ValueId b) {
 }
 
 ValueId Function::sub(ValueId a, ValueId b) {
+  if (unreachable_) return constant(0);
   const Range r = differenceOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
   return append({.op = Op::Sub, .a = a.index, .b = b.index}, r);
 }
 
 ValueId Function::mul(ValueId a, ValueId b) {
+  if (unreachable_) return constant(0);
   if (range(a).isPoint()) std::swap(a, b);
   const Range r = productOf(range(a), range(b));
   if (r.isPoint()) return constant(r.lo);
@@ -161,6 +164,7 @@ ValueId Function::either(ValueId a, ValueId b) {
 }
 
 ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
+  if (unreachable_) return constant(0);
   const Range r = range(v);
   if (r.hi - r.lo >= table.size()) throw CompileError("value may lie outside the map");
   if (r.isPoint()) return constant(table[0]);
@@ -173,6 +177,7 @@ ValueId Function::map(ValueId v, std::span<const uint8_t> table) {
 }
 
 ValueId Function::element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count, uint64_t first) {
+  if (unreachable_) return constant(0);
   const Range r = range(index);
   first = std::min(first, r.lo);
   if (r.hi - first >= count) throw CompileError("index may lie outside the array");
@@ -284,8 +289,8 @@ ValueId Function::upsert(uint32_t storeOffset, uint32_t rowBytes, std::span<cons
 }
 
 void Function::init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
-  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
   if (unreachable_) return;
+  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
   if (insts_.back().op != Op::Init && address.index != insts_.size() - 1) throw CompileError("new groups have to be set at once");
   append({.op = Op::Init, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
 }
@@ -362,8 +367,8 @@ void Function::accumulate(Inst inst, const Aggregation& kind) {
 }
 
 void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v) {
-  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
   if (unreachable_) return;
+  if (bytes < 8 && range(v).hi >> 8 * bytes) throw CompileError("value may not fit the field");
   append({.op = Op::Store, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index}, {0, kMax});
 }
 

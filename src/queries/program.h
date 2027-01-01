@@ -11,6 +11,7 @@
 #include "umb/codegen.h"
 #include "umb/compiled_plan.h"
 #include "umb/layout_scan.h"
+#include "umb/result.h"
 
 namespace umb {
 
@@ -69,10 +70,6 @@ private:
   MappedTable<Orders> orders_;
   MappedTable<Lineitem> lineitem_;
 };
-
-using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
-/// Averages have six digits behind the point.
-Lines printResult(const Result& result, WorkerPool& pool);
 
 /// The steps of a query. They are compiled when they are added and run in the same order.
 template <class State>

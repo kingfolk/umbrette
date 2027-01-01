@@ -1,0 +1,187 @@
+// Queries in SQL over small tables. scripts/check_random.py compares many more with DuckDB; what is here has a reason to be
+// fragile, or is about errors, which are not the same there.
+#include <algorithm>
+#include <memory_resource>
+
+#include "check.h"
+#include "sql/csv.h"
+#include "sql/sql.h"
+
+using namespace umb;
+
+namespace {
+std::shared_ptr<const Table> tableOf(std::string_view definition, std::string_view csv) {
+  std::pmr::monotonic_buffer_resource arena;
+  return makeTable(sql::readCsv(*sql::parseCreateTable(definition, &arena), csv));
+}
+
+class Database {
+public:
+  explicit Database(WorkerPool& pool) : pool_(pool) {}
+  void create(std::string_view definition, std::string_view csv) { catalog_.add(tableOf(definition, csv)); }
+
+  /// The rows with a newline behind each. Without ORDER BY they are sorted.
+  void expect(std::string_view query, std::string_view want, std::source_location at = std::source_location::current()) {
+    std::string got;
+    try {
+      Lines lines = sql::runInAllWays(compiler_, catalog_, query, pool_);
+      if (!query.contains("order by")) std::ranges::sort(lines);
+      for (const std::string& line : lines) got += line + "\n";
+    } catch (const std::exception& e) {
+      got = e.what();
+    }
+    check(got == want, std::format("{}\ngives\n{}and not\n{}", query, got, want), at);
+  }
+  /// `where` is the line and column that the message has to begin with.
+  void expectError(std::string_view query, std::string_view where, std::string_view what, std::source_location at = std::source_location::current()) {
+    try {
+      const sql::CompiledSql compiled(compiler_, catalog_, query);
+      check(false, std::format("{} has no error", query), at);
+    } catch (const sql::SqlError& e) {
+      const std::string_view message = e.what();
+      check(message.starts_with(where) && message.contains(what), std::format("{} gives: {}", query, message), at);
+    }
+  }
+  const Catalog& catalog() const { return catalog_; }
+  Compiler& compiler() { return compiler_; }
+
+private:
+  WorkerPool& pool_;
+  Compiler compiler_;
+  Catalog catalog_;
+};
+
+void testCsv() {
+  Database db(WorkerPool::serial());
+  db.create("create table t (a integer not null, s varchar, d decimal(8, 2), day date, ok boolean, x double)",
+            "1,plain,1.5,1999-12-31,true,0.5\r\n"
+            "2,\"with, comma and \"\"quotes\"\"\",-0.05,1970-01-01,false,-1e3\n"
+            "3,\"\",,,,\n"
+            "4,,100,2000-02-29,t,3"); // the last newline may be missing
+  db.expect("select * from t order by a", "1|plain|1.50|1999-12-31|true|0.500000\n"
+                                          "2|with, comma and \"quotes\"|-0.05|1970-01-01|false|-1000.000000\n"
+                                          "3||NULL|NULL|NULL|NULL\n"
+                                          "4|NULL|100.00|2000-02-29|true|3.000000\n");
+  const char* const two = "create table t (a integer not null, d decimal(4, 1))";
+  for (const char* csv : {"x,1", "1", "1,2,3", ",1", "1,2.25", "1,\"2", "1.5,1", "1,1e", "99999999999999999999,1"})
+    checkThrows<std::runtime_error>([&] { tableOf(two, csv); }, csv);
+  checkThrows<std::runtime_error>([&] { tableOf("create table t (d date)", "2001-02-29\n"); }, "a day that is not there");
+  checkThrows<std::invalid_argument>([&] { tableOf("create table t (a integer unique)", "1\n2\n1\n"); }, "a value that is there twice");
+}
+
+void testQueries(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table d (id bigint not null unique, name varchar not null, size bigint)", "1,one,10\n2,two,\n3,three,30\n4,four,10\n");
+  db.create("create table f (d bigint, v decimal(6, 2) not null, tag varchar)", "1,1.00,a\n1,2.00,b\n2,3.00,\n,4.00,a\n9,5.00,äöü\n3,-6.00,a\n");
+  db.create("create table none (k bigint not null, j bigint, flag boolean, tag varchar)", "");
+
+  // Names, positions and orders.
+  db.expect("select name as n, size from d order by size desc nulls last, n limit 3", "three|30\nfour|10\none|10\n");
+  db.expect("select name, size from d order by 2 nulls first, 1 desc limit 2 offset 1", "one|10\nfour|10\n");
+  db.expect("select size, count(*) from d group by 1 order by size", "10|2\n30|1\nNULL|1\n");
+  db.expectError("select size as id, count(*) from d group by id", "line 1, column 8: ", "neither a key"); // a column comes before an item
+  db.expect("select \"name\" from d where ID = 1", "one\n");
+
+  // Outer joins keep the rows that fit nothing, and a condition on the other side takes them away again.
+  db.expect("select name, v from d left join f on id = d order by name, v", "four|NULL\none|1.00\none|2.00\nthree|-6.00\ntwo|3.00\n");
+  db.expect("select name, count(v), sum(v) from d left join f on id = d and v > 1 group by name", "four|0|NULL\none|1|2.00\nthree|0|NULL\ntwo|1|3.00\n");
+  db.expect("select v from d left join f on id = d where v > 1", "2.00\n3.00\n");
+  db.expect("select v, name from f left join d on id = d where name is null", "4.00|NULL\n5.00|NULL\n");
+
+  // Nulls in conditions.
+  db.expect("select id from d where not size = 10", "3\n");
+  db.expect("select id from d where size <> 10 or size is null", "2\n3\n");
+  db.expect("select count(*) from d where size in (10, null)", "2\n");
+  db.expect("select count(*) from d where size not in (30, null)", "0\n");
+  db.expect("select id from d where id not in (select d from f)", "");
+  db.expect("select id from d where id not in (select d from f where d is not null)", "4\n");
+  db.expect("select id from d where id not in (select k from none)", "1\n2\n3\n4\n");
+  db.expect("select id from d where size not in (select k from none)", "1\n2\n3\n4\n");
+  db.expect("select id from d where size not in (select v from f)", "1\n3\n4\n");
+  db.expect("select id from d where not exists (select * from f where d = id)", "4\n");
+
+  // No rows: one group without keys, and none with them, also if the keys are the same everywhere.
+  db.expect("select count(*), sum(k), min(tag) from none", "0|NULL|NULL\n");
+  db.expect("select count(*) from none group by k", "");
+  db.expect("select 7 as a, count(*) from none group by a", "");
+  db.expect("select 7 as a, 8 as b, count(*) from none group by a, b", "");
+  db.expect("select 7 as a, 8 as b, count(*) from d group by a, b", "7|8|4\n");
+  db.expect("select 7 as a, count(*) from none group by all", "7|0\n");
+  db.expect("select count(*) from none having count(*) > 0", "");
+  db.expect("select substring(tag from 1 for 1), flag from none", "");
+
+  // A filter that is never true leaves ranges behind that fit nothing.
+  db.expect("select distinct k - id from none left join d on k = id where k > 5", "");
+  db.expect("select distinct k - id from none left join d on k = id where flag", "");
+  db.expect("select id, sum(size * 2) from d where id > 100 group by id", "");
+
+  // Subqueries.
+  db.expect("select name from d where id = (select max(d) from f where v < 5)", "three\n");
+  db.expect("select v from f where v > (select avg(x.v) from f x where x.d = f.d)", "2.00\n");
+  db.expect("select id from d where exists (select * from f where d = id and v > 2) or size = 10", "1\n2\n4\n");
+  db.expect("with s as (select d as k, sum(v) as total from f group by d) select name, total from d, s where id = k and total = (select max(total) from s where k < 9)", "one|3.00\ntwo|3.00\n");
+
+  // Strings are counted in characters, and LIKE knows them as well.
+  db.expect("select substring(tag from 2 for 1) from f where tag like '_ö%'", "ö\n");
+  db.expect("select count(distinct tag), count(*) from f", "3|6\n");
+  db.expect("select case when tag = 'a' then 'b' else tag end as t, count(*) from f group by t", "NULL|1\nb|4\näöü|1\n");
+
+  // Numbers.
+  db.expect("select sum(v) * 0.5, avg(v), min(v) / 4, sum(v / 0) from f", "4.500|1.500000|-1.500000|NULL\n");
+}
+
+void testErrors(WorkerPool& pool) {
+  Database db(pool);
+  db.create("create table t (a bigint, s varchar, day date, ok boolean)", "1,x,2000-01-01,true\n2,y,2001-01-01,false\n");
+  db.expectError("select a\nfrom t where\n  b = 1", "line 3, column 3: ", "there is no column b");
+  db.expectError("select a from u", "line 1, column 15: ", "there is no table u");
+  db.expectError("select a from t x, t y", "line 1, column 8: ", "several columns with the name a");
+  db.expectError("select a from t, t", "line 1, column 18: ", "two tables with the name t");
+  db.expectError("select a from t where s = 1", "line 1, column 25: ", "cannot be compared");
+  db.expectError("select a from t where a", "line 1, column 23: ", "is not a condition");
+  db.expectError("select a from t where day > 'soon'", "line 1, column 29: ", "'soon' is not a date");
+  db.expectError("select sum(s) from t", "line 1, column 8: ", "has no sum");
+  db.expectError("select sum(count(*)) from t", "line 1, column 12: ", "cannot be in another one");
+  db.expectError("select a from t where sum(a) > 1", "line 1, column 23: ", "cannot be an aggregate here");
+  db.expectError("select a, count(*) from t", "line 1, column 8: ", "neither a key");
+  db.expectError("select count(*) from t group by s having a > 1", "line 1, column ", "neither a key");
+  db.expectError("select count(*) from t group by s order by a + 1", "line 1, column ", "neither a key");
+  db.expectError("select count(distinct s), count(distinct a) from t", "", "only one value can be counted");
+  db.expectError("select case when a = 1 then 'z' else s end from t", "line 1, column 29: ", "'z' is not one of the strings");
+  db.expectError("select cast(a / 2 as bigint) from t", "line 1, column 8: ", "a double cannot become");
+  db.expectError("select a from t order by 2", "line 1, column 26: ", "no item number 2");
+  db.expectError("select a from t limit -1", "line 1, column 23: ", "");
+  db.expectError("select a from t where s = 'x", "line 1, column 27: ", "has no end");
+  db.expectError("select a from t t2 t3", "line 1, column 20: ", "expected the end");
+  db.expectError("select nothing(a) from t", "line 1, column 8: ", "no function nothing");
+  db.expectError("select a from t where a in (select a, s from t x)", "line 1, column 25: ", "one column");
+  db.expectError("", "line 1, column 1: ", "");
+  db.expectError("select " + std::string(5000, '(') + "a" + std::string(5000, ')') + " from t", "line 1, column ", "nested too deeply");
+}
+
+/// A query keeps the tables that it was made for, and its results keep their strings.
+void testLifetime() {
+  Result result;
+  {
+    Compiler compiler;
+    Catalog catalog;
+    const char* const definition = "create table t (s varchar not null, n bigint not null)";
+    catalog.add(tableOf(definition, "old,1\nolder,2\n"));
+    const sql::CompiledSql before(compiler, catalog, "select s, n from t order by n");
+    catalog.add(tableOf(definition, "new,3\n"));
+    const sql::CompiledSql after(compiler, catalog, "select s, n from t order by n");
+    check(printResult(before.run()) == Lines{"old|1", "older|2"}, "the table as it was");
+    check(printResult(after.run()) == Lines{"new|3"}, "the table as it is");
+    catalog.remove("t");
+    result = before.run();
+  }
+  check(printResult(result) == Lines{"old|1", "older|2"}, "a result without its query");
+}
+} // namespace
+
+void testSql(WorkerPool& pool) {
+  testCsv();
+  testQueries(pool);
+  testErrors(pool);
+  testLifetime();
+}

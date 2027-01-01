@@ -687,6 +687,7 @@ private:
   void filter(Stream& s) {
     std::vector<Value> predicates;
     for (uint64_t n = pick(3); n; --n) predicates.push_back(condition(s, static_cast<int>(pick(3))));
+    if (chance(20)) predicates.push_back(constant(kBool, 0, chance(2))); // nothing gets any further
     s.node = b_.filter(s.node, predicates);
     s.ends = false;
   }

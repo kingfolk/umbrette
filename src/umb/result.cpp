@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <format>
 
 #include "umb/hash_table.h"
 
@@ -286,6 +287,53 @@ Result OutputStep::run(const std::byte* state, std::span<const TableData> tables
   });
   std::erase_if(result.batches, [](const Batch& b) { return b.rows() == 0; });
   return result;
+}
+
+namespace {
+/// A number with a sign and `scale` digits behind the point.
+std::string printNumber(__int128 value, unsigned scale) {
+  const bool negative = value < 0;
+  auto rest = static_cast<unsigned __int128>(value);
+  if (negative) rest = -rest;
+  std::string digits;
+  do digits += static_cast<char>('0' + static_cast<int>(rest % 10));
+  while (rest /= 10);
+  while (digits.size() <= scale) digits += '0';
+  if (scale) digits.insert(scale, 1, '.');
+  if (negative) digits += '-';
+  return {digits.rbegin(), digits.rend()};
+}
+std::string print(const Batch& batch, size_t column, uint64_t row, const Type& type) {
+  const uint64_t raw = batch.column(column)[row];
+  switch (type.kind) {
+  case Type::Kind::Decimal: return printNumber(batch.number(column, row), type.scale);
+  case Type::Kind::Text: return std::string(batch.text(column, row));
+  case Type::Kind::Date: return toString(Date{raw});
+  case Type::Kind::Char: return {static_cast<char>(raw)};
+  case Type::Kind::Balance: return toString(Balance{raw});
+  case Type::Kind::Enum: return std::string(type.names->at(raw));
+  case Type::Kind::Double: return std::format("{:.6f}", std::bit_cast<double>(raw));
+  case Type::Kind::Bool: return raw ? "true" : "false";
+  default: return std::to_string(raw);
+  }
+}
+} // namespace
+
+Lines printResult(const Result& result, WorkerPool& pool) {
+  Lines all;
+  for (const Batch& batch : result.batches) {
+    const uint64_t first = all.size();
+    all.resize(first + batch.rows());
+    constexpr uint64_t kGrain = 1 << 8;
+    pool.parallelFor(batch.rows(), kGrain, [&](unsigned, uint64_t begin, uint64_t end) {
+      for (; begin < end; ++begin)
+        for (size_t i = 0; i < result.types.size(); ++i) {
+          if (i) all[first + begin] += '|';
+          all[first + begin] += batch.isNull(i, begin) ? "NULL" : print(batch, i, begin, result.types[i]);
+        }
+    });
+  }
+  return all;
 }
 
 } // namespace umb

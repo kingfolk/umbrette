@@ -95,6 +95,10 @@ struct Result {
   }
 };
 
+using Lines = std::vector<std::string>; // rows of a result, their columns separated by '|'
+/// Doubles have six digits behind the point.
+Lines printResult(const Result& result, WorkerPool& pool = WorkerPool::serial());
+
 /// The rows that a pipeline leaves behind, wherever they are.
 struct RowSource {
   enum class Kind : uint8_t {

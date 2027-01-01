@@ -89,7 +89,7 @@ RawTable randomTable(std::mt19937_64& rng, uint64_t rows) {
     }
     t.columns.push_back(std::move(c));
   };
-  const auto within = [&](int64_t lo, int64_t hi) { return [&rng, lo, hi] { return lo + static_cast<int64_t>(rng() % (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) + 1)); }; };
+  const auto within = [&](int64_t lo, int64_t hi) { return [&rng, lo, hi] { return static_cast<int64_t>(static_cast<uint64_t>(lo) + rng() % (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) + 1)); }; };
   const Type decimal{.kind = Kind::Decimal, .scale = 2};
   add("small", decimal, 0, within(0, 9));
   add("negative", decimal, 3, within(-300, 300));

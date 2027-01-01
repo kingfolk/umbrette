@@ -480,24 +480,8 @@ bool checkSql(const Catalog& catalog, std::string_view text) {
   WorkerPool pool;
   bool ok = true;
   forEachStatement(text, [&](std::string_view statement) {
-    std::optional<Lines> printed;
-    Lines want;
-    const auto check = [&](const sql::Options& options, const std::string& what) {
-      const sql::CompiledSql query(compiler, catalog, statement, options);
-      for (WorkerPool* p : {&WorkerPool::serial(), &pool}) {
-        Lines got = printResult(query.run(*p), *p);
-        if (!printed) printed = got;
-        std::ranges::sort(got); // rows without an order can come in any
-        if (want.empty()) want = got;
-        if (got != want) throw std::runtime_error(std::format("with {} and {} workers there is another result for\n{}", what, p->size(), statement));
-      }
-    };
     try {
-      for (Strategy s : kStrategies) check({.strategy = s}, std::format("strategy {}", name(s)));
-      check({.planner = {.searchOrder = false}}, "joins as they are written");
-      check({.planner = {.fuse = false}}, "groups outside of joins");
-      check({.planner = {.arrays = false}}, "groups in hash tables");
-      for (const std::string& line : *printed) std::println("{}", line);
+      for (const std::string& line : sql::runInAllWays(compiler, catalog, statement, pool)) std::println("{}", line);
     } catch (const std::exception& e) {
       std::println("error: {}", e.what());
       ok = false;

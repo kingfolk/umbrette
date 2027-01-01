@@ -366,12 +366,45 @@ def split(output):
     return results
 
 
+def duckdb(script):
+    return subprocess.run(["duckdb", "-no-agent", "-list", "-noheader", "-nullvalue", "NULL"], input=script, capture_output=True, text=True)
+
+
+class Report:
+    def __init__(self):
+        self.matches = 0
+        self.problems = []
+        self.contradictions = []  # queries where DuckDB agrees only without its optimizer
+        self.failures = []  # queries that DuckDB ends with an error, such as an overflow
+        self.unsupported = []  # pairs of a message and the query
+
+    def add(self, other):
+        self.matches += other.matches
+        for name in ("problems", "contradictions", "failures", "unsupported"):
+            getattr(self, name).extend(getattr(other, name))
+
+
+def compare(want, got, kinds, complete):
+    """The first rows that differ, or None."""
+    if not complete:
+        # By the exact values first, because the others can be rounded in another way.
+        def key(row):
+            pairs = list(zip(row.split("|"), kinds))
+            return [x for x, k in pairs if k != "double"], ["%.6f" % float(x) if x != "NULL" else x for x, k in pairs if k == "double"]
+        want, got = sorted(want, key=key), sorted(got, key=key)
+    for i in range(max(len(want), len(got))):
+        if i >= min(len(want), len(got)) or not same(want[i], got[i], kinds):
+            return f"{len(want)} rows in DuckDB, {len(got)} here, first difference in row {i}:\n  duckdb   {want[i:i + 1]}\n  umbrette {got[i:i + 1]}"
+    return None
+
+
 def check(seed, count, binary):
     r = random.Random(seed)
     tables = make_tables(r)
     queries = Queries(r, tables)
     texts = [queries.query() for _ in range(count)]
     script = "".join(f".print #query {i}\n{q};\n" for i, (q, _, _) in enumerate(texts))
+    report = Report()
     with tempfile.TemporaryDirectory() as tmp:
         setup = ""
         for t in tables:
@@ -383,56 +416,61 @@ def check(seed, count, binary):
             setup += t.ddl() + ";\n"
             if t.rows:
                 setup += f"copy {t.name} from '{path}' (header false, auto_detect false, quote '\"', escape '\"', delim ',', null '', allow_quoted_nulls false);\n"
-        theirs = subprocess.run(["duckdb", "-no-agent", "-list", "-noheader", "-nullvalue", "NULL"], input=setup + script, capture_output=True, text=True)
+        theirs = duckdb(setup + script)
         ours = subprocess.run([binary, "check", os.path.join(tmp, "db")], input=script, capture_output=True, text=True)
         if "#query 0" not in theirs.stdout:
-            return [f"seed {seed}: DuckDB: {theirs.stderr[:500]}"], 0, {}
-    a, b = split(theirs.stdout), split(ours.stdout)
-    problems, compared, unsupported = [], 0, {}
-    failed = theirs.stderr.count("Error:")
-    for i, (q, kinds, complete) in enumerate(texts):
-        want, got = a.get(i, []), b.get(i)
-        if got is None:
-            problems.append(f"seed {seed}, query {i}: umbrette ended with {ours.returncode}: {ours.stderr[:300]}\n  {q}")
-            break
-        if got and got[0].startswith("error: "):
-            if "another result" in got[0]:
-                problems.append(f"seed {seed}, query {i}: {got[0]}\n  {q}")
-            unsupported[got[0][7:110]] = (unsupported.get(got[0][7:110], (0,))[0] + 1, f"seed {seed}: {q}")
-            continue
-        if not want and got and failed:
-            continue  # an error in DuckDB, such as an overflow
-        limit = int(q.split(" limit ")[1].split()[0]) if " limit " in q else None
-        if limit is not None and len(want) > limit:
-            continue  # DuckDB 2.0.1 forgets the limit if one side of a join is empty and the order is constant
-        compared += 1
-        if not complete:
-            # By the exact values first, because the others can be rounded in another way.
-            key = lambda row: ([x for x, k in zip(row.split("|"), kinds) if k != "double"], ["%.6f" % float(x) if x != "NULL" else x for x, k in zip(row.split("|"), kinds) if k == "double"])
-            want, got = sorted(want, key=key), sorted(got, key=key)
-        if len(want) != len(got) or not all(same(x, y, kinds) for x, y in zip(want, got)):
-            first = next((n for n, (x, y) in enumerate(zip(want, got)) if not same(x, y, kinds)), min(len(want), len(got)))
-            problems.append(f"seed {seed}, query {i}: {len(want)} rows in DuckDB, {len(got)} here, first difference in row {first}:\n  duckdb   {want[first:first + 1]}\n  umbrette {got[first:first + 1]}\n  {q}")
-    return problems, compared, unsupported
+            report.problems.append(f"seed {seed}: DuckDB: {theirs.stderr[:500]}")
+            return report
+        a, b = split(theirs.stdout), split(ours.stdout)
+        for i, (q, kinds, complete) in enumerate(texts):
+            where = f"seed {seed}, query {i}"
+            want, got = a.get(i, []), b.get(i)
+            if got is None:
+                report.problems.append(f"{where}: umbrette ended with {ours.returncode}: {ours.stderr[:300]}\n  {q}")
+                break
+            if got and got[0].startswith("error: "):
+                if "another result" in got[0]:
+                    report.problems.append(f"{where}: {got[0]}\n  {q}")
+                else:
+                    report.unsupported.append((got[0][7:110], f"{where}: {q}"))
+                continue
+            difference = compare(want, got, kinds, complete)
+            if difference:
+                # DuckDB 2.0.1 loses a LIMIT or HAVING now and then if one side of a join is empty. That is only its
+                # mistake if it says so itself without its optimizer.
+                alone = duckdb(f"{setup}pragma disable_optimizer;\n.print #query 0\n{q};\n")
+                if "Error" in alone.stderr:
+                    report.failures.append(f"{where}: {alone.stderr.strip()[:200]}\n  {q}")
+                    continue
+                if compare(split(alone.stdout)[0], got, kinds, complete) is None:
+                    report.contradictions.append(f"{where}: {q}")
+                    continue
+                report.problems.append(f"{where}: {difference}\n  {q}")
+                continue
+            report.matches += 1
+    return report
 
 
 def main():
     first, end = int(sys.argv[1]), int(sys.argv[2])
     count = int(sys.argv[3]) if len(sys.argv) > 3 else 100
     binary = sys.argv[4] if len(sys.argv) > 4 else os.path.join(ROOT, "build/umbrette")
-    compared, problems, unsupported = 0, [], {}
+    total = Report()
     with ThreadPoolExecutor(4) as pool:
-        for found, n, missing in pool.map(lambda seed: check(seed, count, binary), range(first, end)):
-            compared += n
-            problems += found
-            for what, (times, example) in missing.items():
-                unsupported[what] = (unsupported.get(what, (0,))[0] + times, example)
-    for p in problems[:20]:
+        for report in pool.map(lambda seed: check(seed, count, binary), range(first, end)):
+            total.add(report)
+    for p in total.problems[:20]:
         print(p)
-    for what, (times, example) in sorted(unsupported.items(), key=lambda x: -x[1][0])[:25]:
-        print(f"not supported, {times} times: {what}\n    {example[:300]}")
-    print(f"{compared} queries match DuckDB, {len(problems)} do not, {sum(t for t, _ in unsupported.values())} are not supported")
-    sys.exit(1 if problems else 0)
+    for p in total.failures[:5]:
+        print("DuckDB fails:", p)
+    messages = {}
+    for what, example in total.unsupported:
+        messages.setdefault(what, []).append(example)
+    for what, examples in sorted(messages.items(), key=lambda x: -len(x[1]))[:25]:
+        print(f"not supported, {len(examples)} times: {what}\n    {examples[0][:300]}")
+    print(f"{total.matches} queries match DuckDB, {len(total.problems)} do not, {len(total.unsupported)} are not supported; "
+          f"DuckDB contradicts itself in {len(total.contradictions)} and fails in {len(total.failures)}")
+    sys.exit(1 if total.problems or total.unsupported else 0)
 
 
 if __name__ == "__main__":

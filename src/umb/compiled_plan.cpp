@@ -1582,6 +1582,7 @@ private:
     const ir::ValueId entry = fn_->at(table.offset, table.entry.stride(), position, p.isMeasured() ? 0 : ir::kInside);
     const auto put = [&](const Handle& field, uint8_t bytes, ir::ValueId v) {
       if (field != p.present || build.duplicates != Duplicates::Refuse) return fn_->store(entry, table.entry.offsetOf(field), bytes, v);
+      if (!fn_->range(v).hi) v = fn_->constant(1); // no row gets here, such as with a join on 1 = 2
       fn_->assume(v, {1, UINT64_MAX});
       fn_->claim(entry, table.entry.offsetOf(field), bytes, v);
     };

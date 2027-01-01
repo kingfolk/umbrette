@@ -171,6 +171,39 @@ void testManyMatches(WorkerPool& pool) {
   }
 }
 
+/// The groups of Q3 can be in the entries of the join, unless an order is there twice.
+void testGroupsInJoin(WorkerPool& pool) {
+  constexpr int kOrders = 3000, kLines = 12'000;
+  const auto dayOf = [](int order, int copy) { return 1 + (order + copy) % 28; };
+  const auto orders = [&](int copies) {
+    std::string text;
+    for (int i = 0; i < kOrders * copies; ++i) text += std::format("{},1995-03-{:02}\n", i % kOrders, dayOf(i % kOrders, i / kOrders));
+    return text;
+  };
+  std::string lines;
+  for (int i = 0; i < kLines; ++i) lines += std::format("{},{}.25\n", i * 7 % (kOrders + 50), i);
+  Database db(pool);
+  db.create("create table once (o bigint not null unique, day date not null)", orders(1));
+  db.create("create table twice (o bigint not null, day date not null)", orders(2));
+  db.create("create table line (l bigint not null, price decimal(12, 2) not null)", lines);
+  for (const int copies : {1, 2}) {
+    const std::string query = std::format("select l, sum(price), day from {}, line where o = l and day < date '1995-03-15' group by l, day", copies == 1 ? "once" : "twice");
+    std::map<std::pair<int, int>, int64_t> sums;
+    for (int i = 0; i < kLines; ++i)
+      for (int copy = 0; copy < copies; ++copy)
+        if (const int o = i * 7 % (kOrders + 50); o < kOrders && dayOf(o, copy) < 15) sums[{o, dayOf(o, copy)}] += i * 100 + 25;
+    Lines want;
+    for (const auto& [key, sum] : sums) want.push_back(std::format("{}|{}.{:02}|1995-03-{:02}", key.first, sum / 100, sum % 100, key.second));
+    std::vector<std::string> notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.notes = &notes}});
+    const bool fused = std::ranges::any_of(notes, [](const std::string& n) { return n.contains("in the entries of the join"); });
+    check(fused == (copies == 1), std::format("{} orders with the same key, and the groups are {}in the join", copies, fused ? "" : "not "));
+    Lines got = sql::runInAllWays(db.compiler(), db.catalog(), query, pool);
+    std::ranges::sort(got), std::ranges::sort(want);
+    check(got == want, std::format("{} orders with the same key: {} groups instead of {}", copies, got.size(), want.size()));
+  }
+}
+
 /// More columns, tables and sums than there are registers, and than a small plan has room for without allocating.
 void testWidePlans(WorkerPool& pool) {
   constexpr int kColumns = 80, kTables = 12, kRows = 5000, kGroups = 40, kSmall = 30;
@@ -260,6 +293,13 @@ void testErrors(WorkerPool& pool) {
   db.expectError("select a from t t2 t3", "line 1, column 20: ", "expected the end");
   db.expectError("select nothing(a) from t", "line 1, column 8: ", "no function nothing");
   db.expectError("select a from t where a in (select a, s from t x)", "line 1, column 25: ", "one column");
+  db.expectError("select s, count(*) from t group by rollup (s)", "line 1, column 36: ", "rollup is not supported");
+  db.expectError("select s, count(*) from t group by grouping sets ((s), ())", "line 1, column 36: ", "grouping is not supported");
+  db.expectError("select sum(a) over (order by a) from t", "line 1, column 15: ", "window functions are not supported");
+  db.expectError("select count(*) filter (where a > 1) from t", "line 1, column 17: ", "filter is not supported");
+  db.expectError("select a from t union select a from t", "line 1, column 17: ", "union is not supported");
+  db.expectError("select x.a from t x left join t y on x.a < y.a", "", "an outer join is only supported with equalities");
+  db.expectError("select x.a from t x full join t y on x.a = y.a", "line 1, column 21: ", "full outer join is not supported");
   db.expectError("", "line 1, column 1: ", "");
   db.expectError("select " + std::string(5000, '(') + "a" + std::string(5000, ')') + " from t", "line 1, column ", "nested too deeply");
 }
@@ -288,6 +328,7 @@ void testSql(WorkerPool& pool) {
   testCsv();
   testQueries(pool);
   testManyMatches(pool);
+  testGroupsInJoin(pool);
   testWidePlans(pool);
   testErrors(pool);
   testLifetime();

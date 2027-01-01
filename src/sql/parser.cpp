@@ -305,6 +305,8 @@ private:
     if (accept("where")) s.where = expression();
     if (accept("group")) {
       need("by");
+      for (const char* several : {"rollup", "cube", "grouping"})
+        if (isWord(several) && (isSymbol("(", 1) || isWord("sets", 1))) fail(std::format("{} is not supported", several));
       if (accept("all")) s.groupByAll = true;
       else s.groupBy = expressions();
     }
@@ -581,6 +583,11 @@ private:
     return make(e);
   }
   const Expr* call(Expr& e) {
+    const Expr* made = plainCall(e);
+    if (isSymbol("(", 1) && (isWord("over") || isWord("filter"))) fail(isWord("over") ? "window functions are not supported" : "filter is not supported");
+    return made;
+  }
+  const Expr* plainCall(Expr& e) {
     e.kind = Kind::Call;
     if (accept(")")) return make(e);
     e.distinct = accept("distinct");

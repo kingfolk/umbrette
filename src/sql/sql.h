@@ -1,6 +1,8 @@
 #pragma once
 // From the text of a query to code that runs.
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,7 +21,7 @@ struct Timings {
 };
 struct Options {
   PlannerOptions planner = {};
-  Strategy strategy = Strategy::VectorFilter;
+  std::optional<Strategy> strategy = {};  // else the planner chooses
   std::string* explanation = nullptr; // gets the plan
 };
 
@@ -33,6 +35,7 @@ public:
   /// Of the columns of the result.
   const std::vector<std::string>& names() const { return names_; }
   const plan::CompiledPlan& plan() const { return *plan_; }
+  Strategy strategy() const { return strategy_; }
 
 private:
   std::vector<std::string> names_;
@@ -40,10 +43,19 @@ private:
   std::vector<TableData> data_;
   std::vector<std::shared_ptr<const void>> owners_; // of dictionaries
   std::unique_ptr<plan::CompiledPlan> plan_;
+  Strategy strategy_;
 };
 
-/// The rows as text. Runs the query with each strategy and without each of the planner's choices, both with one worker and
-/// with those of `pool`, and throws std::runtime_error if the results differ. Only the order of the rows may.
+/// Something that is forced instead of what the planner would choose.
+struct Way {
+  const char* name;
+  Options options;
+};
+/// Each strategy, and each choice of the planner made in another way.
+std::span<const Way> allWays();
+
+/// The rows as text. Runs the query in all ways, both with one worker and with those of `pool`, and throws
+/// std::runtime_error if the results differ. Only the order of the rows may.
 Lines runInAllWays(Compiler& compiler, const Catalog& catalog, std::string_view text, WorkerPool& pool);
 
 } // namespace umb::sql

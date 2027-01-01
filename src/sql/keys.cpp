@@ -65,6 +65,7 @@ void Query::forEachUnique(const Relation& r, const std::function<void(std::span<
     f(columns);
   };
   if (b.groups) addAll(b.keys);
+  if (!b.unique.empty()) addAll(b.unique);
   if (b.distinct) addAll(b.select);
 }
 

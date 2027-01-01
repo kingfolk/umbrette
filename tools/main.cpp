@@ -548,6 +548,44 @@ void explainSql(const Catalog& catalog, std::string_view text) {
   });
 }
 
+/// Times what the planner has chosen and all that it has not, as long as that is another plan.
+void timeChoices(const Catalog& catalog, std::string_view text, int repeats) {
+  Compiler compiler;
+  WorkerPool pool;
+  forEachStatement(text, [&](std::string_view statement) {
+    struct Candidate {
+      const char* name;
+      std::unique_ptr<sql::CompiledSql> query;
+      std::array<std::vector<uint64_t>, 2> runs = {};
+      double peak = 0;
+    };
+    std::vector<Candidate> all;
+    std::vector<std::string> plans;
+    const auto add = [&](const char* name, sql::Options options) {
+      std::string plan;
+      options.explanation = &plan;
+      auto query = std::make_unique<sql::CompiledSql>(compiler, catalog, statement, options);
+      plan += umb::name(query->strategy());
+      if (std::ranges::contains(plans, plan)) return;
+      plans.push_back(std::move(plan));
+      all.push_back({name, std::move(query)});
+    };
+    add("as planned", {});
+    for (const sql::Way& way : sql::allWays()) add(way.name, way.options);
+    for (int i = 0; i < repeats; ++i) // in turns, so that all see the same noise
+      for (Candidate& c : all)
+        for (const bool many : {false, true}) {
+          if (many) memoryPeak(true);
+          const uint64_t start = nowNs();
+          c.query->run(many ? pool : WorkerPool::serial());
+          c.runs[many].push_back(nowNs() - start);
+          if (many) c.peak = static_cast<double>(memoryPeak()) / 1e6;
+        }
+    std::println("{:<36} {:>9} {:>9} {:>9}", "median ms", "1 worker", std::format("{} workers", pool.size()), "peak MB");
+    for (Candidate& c : all) std::println("{:<36} {:9.2f} {:9.2f} {:9.1f}", c.name, percentile(c.runs[0], .5) / 1e6, percentile(c.runs[1], .5) / 1e6, c.peak);
+  });
+}
+
 int usage() {
   std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
@@ -558,6 +596,7 @@ int usage() {
                        "       umbrette check <dir> [sql]             run them in all ways, which have to agree\n"
                        "       umbrette explain <dir> [sql]           print the plans\n"
                        "       umbrette times <dir> [runs]            time each step of the queries from stdin\n"
+                       "       umbrette choices <dir> [runs]          time them with each choice of the planner, and without it\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
@@ -596,7 +635,7 @@ int main(int argc, char** argv) try {
   const std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 2) return usage();
   preferPerformanceCores();
-  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity") ? std::max(1, std::stoi(args[2])) : 31;
+  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity" || args[0] == "times" || args[0] == "choices") ? std::max(1, std::stoi(args[2])) : 31;
   if (args[0] == "import" && args.size() == 3)
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
   if (args[0] == "create" && args.size() == 3) return createTable(args[1], args[2]), 0;
@@ -609,6 +648,7 @@ int main(int argc, char** argv) try {
     return 0;
   }
   if (args[0] == "times") return timeSql(Catalog(args[1]), readAll(std::cin), repeats), 0;
+  if (args[0] == "choices") return timeChoices(Catalog(args[1]), readAll(std::cin), repeats), 0;
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;
   for (const auto queries : {tpchQueries(), layoutQueries(), planQueries()})

@@ -82,12 +82,16 @@ public:
   const void* load(uint32_t column) const;
   /// How many different values the column has, at most and probably not much less.
   uint64_t distinct(uint32_t column) const;
+  /// Whether neighboring rows mostly have values that are close to each other, such as in a table that is sorted by them.
+  /// Looks only at some rows.
+  bool isClustered(uint32_t column) const;
 
 private:
   struct Column {
     ColumnSource source;
     std::once_flag once;
     LoadedColumn loaded;
+    std::atomic<uint8_t> clustered = 0; // 1 if not, 2 if so, and 0 if nobody has asked yet
   };
   static uint64_t nextVersion();
   /// Positions of the texts that f makes of those in a column, in a dictionary of all of them.

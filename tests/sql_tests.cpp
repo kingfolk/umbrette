@@ -130,6 +130,111 @@ void testQueries(WorkerPool& pool) {
   db.expect("select sum(v) * 0.5, avg(v), min(v) / 4, sum(v / 0) from f", "4.500|1.500000|-1.500000|NULL\n");
 }
 
+/// A join with many more rows than its inputs: every pair of rows that match comes exactly once, rows without a match and
+/// those whose key is null come as the kind of join says, and that for results of many batches.
+void testManyMatches(WorkerPool& pool) {
+  constexpr int kRows = 1500, kKeys = 12;
+  const auto keyOf = [](int id, int salt) { // null for every 11th row, and some keys that the other side does not have
+    return id % 11 == 0 ? -1 : id * salt % (kKeys + salt % 5);
+  };
+  const auto csv = [&](int salt) {
+    std::string text;
+    for (int id = 0; id < kRows; ++id) {
+      const int key = keyOf(id, salt);
+      text += key < 0 ? std::format("{},,{}\n", id, id % 4) : std::format("{},{},{}\n", id, key, id % 4);
+    }
+    return text;
+  };
+  Database db(pool);
+  db.create("create table l (a bigint not null unique, k bigint, m bigint not null)", csv(7));
+  db.create("create table r (b bigint not null unique, j bigint, n bigint not null)", csv(13));
+  for (const bool composite : {false, true}) {
+    const auto match = [&](int a, int b) { return keyOf(a, 7) >= 0 && keyOf(a, 7) == keyOf(b, 13) && (!composite || a % 4 == b % 4); };
+    Lines inner, left, semi, anti;
+    for (int a = 0; a < kRows; ++a) {
+      bool found = false;
+      for (int b = 0; b < kRows; ++b)
+        if (match(a, b)) inner.push_back(std::format("{}|{}", a, b)), found = true;
+      if (!found) left.push_back(std::format("{}|NULL", a));
+      (found ? semi : anti).push_back(std::format("{}", a));
+    }
+    check(inner.size() > 20 * kRows && !anti.empty(), "there are many matches, and rows without any");
+    left.insert(left.end(), inner.begin(), inner.end());
+    const std::string on = composite ? "k = j and m = n" : "k = j";
+    for (auto& [query, want] : {std::pair<std::string, Lines&>{"select a, b from l, r where " + on, inner}, {"select a, b from l left join r on " + on, left},
+                                {"select a from l where exists (select * from r where " + on + ")", semi},
+                                {"select a from l where not exists (select * from r where " + on + ")", anti}}) {
+      Lines got = sql::runInAllWays(db.compiler(), db.catalog(), query, pool);
+      std::ranges::sort(got), std::ranges::sort(want);
+      check(got == want, std::format("{}: {} rows instead of {}", query, got.size(), want.size()));
+    }
+  }
+}
+
+/// More columns, tables and sums than there are registers, and than a small plan has room for without allocating.
+void testWidePlans(WorkerPool& pool) {
+  constexpr int kColumns = 80, kTables = 12, kRows = 5000, kGroups = 40, kSmall = 30;
+  const auto value = [](int row, int column) { // -1 is null. Every third column has the keys of a small table, and some others
+    return column % 3 == 0 && row % 7 == column % 7 ? -1 : (row * (column + 3) + column) % (column % 3 == 1 ? kSmall + 3 : 1000);
+  };
+  Database db(pool);
+  std::string definition = "create table wide (g bigint not null";
+  for (int c = 0; c < kColumns; ++c) definition += std::format(", c{} bigint{}", c, c % 3 ? " not null" : "");
+  std::string csv;
+  for (int r = 0; r < kRows; ++r) {
+    csv += std::format("{}", r % kGroups);
+    for (int c = 0; c < kColumns; ++c) csv += value(r, c) < 0 ? "," : std::format(",{}", value(r, c));
+    csv += "\n";
+  }
+  db.create(definition + ")", csv);
+  for (int t = 0; t < kTables; ++t) {
+    std::string rows;
+    for (int k = 0; k < kSmall; ++k) rows += std::format("{},{}\n", k, k * (t + 2));
+    db.create(std::format("create table t{} (k{} bigint not null unique, v{} bigint not null)", t, t, t), rows);
+  }
+  const auto list = [](int n, auto&& item) {
+    std::string all;
+    for (int i = 0; i < n; ++i) all += (i ? ", " : "") + item(i);
+    return all;
+  };
+
+  std::string rows, groups, sums;
+  for (int c = 0; c < kColumns; ++c) rows += (c ? "|" : "") + (value(17, c) < 0 ? "NULL" : std::to_string(value(17, c)));
+  db.expect("select " + list(kColumns, [](int c) { return std::format("c{}", c); }) + std::format(" from wide where g = 17 and c1 = {} and c2 = {}", value(17, 1), value(17, 2)) + " order by c4 limit 1", rows + "\n");
+
+  for (int g = 0; g < kGroups; ++g) {
+    groups += std::to_string(g);
+    for (int c = 0; c < kColumns; ++c) {
+      int64_t sum = 0;
+      int most = -1;
+      for (int r = g; r < kRows; r += kGroups)
+        if (const int v = value(r, c); v >= 0) sum += v, most = std::max(most, v);
+      groups += c % 2 ? std::format("|{}", sum) : std::format("|{}", most);
+    }
+    groups += "\n";
+  }
+  db.expect("select g, " + list(kColumns, [](int c) { return std::format("{}(c{})", c % 2 ? "sum" : "max", c); }) + " from wide group by g order by g", groups);
+
+  // Every join drops rows, and the sums need what all of them have found.
+  std::array<int64_t, kTables> totals{};
+  int64_t count = 0;
+  for (int r = 0; r < kRows; ++r) {
+    bool all = true;
+    for (int t = 0; t < kTables; ++t) all &= value(r, 3 * t + 1) < kSmall;
+    if (!all) continue;
+    ++count;
+    for (int t = 0; t < kTables; ++t) totals[static_cast<size_t>(t)] += value(r, 3 * t + 1) * (t + 2);
+  }
+  check(count > 100 && count < kRows, "the joins drop some rows");
+  std::string query = "select count(*), " + list(kTables, [](int t) { return std::format("sum(v{})", t); }) + " from wide, " + list(kTables, [](int t) { return std::format("t{}", t); });
+  sums = std::to_string(count);
+  for (int t = 0; t < kTables; ++t) {
+    query += std::format(" {} c{} = k{}", t ? "and" : "where", 3 * t + 1, t);
+    sums += std::format("|{}", totals[static_cast<size_t>(t)]);
+  }
+  db.expect(query, sums + "\n");
+}
+
 void testErrors(WorkerPool& pool) {
   Database db(pool);
   db.create("create table t (a bigint, s varchar, day date, ok boolean)", "1,x,2000-01-01,true\n2,y,2001-01-01,false\n");
@@ -182,6 +287,8 @@ void testLifetime() {
 void testSql(WorkerPool& pool) {
   testCsv();
   testQueries(pool);
+  testManyMatches(pool);
+  testWidePlans(pool);
   testErrors(pool);
   testLifetime();
 }

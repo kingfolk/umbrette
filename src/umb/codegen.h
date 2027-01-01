@@ -157,9 +157,12 @@ Pred notLike(Val<Enum<kNames>> v, std::string_view pattern) {
 }
 /// The year of a date.
 inline Val<Year> year(Val<Date> v) {
-  static const auto kYears = [] {
-    std::array<uint8_t, 4096> years;
-    for (uint64_t day = 0; day < years.size(); ++day) years[day] = static_cast<uint8_t>(std::min(yearOf(Date{day}).raw, Year::kMax));
+  static constexpr auto kYears = [] { // made by the C++ compiler, because it takes longer than compiling a query
+    std::array<uint8_t, 4096> years{};
+    size_t day = 0;
+    for (uint64_t year = 0; year <= Year::kMax; ++year)
+      for (const size_t end = year < Year::kMax ? date(static_cast<int>(1993 + year), 1, 1).raw : years.size(); day < end; ++day)
+        years[day] = static_cast<uint8_t>(year);
     return years;
   }();
   return map<Year>(v, [](Date d) { return Year{kYears[d.raw]}; });
@@ -339,7 +342,7 @@ public:
   /// Adds an entry for the current row. Its other fields start as zero.
   template <class Entry>
   Place<Entry> insert(HashTable<Entry> State::*table, Val<typename Entry::Key> key) const {
-    const Place<Entry> entry(fn_, fn_->insert(offsetOf(table), sizeof(Entry), kKeyBytes<Entry>));
+    const Place<Entry> entry(fn_, fn_->insert(offsetOf(table), sizeof(Entry), kKeyBytes<Entry>, Mergeable<Entry>));
     fn_->store(entry.address(), offsetof(EntryHeader, key), kKeyBytes<Entry>, key.id());
     return entry;
   }
@@ -446,8 +449,8 @@ public:
   Pipeline& operator=(Pipeline&&) = delete;
   inline ~Pipeline();
 
-  /// Runs over the whole table and adds to `state`. Run a pipeline only once per state: the proof that
-  /// its sums cannot overflow counts on it.
+  /// Runs over the whole table and adds to `state`. Several pipelines may add to the same fields. If sums in the
+  /// entries of a table could then exceed 64 bits without a check, this throws; see `compile`.
   Status run(const TableView<Table>& table, State& state, WorkerPool& pool = WorkerPool::serial()) const {
     static_assert(std::is_standard_layout_v<State> && sizeof(State) % sizeof(uint64_t) == 0);
     static_assert(columnCount<Table> <= 32);
@@ -473,14 +476,17 @@ public:
   ~Compiler();
   Compiler(const Compiler&) = delete;
 
-  /// `plan(Scan<Table, State>)` describes the pipeline.
+  /// `plan(Scan<Table, State>)` describes the pipeline. `bounds` tells how large sums can be after the pipelines
+  /// that run before it, and takes note of this one. Without it, tables are taken to hold no sums yet.
   template <class Table, class State, class Plan>
-  Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan) {
+  Pipeline<Table, State> compile(uint64_t maxRows, Strategy strategy, Plan&& plan, ir::SumBounds* bounds = nullptr) {
     arena_.release();
     ir::Function fn(&arena_, maxRows);
     plan(Scan<Table, State>(&fn));
+    fn.boundSums(bounds ? *bounds : ir::SumBounds{});
     fn.countUses();
     const PipelineCode code = publish(fn, strategy);
+    if (bounds) bounds->add(fn.tables());
     if (onCompile) onCompile(Table::kName, fn);
     return {this, code, maxRows};
   }

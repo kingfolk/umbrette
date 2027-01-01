@@ -16,6 +16,7 @@
 
 #include "queries/program.h"
 #include "queries/q6.h"
+#include "queries/tiny.h"
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -44,30 +45,6 @@ void preferPerformanceCores() {
 double percentile(std::vector<uint64_t>& v, double p) {
   std::ranges::sort(v);
   return static_cast<double>(v[static_cast<size_t>(p * static_cast<double>(v.size() - 1))]);
-}
-
-/// A table with a single row of the smallest values.
-template <class Table>
-TableView<Table> oneRow() {
-  struct ShortText { // laid out like a column file
-    uint32_t begin = sizeof(uint32_t) * 2, end = 0;
-    std::array<char, 32> characters{};
-  };
-  static auto row = std::apply(
-      []<class... C>(const C&...) {
-        return std::tuple<std::conditional_t<std::same_as<typename C::Logical, Text>, ShortText, typename C::Storage>...>{};
-      },
-      Table::columns());
-  typename TableView<Table>::Pointers pointers{};
-  [&]<size_t... I>(std::index_sequence<I...>) {
-    const auto fill = [](const auto& column, auto& value) -> const void* {
-      if constexpr (std::same_as<std::remove_cvref_t<decltype(value)>, ShortText>) value.end = value.begin + column.minLength;
-      else if constexpr (!std::same_as<std::remove_cvref_t<decltype(value)>, ShortString>) value = column.min;
-      return &value;
-    };
-    ((pointers[I] = fill(std::get<I>(Table::columns()), std::get<I>(row))), ...);
-  }(std::make_index_sequence<columnCount<Table>>());
-  return TableView<Table>::check(pointers, 1);
 }
 
 /// One column that is being imported. Writes to a temporary file, which `finish` renames.
@@ -246,14 +223,29 @@ void dump(const Query& query, Strategy strategy) {
   query.compile(compiler, tables, strategy, 0);
 }
 
-/// First compilation of this process, from the plan to the end of a run over one row. Prints nanoseconds.
-void cold(const Query& query) {
-  const Tpch tables{oneRow<Region>(), oneRow<Nation>(), oneRow<Supplier>(), oneRow<Customer>(),
-                    oneRow<Part>(), oneRow<Partsupp>(), oneRow<Orders>(), oneRow<Lineitem>()};
+/// What happens only once in a process, in ns.
+struct FirstTimes {
+  uint64_t setup = 0, compile = 0, run = 0;
+};
+
+/// Makes the first compiler of this process, compiles the query with strategy C and runs it on one thread.
+FirstTimes firstTimes(const Query& query, const Tpch& tables) {
   const uint64_t start = nowNs();
   Compiler compiler;
-  query.compile(compiler, tables, Strategy::VectorFilter, 0)->run(WorkerPool::serial());
-  std::println("{}", nowNs() - start);
+  const uint64_t made = nowNs();
+  const auto compiled = query.compile(compiler, tables, Strategy::VectorFilter, 0);
+  const uint64_t ready = nowNs();
+  const Lines lines = compiled->run(WorkerPool::serial());
+  const uint64_t end = nowNs();
+  if (lines.empty() || lines[0] == "NULL") throw std::runtime_error("no row passed the filters, so this measures nothing");
+  return {made - start, ready - made, end - ready};
+}
+
+/// The first times over a handful of rows. As every process has only one of each, scripts/bench_cold.py starts many.
+void cold(const Query& query) {
+  const TinyTpch tiny;
+  const FirstTimes first = firstTimes(query, tiny.view());
+  std::println("{} {} {}", first.setup, first.compile, first.run);
 }
 
 /// Compiles the query again and again and returns the times in ns.
@@ -267,28 +259,42 @@ std::vector<uint64_t> compileTimes(const Query& query, Compiler& compiler, const
   return times;
 }
 
-void bench(const Query& query, const Tpch& tables, int repeats) {
+/// `loading` is how long it took to map the columns and to check their values.
+void bench(const Query& query, const Tpch& tables, uint64_t loading, int repeats) {
+  const FirstTimes first = firstTimes(query, tables); // before anything else warms up
+  std::println("once per process (ms)\n  map and check the columns                  {:9.3f}\n  make the compiler                          {:9.3f}\n"
+               "  first compilation, strategy C              {:9.3f}\n  first execution, strategy C, 1 worker      {:9.3f}",
+               static_cast<double>(loading) / 1e6, static_cast<double>(first.setup) / 1e6, static_cast<double>(first.compile) / 1e6,
+               static_cast<double>(first.run) / 1e6);
+
   Compiler compiler;
-  std::println("compile with a warm context, 10000 runs (us)   P50     P99");
+  std::println("\ncompile with a warm context, 10000 runs (us)   P50     P99   pipelines   bytes");
   for (Strategy s : kStrategies) {
     auto times = compileTimes(query, compiler, tables, s, 10'000);
-    std::println("  {:42} {:5.2f}   {:5.2f}", name(s), percentile(times, .5) / 1e3, percentile(times, .99) / 1e3);
+    size_t pipelines = 0, bytes = 0;
+    compiler.onCompile = [&](const char*, const ir::Function& fn) { ++pipelines, bytes += compiler.lastCode().size_bytes() + fn.mapBytes().size(); };
+    query.compile(compiler, tables, s, 0);
+    compiler.onCompile = nullptr;
+    std::println("  {:42} {:5.2f}   {:5.2f}   {:9}   {:5}", name(s), percentile(times, .5) / 1e3, percentile(times, .99) / 1e3, pipelines, bytes);
   }
 
   struct Variant {
     std::string name;
+    unsigned workers;
     std::function<Lines()> run;
     std::vector<uint64_t> times = {};
   };
   std::vector<Variant> variants;
-  for (const Baseline& b : query.baselines) variants.emplace_back(b.name, [&] { return b.run(tables); });
+  for (const Baseline& b : query.baselines) variants.emplace_back(b.name, 1, [&] { return b.run(tables); });
   std::vector<std::unique_ptr<CompiledQuery>> compiled;
   for (Strategy s : kStrategies) compiled.push_back(query.compile(compiler, tables, s, 0));
-  for (size_t i = 0; i < compiled.size(); ++i)
-    variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), [&, i] { return compiled[i]->run(WorkerPool::serial()); });
+  WorkerPool all;
+  for (WorkerPool* pool : {&WorkerPool::serial(), &all})
+    for (size_t i = 0; i < compiled.size(); ++i)
+      variants.emplace_back(std::format("JIT {}", name(kStrategies[i])), pool->size(), [&, i, pool] { return compiled[i]->run(*pool); });
   const Lines expected = query.reference ? query.reference(tables, 0) : compiled[0]->run(WorkerPool::serial());
   const uint64_t rows = tables.lineitem.rows(); // most queries read it
-  std::println("\nexecute, {} lineitems, {} runs (ms)       min   median   ns/lineitem", rows, repeats);
+  std::println("\nexecute, {} lineitems, {} runs (ms)   workers      min   median   ns/lineitem", rows, repeats);
   for (int i = 0; i < repeats; ++i) { // take turns, so that other load on the machine hits all of them
     for (Variant& v : variants) {
       const uint64_t start = nowNs();
@@ -299,7 +305,7 @@ void bench(const Query& query, const Tpch& tables, int repeats) {
   }
   for (Variant& v : variants) {
     const double median = percentile(v.times, .5), best = static_cast<double>(v.times.front());
-    std::print("  {:36} {:7.2f}  {:7.2f}", v.name, best / 1e6, median / 1e6);
+    std::print("  {:36} {:9}  {:7.2f}  {:7.2f}", v.name, v.workers, best / 1e6, median / 1e6);
     if (rows) std::print("  {:7.2f}", best / static_cast<double>(rows));
     std::println("");
   }
@@ -419,7 +425,8 @@ int usage() {
                        "       umbrette sql <query>                   print the same in SQL (see scripts/check.sh)\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
-                       "       umbrette cold <query>                  time the first compilation of the process, in ns\n"
+                       "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
+                       "                                              the compiler, compile, execute (see scripts/bench_cold.py)\n"
                        "       umbrette dump <query> [strategy 0-3]   print IR and machine code as assembler input\n"
                        "       umbrette tpch <dir> [runs]             measure all queries\n"
                        "       umbrette selectivity <dir> [runs]      time Q6 from 1% to 98% matching rows");
@@ -432,11 +439,13 @@ int command(std::string_view verb, const Query& query, const std::vector<std::st
   if (verb == "cold") return cold(query), 0;
   if (verb == "dump") return dump(query, kStrategies.at(static_cast<size_t>(number(2, 0)))), 0;
   if (args.size() < 3) return usage();
+  const uint64_t start = nowNs();
   const TpchFiles files(args[2], query.columns);
+  const uint64_t loading = nowNs() - start;
   const Tpch tables = files.view();
   if (verb == "sweep") return sweep(query, tables), 0;
   if (verb == "scaling") return scaling(query, tables, std::max(1, number(3, 31))), 0;
-  if (verb == "bench") return bench(query, tables, std::max(1, number(3, 31))), 0;
+  if (verb == "bench") return bench(query, tables, loading, std::max(1, number(3, 31))), 0;
   if (verb != "run") return usage();
   Compiler compiler;
   WorkerPool pool;

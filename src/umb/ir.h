@@ -6,7 +6,8 @@
 //
 // Every value carries the range it can take. This one mechanism does three jobs: a range that is a
 // single point is a constant, a predicate whose outcome the range decides folds away, and a sum
-// whose worst case fits 64 bits needs no overflow check.
+// whose worst case fits 64 bits needs no overflow check. The worst case of a sum takes in everything that
+// changes the same field: other sums and counts of the pipeline, and what earlier pipelines left there.
 #include <cstdint>
 #include <memory_resource>
 #include <optional>
@@ -69,7 +70,33 @@ struct Table {
   uint32_t stateOffset;
   uint32_t entryBytes; // of new entries, 0 if the pipeline only looks up
   bool dense;
+  bool merged = false; // the runtime may add up new entries with the same key
+  // Filled in by boundSums(), for the field of an entry for which they are worst:
+  uint64_t added = 0;         // the most by which the pipeline raises it, or UINT64_MAX
+  uint64_t room = UINT64_MAX; // the most that it may hold before, because the pipeline does not check every sum
 };
+
+/// How large the sums in the entries of each table can be after the pipelines so far. An estimate would not do:
+/// the next pipeline drops overflow checks because of it.
+class SumBounds {
+public:
+  uint64_t of(uint32_t stateOffset) const {
+    for (const Bound& b : bounds_)
+      if (b.stateOffset == stateOffset) return b.largest;
+    return 0;
+  }
+  /// Takes note of a pipeline that runs after the others.
+  void add(std::span<const Table> tables);
+
+private:
+  struct Bound {
+    uint32_t stateOffset;
+    uint64_t largest;
+  };
+  std::vector<Bound> bounds_; // only tables that have sums
+};
+/// The sum, or UINT64_MAX if that is too small.
+constexpr uint64_t addSaturating(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
 /// A sum in the entries of a dense table for which each worker has an array of its own. The runtime adds the
 /// arrays to the entries at the end. A count has one byte there, and when this is full, the generated code adds
@@ -87,7 +114,7 @@ inline constexpr uint32_t kState = UINT32_MAX;
 struct Inst {
   Op op;
   uint8_t bytes = 0;        // Load, Field, Store, Min, Max: element size
-  uint16_t checked : 1 = 0; // Sum: the total may exceed 64 bits
+  uint16_t checked : 1 = 0; // Sum, Count: the field may exceed 64 bits. Filled in by boundSums()
   uint16_t offset : 15 = 0;
   uint32_t a = 0, b = 0;
   uint32_t uses = 0; // filled in by countUses()
@@ -120,7 +147,8 @@ public:
   ValueId lookup(uint32_t tableOffset, ValueId key, uint8_t keyBytes);
   /// With `own`, the result may only be the target of `sum` and `count`, which then use arrays of the worker.
   ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, bool own = false);
-  ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes);
+  /// `merged`: entries with the same key are allowed, and the runtime may add up their fields.
+  ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged = false);
   ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   /// `target` is an address or {kState}.
@@ -131,6 +159,10 @@ public:
 
   /// Counts the uses reachable from a root; dead values end up with zero.
   void countUses();
+  /// Decides which sums and counts need an overflow check. `earlier` tells what the tables can hold already; the
+  /// fields of the state itself do not matter, because every worker starts from zero and the runtime checks when
+  /// it adds the workers up.
+  void boundSums(const SumBounds& earlier = {});
 
   uint64_t maxRows() const { return maxRows_; }
   std::span<const Inst> insts() const { return insts_; }
@@ -155,6 +187,8 @@ private:
   void accumulate(Inst inst);
   /// Whether both addresses lead to the same table.
   bool sameTable(uint32_t address, uint32_t other) const;
+  /// Where the table or array begins, in an entry of which the instruction changes a field; or kState.
+  uint32_t targetOf(const Inst& i) const;
 
   uint64_t maxRows_;
   bool unreachable_ = false; // a filter that is always false came before

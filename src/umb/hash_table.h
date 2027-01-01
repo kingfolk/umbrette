@@ -39,7 +39,8 @@ struct [[gnu::packed, gnu::aligned(4)]] WideHeader {
 static_assert(sizeof(EntryHeader) == 12 && sizeof(WideHeader) == 16);
 static_assert(offsetof(EntryHeader, key) == offsetof(WideHeader, key));
 
-/// Entries of this type can be merged: `static void merge(Entry& into, const Entry& from)`.
+/// Entries of this type can be merged: `static void merge(Entry& into, const Entry& from)`. Sums that it adds up
+/// need no check, because pipelines that could make them too large do not compile.
 template <class Entry>
 concept Mergeable = requires(Entry& into, const Entry& from) { Entry::merge(into, from); };
 
@@ -128,6 +129,7 @@ public:
   uint32_t stride = 1;
   bool wide = false;                                                // the keys have 64 bits
   void (*merge)(EntryHeader& into, const EntryHeader& from) = nullptr; // null if keys have to be unique
+  uint64_t sumBound = 0; // no sum in an entry is larger, as in a DenseTable
 
   static constexpr uint64_t kMerged = 1; // `next` of an entry that is no longer used; not an address
 

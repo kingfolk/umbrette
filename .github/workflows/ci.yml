@@ -31,6 +31,8 @@ jobs:
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
         run: for i in $(seq 1 22); do scripts/check.sh q$i 0.01; done
+      - name: Compare with DuckDB where sums are zero
+        run: scripts/gen_zero.sh 0.01 && for i in $(seq 1 22); do scripts/check.sh q$i 0.01-zero; done
 
   sanitizers:
     name: Tests with sanitizers (${{ matrix.sanitize }})
@@ -53,3 +55,5 @@ jobs:
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
         run: for i in $(seq 1 22); do scripts/check.sh q$i 0.01; done
+      - name: Compare with DuckDB where sums are zero
+        run: scripts/gen_zero.sh 0.01 && for i in $(seq 1 22); do scripts/check.sh q$i 0.01-zero; done

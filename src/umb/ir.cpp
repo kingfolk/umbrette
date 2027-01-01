@@ -4,6 +4,8 @@
 #include <format>
 #include <limits>
 
+#include "umb/hash_table.h"
+
 namespace umb::ir {
 
 namespace {
@@ -179,8 +181,8 @@ ValueId Function::at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, boo
   return append({.op = Op::At, .bytes = own, .offset = fieldOffset(entryBytes), .a = key.index, .b = tableOffset}, {0, kMax});
 }
 
-ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes) {
-  addTable({tableOffset, entryBytes, false});
+ValueId Function::insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged) {
+  addTable({tableOffset, entryBytes, false, merged});
   if (unreachable_) return constant(0);
   return append({.op = Op::Insert, .bytes = keyBytes, .offset = fieldOffset(entryBytes), .b = tableOffset}, {0, kMax});
 }
@@ -219,8 +221,7 @@ void Function::store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v)
 }
 
 void Function::sum(ValueId target, uint32_t offset, ValueId v) {
-  accumulate({.op = Op::Sum, .checked = !productFits(range(v).hi, maxRows_), .offset = fieldOffset(offset), .a = v.index,
-              .b = target.index});
+  accumulate({.op = Op::Sum, .offset = fieldOffset(offset), .a = v.index, .b = target.index});
 }
 
 void Function::count(ValueId target, uint32_t offset) {
@@ -233,6 +234,64 @@ void Function::extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, V
     throw CompileError("minimum and maximum need an entry that exists already");
   if (bytes < 4 || (bytes == 4 && range(v).hi > UINT32_MAX)) throw CompileError("value may not fit the field");
   accumulate({.op = op, .bytes = bytes, .offset = fieldOffset(offset), .a = v.index, .b = address.index});
+}
+
+uint32_t Function::targetOf(const Inst& i) const {
+  if (i.b == kState) return kState;
+  const Inst& address = insts_[i.b];
+  if (address.op != Op::Element) return address.b;
+  // `element` has moved the base by the smallest index. Two ways to index the same array can differ in that.
+  return static_cast<uint32_t>(static_cast<int32_t>(address.b) + static_cast<int64_t>(range({address.a}).lo) * address.offset);
+}
+
+void Function::boundSums(const SumBounds& earlier) {
+  using Bound = unsigned __int128; // wide enough for more terms than a pipeline can have, each at most 2^64
+  const auto product = [](uint64_t a, uint64_t b) { return std::min(Bound{a} * b, Bound{kMax} + 1); };
+  // The most by which all rows together raise the field. A row changes one entry of a table: keys are unique where
+  // entries are looked up. If a join ever passes on several matches, their number has to go in here.
+  const auto raises = [&](const Inst& i) -> Bound {
+    switch (i.op) {
+    case Op::Sum: return product(range({i.a}).hi, maxRows_);
+    case Op::Count: return maxRows_;
+    case Op::Store:
+    case Op::Max: // These replace the value, if need be a smaller one. But merging adds up what new entries hold.
+      if (i.bytes < 8) return 0;
+      if (insts_[i.b].op != Op::Insert) return range({i.a}).hi;
+      return i.offset == offsetof(EntryHeader, key) ? 0 : product(range({i.a}).hi, maxRows_); // nobody adds to a key
+    default: return 0;
+    }
+  };
+
+  Bound all = 0, allBefore = 0;
+  for (const Inst& i : insts_) all += raises(i);
+  for (const Table& t : tables_) allBefore += earlier.of(t.stateOffset);
+  const bool allFit = allBefore + all <= kMax; // nearly always, and then there is no need to look at each field
+  for (Inst& i : insts_) {
+    if (!raises(i)) continue;
+    const uint32_t target = targetOf(i);
+    Bound field = allFit ? all : 0;
+    if (!allFit)
+      for (const Inst& other : insts_)
+        if (raises(other) && targetOf(other) == target && other.offset == i.offset) field += raises(other);
+
+    const auto table = std::ranges::find(tables_, target, &Table::stateOffset); // none for the state and its arrays
+    const Bound before = table == tables_.end() ? 0 : earlier.of(target);
+    const bool adds = i.op == Op::Sum || i.op == Op::Count;
+    if (adds) i.checked = !allFit && before + field > kMax;
+    if (table == tables_.end()) continue;
+    if (i.checked && table->merged) throw CompileError("sums of entries that are merged have to fit 64 bits");
+    table->added = std::max(table->added, static_cast<uint64_t>(std::min(field, Bound{kMax})));
+    if (adds && !i.checked) table->room = std::min(table->room, static_cast<uint64_t>(kMax - field));
+  }
+}
+
+void SumBounds::add(std::span<const Table> tables) {
+  for (const Table& t : tables) {
+    if (!t.added) continue;
+    const auto known = std::ranges::find(bounds_, t.stateOffset, &Bound::stateOffset);
+    if (known == bounds_.end()) bounds_.push_back({t.stateOffset, t.added});
+    else known->largest = addSaturating(known->largest, t.added);
+  }
 }
 
 void Function::countUses() {
@@ -324,7 +383,7 @@ std::string Function::dump() const {
     case Op::Insert: out += std::format("%{} = insert [state+{}], {} bytes", n, i.b, unsigned{i.offset}); break;
     case Op::Store: out += std::format("store.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Sum: out += std::format("sum{} {}, %{}", i.checked ? ".checked" : "", target(i), i.a); break;
-    case Op::Count: out += std::format("count {}", target(i)); break;
+    case Op::Count: out += std::format("count{} {}", i.checked ? ".checked" : "", target(i)); break;
     case Op::Min: out += std::format("min.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     case Op::Max: out += std::format("max.u{} {}, %{}", i.bytes * 8, target(i), i.a); break;
     }

@@ -36,16 +36,16 @@ struct Q11 {
     });
   }
 
-  static Lines result(const State& state, const Tpch&, const Params& q) {
-    const __int128 limit = static_cast<__int128>(state.total.raw) * q.fraction.raw;
-    std::vector<std::pair<Dec<2>, uint64_t>> rows;
+  static Lines result(const State& state, const Tpch&, const Params& q, WorkerPool& pool) {
+    const Dec<2> limit{static_cast<uint64_t>(static_cast<unsigned __int128>(state.total.raw) * q.fraction.raw / 10'000'000'000)}; // rounded down
+    using Found = std::pair<Dec<2>, uint64_t>; // value and key of a part
     const auto parts = state.parts.entries();
-    for (uint64_t key = 0; key < parts.size(); ++key)
-      if (static_cast<__int128>(parts[key].value.raw) * 10'000'000'000 > limit) rows.emplace_back(parts[key].value, key);
+    auto rows = collect<Found>(pool, parts.size(), [&](uint64_t begin, uint64_t end, std::vector<Found>& found) {
+      for (uint64_t key = begin; key < end; ++key)
+        if (parts[key].value > limit) found.emplace_back(parts[key].value, key);
+    });
     std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    Lines lines;
-    for (const auto& [value, key] : rows) lines.push_back(std::format("{}|{}", key, toString(value)));
-    return lines;
+    return printLines(pool, rows, [](const Found& row) { return std::format("{}|{}", row.second, toString(row.first)); });
   }
 
   static std::vector<Params> parameterSets() {

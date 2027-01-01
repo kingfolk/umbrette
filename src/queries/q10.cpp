@@ -52,14 +52,20 @@ struct Q10 {
     });
   }
 
-  static Lines result(const State& state, const Tpch& t, const Params&) {
-    // Every sum is positive: a price is, and no discount is 100%.
-    std::vector<const CustomerEntry*> best;
-    for (const CustomerEntry& c : state.customers.entries())
-      if (c.revenue.raw && c.nation.raw) best.push_back(&c);
-    sortAndLimit(best, 20, [](const CustomerEntry* a, const CustomerEntry* b) { // entries are in the order of their keys
+  static Lines result(const State& state, const Tpch& t, const Params&, WorkerPool& pool) {
+    constexpr size_t kLimit = 20;
+    const auto before = [](const CustomerEntry* a, const CustomerEntry* b) { // entries are in the order of their keys
       return a->revenue != b->revenue ? a->revenue > b->revenue : a < b;
+    };
+    using Customers = std::vector<const CustomerEntry*>;
+    const auto customers = state.customers.entries();
+    auto best = collect<const CustomerEntry*>(pool, customers.size(), [&](uint64_t begin, uint64_t end, Customers& found) {
+      // Every sum is positive: a price is, and no discount is 100%.
+      for (const CustomerEntry& c : customers.subspan(begin, end - begin))
+        if (c.revenue.raw && c.nation.raw) found.push_back(&c);
+      sortAndLimit(found, kLimit, before);
     });
+    sortAndLimit(best, kLimit, before);
     Lines lines;
     for (const CustomerEntry* c : best) {
       const Row row = c->row.value();

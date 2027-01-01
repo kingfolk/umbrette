@@ -55,19 +55,36 @@ struct Q16 {
     });
   }
 
-  static Lines result(const State& state, const Tpch&, const Params&) {
-    std::vector<uint32_t> suppliers(kGroups<Maybe<Group>>);
-    state.offers.forEach([&](const Offer& o) { ++suppliers[Offer::Key{o.header.key}.first().raw]; });
-    std::vector<std::pair<uint32_t, uint64_t>> rows;
-    for (uint64_t g = 1; g < suppliers.size(); ++g)
-      if (suppliers[g]) rows.emplace_back(suppliers[g], g - 1);
-    std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    Lines lines;
-    for (const auto& [count, raw] : rows) {
-      const Group g{raw};
-      lines.push_back(std::format("{}|{}|{}|{}", g.get<0>().view(), g.get<1>().view(), g.get<2>().raw, count));
-    }
-    return lines;
+  static Lines result(const State& state, const Tpch&, const Params&, WorkerPool& pool) {
+    struct Suppliers {
+      uint32_t count;
+    };
+    std::vector<DenseTable<Suppliers>> counted(pool.size()); // by each worker, for all groups
+    pool.parallelFor(state.offers.size(), 1 << 12, [&](unsigned worker, uint64_t begin, uint64_t end) {
+      DenseTable<Suppliers>& groups = counted[worker];
+      if (!groups.access.entries) groups.reserve(maxRaw<Maybe<Group>>);
+      state.offers.forEachSpan(begin, end, [&](std::span<const Offer> offers) {
+        for (const Offer& o : offers)
+          if (o.header.next != HashTableBase::kMerged) ++groups[Offer::Key{o.header.key}.first().raw].count;
+      });
+    });
+    std::vector<std::span<const Suppliers>> counts; // of the workers that took part
+    for (const auto& groups : counted)
+      if (groups.access.entries) counts.push_back(groups.entries());
+
+    // One number per row, the count inverted above the group, so that sorting compares nothing but integers.
+    auto rows = collect<uint64_t>(pool, kGroups<Maybe<Group>>, [&](uint64_t begin, uint64_t end, std::vector<uint64_t>& found) {
+      for (uint64_t group = begin; group < end; ++group) {
+        uint32_t count = 0;
+        for (const auto groups : counts) count += groups[group].count;
+        if (count) found.push_back(uint64_t{~count} << 32 | group);
+      }
+    });
+    sortRows(pool, rows);
+    return printLines(pool, rows, [](uint64_t row) {
+      const Group g = *Maybe<Group>{row & UINT32_MAX};
+      return std::format("{}|{}|{}|{}", g.get<0>().view(), g.get<1>().view(), g.get<2>().raw, ~static_cast<uint32_t>(row >> 32));
+    });
   }
 
   static std::vector<Params> parameterSets() {

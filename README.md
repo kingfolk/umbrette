@@ -34,20 +34,20 @@ queries use strategy C, the validation parameters of the specification and a war
 | Q7 | 5 | 5.4 us | 6.13 | 52.0 | 1.92 | 16.8 | 18.7 | 128 |
 | Q8 | 8 | 7.8 us | 8.60 | 50.6 | 2.37 | 16.7 | 25.3 | 117 |
 | Q9 | 6 | 6.2 us | 14.9 | 180 | 4.42 | 49.8 | 76.6 | 534 |
-| Q10 | 4 | 3.4 us | 6.24 | 81.4 | 2.27 | 31.1 | 33.6 | 237 |
-| Q11 | 3 | 2.6 us | 0.96 | 9.09 | 0.45 | 4.92 | 3.98 | 21.8 |
+| Q10 | 4 | 3.4 us | 5.86 | 81.4 | 1.85 | 31.1 | 28.8 | 237 |
+| Q11 | 3 | 2.6 us | 0.98 | 9.09 | 0.33 | 4.92 | 3.28 | 21.8 |
 | Q12 | 2 | 2.3 us | 4.98 | 59.1 | 1.39 | 15.1 | 14.9 | 132 |
-| Q13 | 2 | 1.6 us | 21.3 | 174 | 4.71 | 51.6 | 58.6 | 430 |
+| Q13 | 2 | 1.6 us | 20.9 | 174 | 4.09 | 51.6 | 47.6 | 430 |
 | Q14 | 2 | 1.9 us | 1.64 | 40.2 | 0.70 | 14.2 | 7.11 | 115 |
 | Q15 | 2 | 1.6 us | 1.38 | 33.9 | 1.11 | 9.60 | 12.5 | 85.4 |
-| Q16 | 3 | 4.0 us | 4.76 | 29.7 | 3.97 | 17.1 | 15.1 | 94.8 |
+| Q16 | 3 | 4.0 us | 4.72 | 29.7 | 1.68 | 17.1 | 9.58 | 94.8 |
 | Q17 | 3 | 2.6 us | 10.1 | 52.9 | 1.99 | 14.8 | 23.1 | 122 |
 | Q18 | 3 | 2.4 us | 15.9 | 176 | 3.58 | 37.0 | 35.6 | 390 |
 | Q19 | 2 | 3.1 us | 1.65 | 51.7 | 0.77 | 18.3 | 7.93 | 101 |
 | Q20 | 6 | 6.0 us | 5.21 | 58.6 | 1.53 | 18.4 | 15.0 | 125 |
 | Q21 | 5 | 5.0 us | 23.9 | 121 | 5.67 | 32.6 | 101 | 286 |
 | Q22 | 3 | 4.7 us | 2.97 | 28.0 | 0.93 | 19.0 | 7.32 | 64.2 |
-| Sum | | | 189 | 1475 | 51.2 | 447 | 615 | 3620 |
+| Sum | | | 188 | 1475 | 47.7 | 447 | 593 | 3620 |
 
 umbrette reads columns that are mapped into memory and as narrow as their values, and somebody has written
 each plan by hand. DuckDB parses, plans and optimizes SQL, which takes up to 3 ms of its times, and reads its own
@@ -56,11 +56,11 @@ replace the other.
 `build/umbrette tpch data/sf1` and `scripts/bench_duckdb.py 1 8` print the columns.
 
 - umbrette is faster on every query: at SF1 by a factor of 2 to 31 with one thread and 3 to 24 with eight, and
-  at SF10 by 2 to 16 with eight. The geometric means are 9.2, 9.5 and 6.5.
+  at SF10 by 2 to 16 with eight. The geometric means are 9.3, 10.2 and 6.8.
 - Compiling takes 1 to 8 us for a whole query.
 - Q15 hardly gains from more than two workers, because like Q6 it is limited by memory.
-- Q16 hardly gains from more workers, because sorting and printing its 18,000 rows takes most of the time and
-  one thread does it.
+- Q16 hardly gains from more than four workers: for each row that goes into its hash table, an efficiency core
+  needs three times as long as a performance core.
 
 ## Build and run
 
@@ -159,18 +159,35 @@ adds to an array of its own, and the runtime adds the arrays to the table at the
 
 | Workers | Q13 SF1, shared | own | Q13 SF10, shared | own | Q15 SF1, shared | own | Q15 SF10, shared | own |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 21.3 | 20.9 | 263 | 217 | 1.52 | 1.37 | 16.5 | 16.0 |
-| 2 | 12.1 | 11.2 | 147 | 122 | 1.29 | 1.13 | 12.2 | 12.2 |
-| 4 | 7.3 | 6.1 | 82 | 72 | 1.18 | 1.10 | 12.0 | 12.2 |
-| 8 | 10.6 | 4.7 | 87 | 59 | 1.58 | 1.10 | 14.8 | 12.5 |
+| 1 | 21.3 | 20.9 | 256 | 212 | 1.52 | 1.37 | 16.5 | 16.0 |
+| 2 | 11.6 | 10.8 | 130 | 109 | 1.29 | 1.13 | 12.2 | 12.2 |
+| 4 | 6.8 | 5.7 | 68 | 60 | 1.18 | 1.10 | 12.0 | 12.2 |
+| 8 | 11.2 | 4.1 | 78 | 48 | 1.58 | 1.10 | 14.8 | 12.5 |
 
 The arrays have to be small. With a copy of the whole table for each worker, 12 MB for Q13 at SF10, four workers
-took 105 ms, because the copies do not fit the L2 cache together. Therefore an array holds nothing but the sums,
+took 33 ms longer, because the copies do not fit the L2 cache together. Therefore an array holds nothing but the sums,
 and a count has only one byte there: when it is full, the generated code adds 256 to the shared entry.
 
 The plan has to choose, because the number of rows that arrive is not known before. Q10 and Q11 have less than one
 row per entry. There, clearing and adding up the arrays takes longer than the atomic instructions: with eight
-workers at SF1, Q10 would take 2.8 ms instead of 2.3 and Q11 0.9 ms instead of 0.4.
+workers at SF1, Q10 would take 2.4 ms instead of 1.9 and Q11 0.8 ms instead of 0.3.
+
+### After the last pipeline
+
+C++ code looks for the rows of the result, sorts and prints them. As long as one thread did that, it took 76% of
+the time of Q16 with eight workers at SF1, 48% of Q11 and 22% of Q10. Now these steps are loops for all cores too:
+`collect`, `sortRows` and `printLines` in `src/queries/common.h`.
+
+Q13 also counts how many customers have the same number of orders. A hash table with an entry per customer for
+about 40 groups was slower with eight workers than with one. The number of orders is small, so it now is the index
+into an array. Median in ms with eight workers:
+
+| Query | SF1, before | after | SF10, before | after |
+|---|---|---|---|---|
+| Q10 | 2.25 | 1.85 | 33.4 | 28.8 |
+| Q11 | 0.41 | 0.33 | 3.9 | 3.3 |
+| Q13 | 4.64 | 4.09 | 58 | 48 |
+| Q16 | 3.97 | 1.68 | 15.3 | 9.6 |
 
 ## Joins
 

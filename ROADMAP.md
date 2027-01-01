@@ -194,7 +194,7 @@ as fast as by hand, but for Q21, which is 6% slower at SF10, and Q16, which take
   like any other for the generated code, but costs one pass over the rows.
 - A join passes on its matches in an inner loop of the generated code. There are no batches of pairs of rows, because no profile asked for them.
 - Plans say how to group and where to put tables. That SQL makes use of direct tables, shared groups and probes into
-  groups is part of M6. So is the choice that Q16 lacks, for groups that have hardly more than one row each.
+  groups is part of M6. The choice that Q16 lacks, for groups that have hardly more than one row each, is still missing.
 - Keys of a hashed join have at most 64 bits together, and those of groups in a hash table four words. Text and doubles cannot be keys.
 
 ### M5 SQL to native code
@@ -221,17 +221,31 @@ handwritten plans. Left for later milestones:
 
 ### M6 Physical optimization
 
-- [ ] Choose dense, dictionary-indexed, hash or streaming aggregation using key bounds, ordering,
+- [x] Choose dense, dictionary-indexed, hash or streaming aggregation using key bounds, ordering,
   expected groups, worker count and memory budget. Compare local arrays with shared atomic updates
   on Q13 and Q15, and scalar with vector filtering on Q1 and Q6.
-- [ ] Use bounded join-order search. Fuse Q3's aggregate into the orders table only when uniqueness,
+- [x] Use bounded join-order search. Fuse Q3's aggregate into the orders table only when uniqueness,
   functional dependencies and join multiplicity justify it. Keep the ordinary join and aggregate path.
-- [ ] Extend SQL coverage through subqueries, CTEs and complex grouping. Retain all 22 handwritten plans
+- [x] Extend SQL coverage through subqueries, CTEs and complex grouping. Retain all 22 handwritten plans
   as references and report unsupported cases explicitly as coverage grows.
 
 **Exit.** Explain each strategy choice and compare it with a forced alternative. Show Q3 taking the
 fused path and a duplicate-key variant taking the general path with correct results. Publish SQL
 coverage and time per stage for all 22 queries, including any remaining gaps.
+
+**Done.** `umbrette explain` says what the planner has chosen and why, and `umbrette choices` times it against every
+alternative. Q3 groups in the entries of its join. With orders that come twice it groups after the join, and both match
+a reference. All 22 queries run from SQL. The results are in [docs/measurements.md](docs/measurements.md). What was not reached:
+
+- **There is no streaming aggregation.** Rows in the order of a dense key go to an array, whose accesses are then
+  sequential. Keys that are in order but far apart still go to a hash table.
+- **Some queries are still slower than by hand.** Q21 and Q11 take more than twice as long, Q16 and Q10 about 1.7 times. Q21 reads lineitem
+  once for each of its two subqueries, where the handwritten plan reads it once for both. Q11 joins twice, for the groups and for their
+  total. Q16 puts groups with hardly more than one row each into a hash table that is merged.
+- **Q3 groups in its join whenever that is correct**, without comparing costs. This needs a quarter of the memory and is as fast with eight
+  workers, but with one worker a join and then groups takes half the time at SF10 (85 and 172 ms).
+- **Estimates know nothing about correlation.** They come from ranges and from how many different values a column has.
+- There is no `ROLLUP`, `CUBE` or `GROUPING SETS`, and no two different `DISTINCT` aggregates in a query. Each is an error that says so.
 
 ### M7 Prepared queries and reuse
 

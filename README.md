@@ -8,7 +8,7 @@ LLVM, no MLIR; [AsmJit](https://asmjit.com) is used as the instruction encoder o
 
 Status: all 22 queries of TPC-H, on one or several cores, with four ways to lower a filter from the same
 plan and IR. They exist as handwritten plans, which the tables below are about, and [in SQL](#sql), which becomes machine
-code in 4 to 43 microseconds.
+code in 4 to 42 microseconds.
 
 | Strategy | Lowering | Q6 | Q1 | Q3 |
 |---|---|---|---|---|
@@ -113,10 +113,10 @@ The text goes through four steps, all in one arena on the stack:
 
 | Step | Q6 | Q1 | Q3 | slowest | What it does |
 |---|---|---|---|---|---|
-| Parse | 0.8 us | 2.2 us | 1.5 us | 3.8 us | recursive descent to a syntax tree |
-| Bind | 0.8 us | 1.5 us | 2.7 us | 5.8 us | names and types; constants are folded, and every expression knows its range |
-| Plan | 0.7 us | 1.6 us | 2.0 us | 13.5 us | order of the joins, where to group and in what |
-| Compile | 1.6 us | 2.9 us | 4.5 us | 21.4 us | the plan as data to machine code, as below |
+| Parse | 0.8 us | 2.2 us | 1.6 us | 3.8 us | recursive descent to a syntax tree |
+| Bind | 0.8 us | 1.5 us | 2.5 us | 5.6 us | names and types; constants are folded, and every expression knows its range |
+| Plan | 0.8 us | 1.8 us | 2.9 us | 22.4 us | order of the joins, where to group and in what |
+| Compile | 1.6 us | 2.8 us | 4.2 us | 14.8 us | the plan as data to machine code, as below |
 
 - **Queries**: inner, left, semi and anti joins on equal keys, subqueries in `FROM`, `WHERE`, `IN` and `EXISTS`, also with
   references to the query around them, `WITH`, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, `CASE`, `LIKE`,
@@ -125,20 +125,34 @@ The text goes through four steps, all in one arena on the stack:
 - **Decimals are exact.** Their scale is part of the type, and a product has the sum of both. Sums have up to 128 bits.
   Other results that do not fit 64 bits end the query. Division always gives a double, and dividing by zero null, where
   DuckDB has an infinite number or nan.
-- **Joins** are ordered by a cost model with the number of different values of each column. A `GROUP BY` goes into the
-  entries of a hash table if the key of the join decides the group, as in the handwritten Q3.
+
+The planner estimates rows and nanoseconds from what the catalog knows: how many rows a table has, the range of each column
+and how many different values it has, which columns are unique, and whether neighboring rows have similar values.
+`explain` says what it has chosen and why.
+
+| Choice | Alternatives | What decides |
+|---|---|---|
+| Order of joins | all without cross products up to 12 relations, else as written | the cost of filling and probing each table, and of mispredicted branches. `a = c` is added if `a = b` and `b = c` |
+| Table of a join | hashed, or direct with an entry for each possible key | bytes to clear, cache misses, and whether the rows come in the order of the key |
+| Groups | an array for each worker; one that all share, with atomic updates; the same with sums of their own for each worker; a hash table | how many combinations of keys are possible, how many rows and groups there are, workers and the memory limit |
+| Join and `GROUP BY` of its key | the groups in the entries of the join, as in the handwritten Q3, or one after the other | the key of the join has to decide the group, and no row may have two partners |
+| `GROUP BY` over an outer join | before or after the join | before, if each group has a single row of the other side |
+| Groups of a subquery | all, or only those that somebody looks for | how many rows look for one, and how many the subquery reads |
+| Filters | vectors that select rows first, or a branch in the loop | vectors, unless nearly all rows stay |
 
 Two checks stand behind this. `scripts/check.sh` runs the 22 queries with all parameter sets. `scripts/check_random.py`
-makes tables with random types, scales, orders of columns and nulls, and random queries over them. Both compare the
-results of all strategies and of plans without the planner's choices, serial and parallel, with DuckDB.
+makes tables with random types, scales, orders of columns and nulls, and random queries over them. Both run each query with
+every choice forced the other way, serial and parallel, and compare all results with DuckDB. `build/umbrette choices data/sf1`
+times the same alternatives.
 
-Q1, Q3 and Q6 are as fast as written by hand. Others are not yet: Q13, Q17, Q18, Q20 and Q21 take 7 to 23 times as long with
-eight workers, because the planner does not know all tricks of the handwritten plans. [The measurements](docs/measurements.md)
-have all numbers.
+With eight workers, 15 of the 22 queries take at most 1.25 times as long as the handwritten plans at SF1, and Q1 and Q3 less. Q21
+and Q11 take about 2.5 times as long, because they read or join something twice that the handwritten plans do once. From text to
+code it is 4 to 42 us. All numbers are in [docs/measurements.md](docs/measurements.md).
 
-What is not there: outer joins to both sides, joins without an equal key, set operations, window functions, two
-different `DISTINCT` aggregates in one query, the smallest or largest double, comparing strings of different dictionaries,
-and keys of more than 64 bits in a join or 256 in a group.
+What is not there: outer joins to both sides or without an equal key, set operations, window functions, `ROLLUP`,
+`CUBE` and `GROUPING SETS`, `FILTER`, two different `DISTINCT` aggregates in one query, rounding, queries without
+`FROM`, subqueries in `SELECT` that depend on the query around them, the smallest or largest double, comparing strings
+of different dictionaries, and keys of more than 64 bits in a join or 256 in a group.
 
 ## Which strategy when
 

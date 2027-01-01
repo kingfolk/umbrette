@@ -5,17 +5,27 @@
 #include <cmath>
 #include <format>
 
+#include "umb/memory.h"
+
 namespace umb::sql {
 
 using namespace plan;
+using plan::Scan; // and not that of handwritten plans
 using Kind = Ex::Kind;
 using TypeKind = Type::Kind;
 using Exs = std::pmr::vector<const Ex*>;
 
 namespace {
 
-constexpr uint64_t kMaxGroupsInArray = 1 << 14; // each worker has an array
+constexpr double kMaxGroupsInArray = 1 << 14; // each worker has an array
+constexpr double kFewGroups = 1 << 12;        // for which such arrays are always good
 constexpr double kFewRows = 1000;
+constexpr double kMost = .9;            // of the rows
+constexpr double kMisprediction = 5;    // nanoseconds
+constexpr double kSmallTable = 1 << 18; // bytes, which fit a cache in any case
+constexpr double kRowsToAddUp = 4;       // for each possible group, if workers have arrays of their own, which are added up
+constexpr double kFewerRows = 10;        // how many times as many rows a subquery reads as there are keys, to make only the groups for these
+constexpr double kMostEmpty = 2;        // how many times as large as a hash table an array with all possible groups may be
 constexpr uint32_t kMaxSearched = 12; // relations of one block
 
 /// A value that both sides of a join have to have.
@@ -45,16 +55,25 @@ struct Source {
   std::span<const Ex* const> keys = {}; // Groups
   uint64_t determined = 0;            // Groups: relations of which all rows of a group have the same one
   bool second = false;                // Groups: of groups
+  Pipe* view = nullptr;               // Entry of groups: their pipeline as the probe sees it
 };
 /// A pipeline that is not finished.
 struct Pipe {
-  explicit Pipe(std::pmr::memory_resource* arena) : sources(arena) {}
+  explicit Pipe(std::pmr::memory_resource* arena) : sources(arena), passed(arena) {}
+  Pipe(const Pipe&) = delete; // the copy would not be in the arena
+  Pipe& operator=(const Pipe&) = default;
   NodeId node;
   std::pmr::vector<Source> sources;
   double rows = 0;         // estimated
-  uint32_t root = UINT32_MAX; // the relation whose rows these are, if a join adds no others
+  double perGroup = 1;     // rows in each group, if there are any
+  uint64_t roots = 0;      // the relations of which no row comes twice
   bool multiplies = false; // a join finds several partners
+  bool grows = false;      // so there can be more rows than in any table, also if they were kept since then
   bool scalar = false;     // there is one row, which another pipeline takes as parameters
+  NodeId through = {UINT32_MAX}; // the probe that finds the rows, if they are entries of a table
+  // If the rows are groups into which a probe can look: the node that has made them, and what was filtered since then.
+  NodeId groups = {UINT32_MAX};
+  std::pmr::vector<std::pair<Pipe*, const Ex*>> passed;
   uint64_t relations() const {
     uint64_t all = 0;
     for (const Source& s : sources) all |= s.relations;
@@ -62,7 +81,6 @@ struct Pipe {
   }
 };
 
-double log2of(double x) { return std::log2(std::max(x, 2.0)); }
 bool isDouble(const Ex* e) { return e->type.kind == TypeKind::Double; }
 /// How many values there can be, or 0 if they do not fit 64 bits.
 unsigned __int128 widthOf(const Ex* a, const Ex* b) {
@@ -72,13 +90,18 @@ unsigned __int128 widthOf(const Ex* a, const Ex* b) {
 class Planner {
 public:
   Planner(Query& query, const PlannerOptions& options, Plan& plan)
-      : q_(query), x_(query.expressions), options_(options), plan_(plan), arena_(query.arena), lists_(arena_), patterns_(arena_), finished_(arena_) {}
+      : q_(query), x_(query.expressions), options_(options), plan_(plan), arena_(query.arena), lists_(arena_), patterns_(arena_), finished_(arena_), tables_(arena_), equal_(arena_) {}
 
-  void run() {
+  Strategy run() {
     Pipe* p = planBlock(*q_.root, true);
     std::pmr::vector<ColumnId> columns(arena_);
     for (const Ex* e : q_.root->select) columns.push_back(*ownColumn(*p, e));
     plan_.output = plan_.add(Output{top_.index != UINT32_MAX ? top_ : p->node, plan_.list(columns)});
+    placeTables();
+    // Selecting rows with vectors first is a detour if nearly all of them stay.
+    const bool keepsMost = kept_ > filtered_ * kMost;
+    if (filtered_ > 0) note("filters: keep {:.0f}% of the rows, so {}", 100 * kept_ / filtered_, keepsMost ? "they are tested in the loop" : "vectors select them first");
+    return keepsMost ? Strategy::MergedBranch : Strategy::VectorFilter;
   }
 
 private:
@@ -87,7 +110,7 @@ private:
     if (options_.notes) options_.notes->push_back(std::format(text, std::forward<A>(args)...));
   }
   std::string nameOf(const Relation& r) const { return r.name.empty() ? std::format("subquery {}", r.id) : std::string(r.name); }
-  Pipe* newPipe(const Pipe& p) { return new (arena_->allocate(sizeof(Pipe), alignof(Pipe))) Pipe(p); }
+  Pipe* newPipe(const Pipe& p) { return &(*newPipe() = p); }
   Pipe* newPipe() { return new (arena_->allocate(sizeof(Pipe), alignof(Pipe))) Pipe(arena_); }
   template <class T>
   std::span<const T> keep(const std::pmr::vector<T>& v) {
@@ -101,6 +124,7 @@ private:
   Value of(ExprId id) { return {&plan_, id}; }
   ExprId constant(const Ex* e) { return plan_.add(Expr(Constant{e->type, {static_cast<uint64_t>(e->value)}, e->isNull})); }
   ExprId refer(ColumnId c, const Pipe& p) {
+    if (p.through.index != UINT32_MAX) c = plan_.add(plan::Column{p.through, FromEntry{c}});
     return p.scalar ? plan_.add(Expr(Scalar{c})) : plan_.add(Expr(ColumnRef{c}));
   }
 
@@ -112,6 +136,7 @@ private:
     case Kind::Unary: return e->unary != UnaryOp::IsNull && isStrict(e->a);
     case Kind::Map:
     case Kind::Test: return isStrict(e->a);
+    case Kind::Aggregate: return e->function != Function::Count && e->function != Function::CountRows;
     default: return false;
     }
   }
@@ -130,22 +155,29 @@ private:
           if (e->kind == Kind::Column && e->uses == s.relations) return value(*s.inner, s.block->select[e->column]);
           break;
         case Source::Kind::Entry:
-          if (e->uses & ~s.relations || e->aggregates) break;
+          if (e->uses & ~s.relations || (e->aggregates && !hasGroups(*s.inner))) break;
           if (s.mark != UINT32_MAX) {
             if (e->kind == Kind::Column) return refer(plan_.add(plan::Column{s.node, Found{}}), p);
             break;
           }
           if (s.optional && !isStrict(e)) break;
+          if (s.view) return value(*s.view, e);
           for (const KeyPair& k : s.pairs) // it is at hand already
             if (k.build == e && k.probe->lo >= e->lo && k.probe->hi <= e->hi) return value(p, k.probe);
-          return refer(plan_.add(plan::Column{s.node, FromEntry{plan_.add(plan::Column{s.build, Computed{value(*s.inner, e)}})}}), p);
+          return refer(plan_.add(plan::Column{s.node, FromEntry{keep(s.build, value(*s.inner, e), e)}}), p);
         case Source::Kind::Rows:
-          if (e->uses & ~s.relations) break;
+          if (e->uses & ~s.relations || (e->aggregates && !hasGroups(*s.inner))) break;
           return refer(plan_.add(plan::Column{s.node, Computed{value(*s.inner, e)}}), p);
         case Source::Kind::Groups: return ofGroup(p, s, e);
         }
       }
     return fromOperands(e, [&](const Ex* operand) { return value(p, operand); });
+  }
+  /// Whether there are aggregates in the rows of a pipeline.
+  static bool hasGroups(const Pipe& p) {
+    return std::ranges::any_of(p.sources, [](const Source& s) {
+      return s.kind == Source::Kind::Groups || ((s.kind == Source::Kind::Entry || s.kind == Source::Kind::Rows) && hasGroups(*s.inner));
+    });
   }
   template <class F>
   ExprId fromOperands(const Ex* e, F&& f) {
@@ -244,17 +276,166 @@ private:
       if (e->kind == Kind::Constant && !e->isNull && e->value) continue;
       predicates.push_back(value(p, e));
     }
-    if (!predicates.empty()) p.node = plan_.add(Filter{p.node, plan_.list(predicates)});
+    if (predicates.empty()) return;
+    p.node = plan_.add(Filter{p.node, plan_.list(predicates)});
+    if (p.groups.index != UINT32_MAX)
+      for (const Ex* e : conditions) p.passed.push_back({&p, e});
   }
-  void filter(Pipe& p, ExprId condition) { p.node = plan_.add(Filter{p.node, plan_.list(std::span(&condition, 1))}); }
+  void filter(Pipe& p, ExprId condition) { p.node = plan_.add(Filter{p.node, plan_.list(std::span(&condition, 1))}), p.groups = {UINT32_MAX}; }
 
   /// Keeps all rows and continues with them.
   Pipe* materialize(Pipe& p) {
     Pipe* next = newPipe();
     next->node = plan_.add(Collect{p.node});
-    next->rows = p.rows, next->root = p.root, next->multiplies = p.multiplies;
+    next->rows = p.rows, next->roots = p.roots, next->grows = p.grows;
     next->sources.push_back({.kind = Source::Kind::Rows, .relations = p.relations(), .node = next->node, .inner = &p});
     return next;
+  }
+
+  /// A pipeline of groups as a probe sees it that looks into them.
+  Pipe* seenThrough(NodeId probe, const Pipe& groups) {
+    Pipe* view = newPipe(groups);
+    view->through = probe;
+    for (Source& s : view->sources)
+      if (s.kind == Source::Kind::Block) s.inner = seenThrough(probe, *s.inner);
+    return view;
+  }
+  /// Whether a value of groups is null if there is no group.
+  static bool needsGroup(const Ex* e) {
+    if (e->kind == Kind::Aggregate || e->kind == Kind::Column) return true;
+    if (e->kind == Kind::Binary) return e->binary < BinaryOp::And && (needsGroup(e->a) || needsGroup(e->b));
+    return e->kind == Kind::Unary && e->unary != UnaryOp::IsNull && needsGroup(e->a);
+  }
+  /// Joins with groups by all of their keys: there is one for each row at most, and it can be found where it is. Returns
+  /// false if that is not possible.
+  bool lookUp(Pipe& p, Pipe& b, const std::pmr::vector<KeyPair>& pairs, Join join, const Ex* onlyIf) {
+    if (b.groups.index == UINT32_MAX || pairs.empty()) return false;
+    const NodeId groups = b.groups;
+    if (join == Join::Semi && !b.passed.empty()) join = Join::Inner;
+    if (join != Join::Inner && !b.passed.empty()) return false;
+    if (join == Join::Outer && b.sources[0].kind == Source::Kind::Block && !std::ranges::all_of(b.sources[0].block->select, needsGroup)) return false;
+    const auto* joined = std::get_if<GroupJoin>(&plan_.nodes[groups.index]);
+    const auto keys = joined ? joined->keys : std::get<Aggregate>(plan_.nodes[groups.index]).keys;
+    std::pmr::vector<ExprId> mine(keys.count, ExprId{UINT32_MAX}, arena_);
+    std::pmr::vector<KeyPair> found(arena_), rest(arena_);
+    for (const KeyPair& k : pairs) { // which of the keys is it?
+      uint32_t key = UINT32_MAX;
+      const ExprId v = value(b, k.build);
+      if (const auto* c = std::get_if<ColumnRef>(&plan_.exprs[v.index])) {
+        const plan::Column& column = plan_.columns[c->column.index];
+        if (const auto* own = std::get_if<GroupKey>(&column.value); own && column.node == groups) key = own->index;
+        if (const auto* entry = std::get_if<FromEntry>(&column.value); entry && joined && column.node == groups) {
+          const auto theirs = std::get<HashBuild>(plan_.nodes[std::get<GroupJoin>(plan_.nodes[groups.index]).build.index]).keys;
+          const auto* kept = std::get_if<Computed>(&plan_.columns[entry->kept.index].value);
+          for (uint32_t i = 0; i < theirs.count && kept; ++i)
+            if (plan_.exprLists[theirs.first + i] == kept->value) key = i;
+        }
+      }
+      if (key == UINT32_MAX || mine[key].index != UINT32_MAX || k.probe->type != k.build->type) {
+        rest.push_back(k);
+      } else {
+        mine[key] = value(p, k.probe), found.push_back(k);
+      }
+    }
+    std::erase_if(rest, [&](const KeyPair& k) {
+      const uint32_t n = equalAs(k.probe);
+      return n && n == equalAs(k.build) && std::ranges::any_of(found, [&](const KeyPair& x) { return equalAs(x.probe) == n && equalAs(x.build) == n; });
+    });
+    if (std::ranges::contains(mine, ExprId{UINT32_MAX}) || (join != Join::Inner && !rest.empty())) return false;
+    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(constant(x_.null(found[0].probe->type)))).id();
+    if (join == Join::Inner && isUnique(p, swapped(pairs))) p.roots |= b.roots;
+    p.node = plan_.add(HashProbe{p.node, groups, plan_.list(mine), join});
+    p.groups = {UINT32_MAX};
+    if (join == Join::Inner || join == Join::Outer || join == Join::Mark)
+      p.sources.push_back({.kind = Source::Kind::Entry, .relations = b.relations(), .node = p.node, .build = groups, .inner = &b, .optional = join == Join::Outer, .pairs = join == Join::Inner ? keep(found) : std::span<const KeyPair>(), .view = seenThrough(p.node, b)});
+    std::pmr::vector<ExprId> conditions(arena_);
+    for (const auto& [from, e] : b.passed) conditions.push_back(value(*seenThrough(p.node, *from), e));
+    for (const KeyPair& k : rest) conditions.push_back(value(p, x_.binary(BinaryOp::Equal, k.probe, k.build)));
+    if (!conditions.empty()) p.node = plan_.add(Filter{p.node, plan_.list(conditions)});
+    return true;
+  }
+
+  /// The relation whose table a pipeline reads, or read before its rows were kept.
+  static uint64_t readBy(const Pipe& p) {
+    if (p.sources.empty()) return 0;
+    const Source& s = p.sources[0];
+    return s.kind == Source::Kind::Table ? s.relations : s.kind == Source::Kind::Rows ? readBy(*s.inner) : 0;
+  }
+  /// Whether rows that follow each other in the table of this relation have keys that are close to each other.
+  bool isInOrder(const Ex* key, uint64_t relation) const {
+    if (key->kind != Kind::Column || key->uses != relation || key->column == Ex::kFound) return false;
+    const Relation& r = *q_.relations[key->relation];
+    return !r.block && q_.tables[r.table].table()->isClustered(key->column);
+  }
+  /// A table with the rows of a pipeline, in which `probes` rows of another one look for their keys.
+  NodeId addTable(const Pipe& rows, std::span<const ExprId> keys, std::span<const KeyPair> pairs, Duplicates duplicates, const Pipe& prober, double probes, bool hasGroups = false) {
+    const NodeId build = plan_.add(HashBuild{rows.node, plan_.list(keys), duplicates});
+    double combinations = 1, partners = rows.rows;
+    for (const KeyPair& k : pairs) combinations *= valuesOf(k.build), partners /= distinct(k.probe, k.build);
+    const bool single = pairs.size() == 1;
+    tables_.push_back({build, {.rows = std::max(rows.rows, 1.0), .combinations = combinations, .bytes = hasGroups ? 16.0 : 0.0, .probes = probes, .found = probes * std::min(partners, 1.0),
+                               .filledInOrder = single && isInOrder(pairs[0].build, readBy(rows)), .probedInOrder = single && isInOrder(pairs[0].probe, readBy(prober))}, pairs.empty() ? 0 : pairs[0].build->uses});
+    return build;
+  }
+  /// A column that the entries of a table keep.
+  ColumnId keep(NodeId build, ExprId v, const Ex* e) {
+    const size_t before = plan_.columns.size();
+    const ColumnId c = plan_.add(plan::Column{build, Computed{v}});
+    if (plan_.columns.size() != before)
+      if (const auto t = std::ranges::find(tables_, build, &Table::build); t != tables_.end()) t->size.bytes += bytesOf(e);
+    return c;
+  }
+  static double bytesOf(const Ex* e) {
+    if (e->type.kind == TypeKind::Text) return 4;
+    const double values = static_cast<double>(e->hi) - static_cast<double>(e->lo) + 2;
+    return isDouble(e) || values > 0x1p32 ? 8 : values > 0x1p16 ? 4 : values > 0x1p8 ? 2 : 1;
+  }
+
+  /// How many values its range has.
+  static double valuesOf(const Ex* e) { return static_cast<double>(e->hi) - static_cast<double>(e->lo) + 1; }
+
+  /// What is known about a table before it is there.
+  struct TableSize {
+    double rows, combinations; // of its keys
+    double bytes;              // of what an entry keeps
+    double probes, found;      // how many of them have a partner
+    bool filledInOrder = false, probedInOrder = false; // by key, more or less
+    double direct() const { return combinations * std::max(bytes, 1.0); }
+    double buckets() const { return std::exp2(std::ceil(std::log2(std::max(rows, 1.0))) + 1) * 8; }
+    double entries() const { return rows * (16 + bytes); }
+  };
+  /// Nanoseconds to get something out of that many bytes while the processor is busy with other rows, too.
+  static double access(double bytes) {
+    const double size = std::log2(std::max(bytes, 1.0));
+    return size < 17 ? .4 : size < 23 ? .4 + (size - 17) * .12 : std::min(1.1 + (size - 23) * .8, 5.0);
+  }
+  /// Nanoseconds of one worker to fill a table and to look for all keys in it, more or less.
+  static double costOfDirect(const TableSize& t) {
+    const double random = access(t.direct()), next = std::min(random, .5);
+    return t.direct() * .1 + t.rows * (1 + (t.filledInOrder ? next : random)) + t.probes * (.5 + (t.probedInOrder ? next : random));
+  }
+  static double costOfHashed(const TableSize& t, bool keeps = false) {
+    return t.rows * (5 + access(t.buckets()) + access(t.entries())) + t.probes * (1 + access(t.buckets())) + t.found * ((keeps ? 2 : 1) + access(t.entries()));
+  }
+  bool canBeDirect(const TableSize& t) const {
+    return options_.direct != Use::Never && t.combinations <= 0x1p31 && t.direct() <= static_cast<double>(memoryLimit()) / 8;
+  }
+  bool isBetterDirect(const TableSize& t) const {
+    return canBeDirect(t) && (options_.direct == Use::IfPossible || costOfDirect(t) <= costOfHashed(t));
+  }
+
+  /// Decides for each table between an entry for every possible key and a hash table, when all is known that it keeps.
+  void placeTables() {
+    for (const Table& t : tables_) {
+      auto& build = std::get<HashBuild>(plan_.nodes[t.build.index]);
+      if (build.duplicates == Duplicates::Keep || !canBeDirect(t.size)) continue;
+      const bool places = isBetterDirect(t.size);
+      if (places) build.placement = Placement::Direct;
+      if (options_.notes) {
+        const auto r = t.relations ? q_.relations[static_cast<size_t>(std::countr_zero(t.relations))] : nullptr;
+        note("table of {}: {}, about {:.0f} rows for {:.0f} keys and {:.0f} probes; direct {:.0f} KB and {:.0f} us, hashed {:.0f} KB and {:.0f} us", r ? nameOf(*r) : "one key", places ? "direct" : "hashed", t.size.rows, t.size.combinations, t.size.probes, t.size.direct() / 1024, costOfDirect(t.size) / 1e3, (t.size.buckets() + t.size.entries()) / 1024, costOfHashed(t.size) / 1e3);
+      }
+    }
   }
 
   List<ExprId> valuesOf(Pipe& p, std::span<const Ex* const> all) {
@@ -264,6 +445,55 @@ private:
   }
 
   /// Takes as many pairs as fit a key. The others stay in `pairs` behind them, and it returns how many it took.
+  /// Columns with the same number are equal in all rows where their relations are joined. 0 is for all others.
+  uint32_t equalAs(const Ex* e) const {
+    const auto at = std::ranges::find(equal_, e, &std::pair<const Ex*, uint32_t>::first);
+    return at == equal_.end() ? 0 : at->second;
+  }
+  /// Takes out the pairs that follow from those before them.
+  std::pmr::vector<KeyPair> takeImplied(std::pmr::vector<KeyPair>& pairs) {
+    std::pmr::vector<KeyPair> implied(arena_);
+    for (size_t i = 1; i < pairs.size() && !equal_.empty();) {
+      const uint32_t n = equalAs(pairs[i].probe);
+      if (n && n == equalAs(pairs[i].build) && std::ranges::any_of(pairs.begin(), pairs.begin() + static_cast<std::ptrdiff_t>(i), [&](const KeyPair& k) { return equalAs(k.probe) == n && equalAs(k.build) == n; }))
+        implied.push_back(pairs[i]), pairs.erase(pairs.begin() + static_cast<std::ptrdiff_t>(i));
+      else
+        ++i;
+    }
+    return implied;
+  }
+  /// Adds the equalities between columns that follow from others, so that any two of the relations can be joined first.
+  void deriveEqualities(Exs& where) {
+    std::pmr::vector<Exs> sets(arena_);
+    for (const Ex* e : where) {
+      if (!isEquality(e) || e->a->kind != Kind::Column || e->b->kind != Kind::Column || e->a->type != e->b->type || !canBeKey(e->a) || e->a->uses == e->b->uses) continue;
+      const auto setOf = [&](const Ex* c) { return std::ranges::find_if(sets, [&](const Exs& s) { return std::ranges::contains(s, c); }); };
+      auto a = setOf(e->a), b = setOf(e->b);
+      if (a == sets.end() && b == sets.end()) {
+        sets.push_back(Exs({e->a, e->b}, arena_));
+      } else if (a == sets.end()) {
+        b->push_back(e->a);
+      } else if (b == sets.end()) {
+        a->push_back(e->b);
+      } else if (a != b) {
+        a->insert(a->end(), b->begin(), b->end());
+        sets.erase(b);
+      }
+    }
+    for (const Exs& set : sets) {
+      uint64_t uses = 0;
+      for (const Ex* c : set) uses |= c->uses;
+      if (set.size() < 3 || set.size() > 8 || static_cast<size_t>(std::popcount(uses)) < set.size()) continue;
+      const auto number = static_cast<uint32_t>(equal_.empty() ? 1 : equal_.back().second + 1);
+      if (number > 63) return;
+      for (const Ex* c : set) equal_.push_back({c, number});
+      for (size_t i = 0; i < set.size(); ++i)
+        for (size_t k = 0; k < i; ++k)
+          if (std::ranges::none_of(where, [&](const Ex* e) { return isEquality(e) && ((e->a == set[i] && e->b == set[k]) || (e->a == set[k] && e->b == set[i])); }))
+            where.push_back(x_.binary(BinaryOp::Equal, set[k], set[i]));
+    }
+  }
+
   size_t choosePairs(std::pmr::vector<KeyPair>& pairs) {
     size_t n = 0;
     unsigned __int128 width = 1;
@@ -280,24 +510,29 @@ private:
   /// Joins with the rows of another pipeline. `pairs` is empty for all combinations.
   void probe(Pipe& p, Pipe* b, std::pmr::vector<KeyPair> pairs, Join join, bool single = false, const Ex* onlyIf = nullptr) {
     const bool passesOn = join == Join::Inner || join == Join::Outer;
-    std::pmr::vector<KeyPair> rest(arena_);
+    if (options_.lookUpGroups && lookUp(p, *b, pairs, join, onlyIf)) return;
+    p.groups = {UINT32_MAX};
+    std::pmr::vector<KeyPair> rest(arena_), known = join == Join::Inner ? takeImplied(pairs) : std::pmr::vector<KeyPair>(arena_);
     const size_t n = choosePairs(pairs);
     if (!pairs.empty() && n < pairs.size()) {
       if (join != Join::Inner && n < pairs.size()) throw SqlError("the keys of a join are not supported");
       rest.assign(pairs.begin() + static_cast<std::ptrdiff_t>(n), pairs.end());
       pairs.erase(pairs.begin() + static_cast<std::ptrdiff_t>(n), pairs.end());
     }
-    const bool unique = single || isUnique(*b, pairs);
+    std::erase_if(known, [&](const KeyPair& k) { return std::ranges::none_of(pairs, [&](const KeyPair& x) { return equalAs(x.probe) == equalAs(k.probe); }); });
+    known.insert(known.begin(), pairs.begin(), pairs.end()); // all that is equal if the keys are
+    const bool unique = single || isUnique(*b, known);
+    const uint64_t both = (unique ? p.roots : 0) | (join == Join::Inner && isUnique(p, swapped(known)) ? b->roots : 0);
     if (b->multiplies) b = materialize(*b);
     std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
     for (const KeyPair& k : pairs) mine.push_back(value(p, k.probe)), theirs.push_back(value(*b, k.build));
     if (pairs.empty()) mine.push_back(constant(x_.constant(typeOf<Dec<0>>(), 0))), theirs.push_back(mine[0]);
     if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(constant(x_.null(pairs.empty() ? typeOf<Dec<0>>() : pairs[0].probe->type)))).id();
-    const NodeId build = plan_.add(HashBuild{b->node, plan_.list(theirs), unique ? Duplicates::Refuse : passesOn ? Duplicates::Keep : Duplicates::Drop});
+    const NodeId build = addTable(*b, theirs, pairs, unique ? Duplicates::Refuse : passesOn ? Duplicates::Keep : Duplicates::Drop, p, p.rows);
     p.node = plan_.add(HashProbe{p.node, build, plan_.list(mine), join});
     if (passesOn || join == Join::Mark)
-      p.sources.push_back({.kind = Source::Kind::Entry, .relations = b->relations(), .node = p.node, .build = build, .inner = b, .optional = join == Join::Outer, .pairs = join == Join::Inner ? keep(pairs) : std::span<const KeyPair>()});
-    if (passesOn && !unique) p.multiplies = true;
+      p.sources.push_back({.kind = Source::Kind::Entry, .relations = b->relations(), .node = p.node, .build = build, .inner = b, .optional = join == Join::Outer, .pairs = join == Join::Inner ? keep(known) : std::span<const KeyPair>()});
+    if (passesOn) p.multiplies |= !unique, p.grows |= !unique || b->grows, p.roots = both;
     for (const KeyPair& k : rest) filter(p, std::array{x_.binary(BinaryOp::Equal, k.probe, k.build)});
   }
 
@@ -305,11 +540,11 @@ private:
 
   /// Whether each row of the pipeline has other values for these keys.
   bool isUnique(const Pipe& b, std::span<const KeyPair> pairs) {
-    if (b.multiplies || b.root == UINT32_MAX) return false;
     bool unique = false;
-    q_.forEachUnique(*q_.relations[b.root], [&](std::span<const Ex* const> columns) {
-      unique |= std::ranges::all_of(columns, [&](const Ex* c) { return std::ranges::any_of(pairs, [&](const KeyPair& k) { return k.build == c; }); });
-    });
+    for (uint64_t roots = b.roots; roots && !unique; roots &= roots - 1)
+      q_.forEachUnique(*q_.relations[static_cast<size_t>(std::countr_zero(roots))], [&](std::span<const Ex* const> columns) {
+        unique |= std::ranges::all_of(columns, [&](const Ex* c) { return std::ranges::any_of(pairs, [&](const KeyPair& k) { return k.build == c; }); });
+      });
     return unique;
   }
 
@@ -328,6 +563,17 @@ private:
   }
   double rowsOf(const Relation& r) const { return r.block ? estimated_[r.id] : static_cast<double>(q_.tables[r.table].table()->rows()); }
 
+  /// How many there are in both columns together, if the values of one are also in the other.
+  double distinct(const Ex* a, const Ex* b) {
+    if (isUniqueColumn(a)) return distinct(a); // and the other one can have gaps that it knows nothing about
+    if (isUniqueColumn(b)) return distinct(b);
+    return std::max(distinct(a), distinct(b));
+  }
+  bool isUniqueColumn(const Ex* e) const {
+    if (e->kind != Kind::Column || e->column == Ex::kFound) return false;
+    const Relation& r = *q_.relations[e->relation];
+    return !r.block && q_.tables[r.table].table()->schema().columns[e->column].unique;
+  }
   double selectivity(const Ex* e) {
     switch (e->kind) {
     case Kind::Constant: return e->isNull || !e->value ? 0 : 1;
@@ -347,18 +593,28 @@ private:
     switch (e->binary) {
     case BinaryOp::And: return selectivity(a) * selectivity(b);
     case BinaryOp::Or: return 1 - (1 - selectivity(a)) * (1 - selectivity(b));
-    case BinaryOp::Equal: return 1 / std::max(distinct(a), distinct(b));
-    case BinaryOp::NotEqual: return 1 - 1 / std::max(distinct(a), distinct(b));
+    case BinaryOp::Equal: return 1 / distinct(a, b);
+    case BinaryOp::NotEqual: return 1 - 1 / distinct(a, b);
     default: break;
     }
     if (isDouble(a) || (a->kind != Kind::Constant && b->kind != Kind::Constant)) return .4;
     const Ex *k = a->kind == Kind::Constant ? a : b, *v = k == a ? b : a;
+    if (v->kind == Kind::Aggregate && v->function != Function::Min && v->function != Function::Max && v->function != Function::Average && (!v->a || v->a->lo >= 0)) {
+      // A sum has no largest value that would say something, but what it is on average.
+      const double one = v->function == Function::Sum ? (static_cast<double>(v->a->lo) + static_cast<double>(v->a->hi)) / 2 : 1;
+      const double above = std::exp(-static_cast<double>(k->value) / std::max(one * perGroup_, 1.0));
+      return std::clamp(k == b ? 1 - above : above, 0.0, 1.0);
+    }
     const double width = static_cast<double>(v->hi) - static_cast<double>(v->lo) + 1;
     double below = (static_cast<double>(k->value) - static_cast<double>(v->lo) + ((e->binary == BinaryOp::LessEqual) == (k == b))) / width;
     below = std::clamp(below, 0.0, 1.0);
     return k == b ? below : 1 - below;
   }
   /// Of all these at once. Two bounds of one value are an interval.
+  double selectivity(std::span<const Ex* const> conditions, double perGroup) {
+    perGroup_ = std::max(perGroup, 1.0);
+    return selectivity(conditions);
+  }
   double selectivity(std::span<const Ex* const> conditions) {
     double all = 1;
     for (size_t i = 0; i < conditions.size(); ++i) {
@@ -391,20 +647,21 @@ private:
     uint64_t set = 0; // of relations
     double rows = 0, cost = 0;
     const Tree *probe = nullptr, *build = nullptr;
-    uint32_t root = 0;
+    uint64_t roots = 0; // the relations of which no row comes twice
     bool multiplies = false;
   };
   struct Edge {
     const Ex* condition;
     const Ex *a, *b;
     uint32_t ra, rb; // positions in `inner`
+    uint32_t equal;  // see equal_
   };
   /// What is known about a block while it is planned.
   struct Joins {
     explicit Joins(std::pmr::memory_resource* arena) : inner(arena), others(arena), leaves(arena), edges(arena), rest(arena), uniques(arena) {}
     Block* block = nullptr;
     std::pmr::vector<Relation*> inner, others;
-    std::pmr::vector<Pipe*> leaves; // of `inner`
+    std::pmr::vector<Pipe*> leaves; // of `inner`, and what was joined with them
     std::pmr::vector<Edge> edges;
     Exs rest;                       // conditions that are not applied yet
     std::array<uint32_t, 64> neighbors{}; // as positions
@@ -416,22 +673,29 @@ private:
     std::pmr::vector<Unique> uniques;
     uint32_t of(uint64_t relations) const { // as positions
       uint32_t set = 0;
-      for (uint32_t i = 0; i < inner.size(); ++i) set |= uint32_t{(relations & inner[i]->bit()) != 0} << i;
+      for (uint32_t i = 0; i < leaves.size(); ++i) set |= uint32_t{(relations & leaves[i]->relations()) != 0} << i;
       return set;
     }
   };
 
   const Tree* leafTree(const Joins& j, uint32_t i) {
-    Tree t{.set = uint64_t{1} << i, .rows = j.leaves[i]->rows, .root = i, .multiplies = j.leaves[i]->multiplies};
+    Tree t{.set = uint64_t{1} << i, .rows = j.leaves[i]->rows, .roots = uint64_t{1} << i, .multiplies = j.leaves[i]->multiplies};
     return newTree(t);
   }
   const Tree* newTree(const Tree& t) { return new (arena_->allocate(sizeof(Tree), alignof(Tree))) Tree(t); }
 
-  /// How many of all combinations of two relations fit together.
-  double matching(const Joins& j, uint32_t x, uint32_t y) {
+  /// How many of all combinations of two relations fit together. Columns in `counted` are known to be equal already.
+  double matching(const Joins& j, uint32_t x, uint32_t y, uint64_t& counted) {
     double all = 1;
-    for (const Edge& e : j.edges)
-      if ((e.ra == x && e.rb == y) || (e.ra == y && e.rb == x)) all /= std::max(distinct(e.a), distinct(e.b));
+    bool isKnown = false;
+    const uint64_t before = counted;
+    for (const Edge& e : j.edges) {
+      if (!((e.ra == x && e.rb == y) || (e.ra == y && e.rb == x))) continue;
+      const uint64_t bit = e.equal ? uint64_t{1} << (e.equal & 63) : 0;
+      if (before & bit) isKnown = true;
+      else all /= distinct(e.a, e.b), counted |= bit;
+    }
+    if (isKnown) return all;
     // Keys of several columns are not independent.
     for (const auto& u : j.uniques) {
       if (u.relation != x && u.relation != y) continue;
@@ -443,31 +707,64 @@ private:
     return all;
   }
   bool isUnique(const Joins& j, const Tree& build, uint64_t probe) const {
-    if (build.multiplies) return false;
     return std::ranges::any_of(j.uniques, [&](const Joins::Unique& u) {
-      if (u.relation != build.root) return false;
+      if (!(build.roots >> u.relation & 1)) return false;
       for (uint32_t i = 0; i < u.count; ++i)
         if (!(u.partners[i] & probe)) return false;
       return true;
     });
   }
+  /// The position of the relation that the pipeline reads.
+  static uint32_t readBy(const Tree& t) { return t.probe ? readBy(*t.probe) : static_cast<uint32_t>(std::countr_zero(t.set)); }
   Tree join(const Joins& j, const Tree& p, const Tree& b, double rows) const {
-    Tree t{.set = p.set | b.set, .rows = rows, .probe = &p, .build = &b, .root = p.root, .multiplies = p.multiplies};
+    Tree t{.set = p.set | b.set, .rows = rows, .probe = &p, .build = &b, .multiplies = p.multiplies};
     const bool unique = isUnique(j, b, p.set);
+    t.roots = (unique ? p.roots : 0) | (isUnique(j, p, b.set) ? b.roots : 0);
     t.multiplies |= !unique;
-    // Nanoseconds, more or less. Large tables do not fit the caches.
-    const double size = log2of(b.rows);
-    const double probing = size < 14 ? 1.5 : size < 18 ? 3 : 6, building = size < 14 ? 4 : size < 18 ? 8 : 14;
-    t.cost = p.cost + b.cost + b.rows * building + p.rows * probing + rows * (unique ? 1 : 4);
+    TableSize size{.rows = std::max(b.rows, 1.0), .combinations = 1, .bytes = 4, .probes = p.rows, .found = unique ? std::min(rows, p.rows) : rows};
+    uint64_t counted = 0;
+    uint32_t keys = 0;
+    for (const Edge& e : j.edges) {
+      const bool there = p.set >> e.ra & b.set >> e.rb & 1, back = p.set >> e.rb & b.set >> e.ra & 1;
+      if (!(there || back) || (e.equal && counted >> e.equal & 1)) continue;
+      size.combinations *= valuesOf(there ? e.b : e.a);
+      const Ex *probed = there ? e.a : e.b, *built = there ? e.b : e.a;
+      size.probedInOrder = isInOrder(probed, j.inner[readBy(p)]->bit()), size.filledInOrder = isInOrder(built, j.inner[readBy(b)]->bit());
+      ++keys;
+      if (e.equal) counted |= uint64_t{1} << e.equal;
+    }
+    if (keys > 1) size.probedInOrder = size.filledInOrder = false;
+    const double share = size.found / std::max(size.probes, 1.0);
+    t.cost = p.cost + b.cost + rows + size.probes * std::min(share, 1 - share) * kMisprediction + (unique && isBetterDirect(size) ? costOfDirect(size) : costOfHashed(size, !unique));
     if (b.multiplies) t.cost += b.rows * 6;
     return t;
   }
 
   double joinedRows(const Joins& j, const Tree& x, const Tree& y) {
     double rows = x.rows * y.rows;
-    for (uint64_t s = x.set; s; s &= s - 1) {
-      const auto i = static_cast<uint32_t>(std::countr_zero(s));
-      for (uint64_t t = j.neighbors[i] & y.set; t; t &= t - 1) rows *= matching(j, i, static_cast<uint32_t>(std::countr_zero(t)));
+    struct Pair {
+      uint32_t x, y;
+      double matching;
+    };
+    std::array<Pair, 32> pairs;
+    size_t n = 0;
+    const auto find = [&](auto&& f) {
+      for (uint64_t s = x.set; s; s &= s - 1) {
+        const auto i = static_cast<uint32_t>(std::countr_zero(s));
+        for (uint64_t t = j.neighbors[i] & y.set; t; t &= t - 1) {
+          const auto k = static_cast<uint32_t>(std::countr_zero(t));
+          uint64_t counted = 0;
+          f(Pair{i, k, matching(j, i, k, counted)});
+        }
+      }
+    };
+    if (equal_.empty()) {
+      find([&](const Pair& p) { rows *= p.matching; });
+    } else { // those who say the most come first, and the others only say what is new
+      find([&](const Pair& p) { n < pairs.size() ? void(pairs[n++] = p) : void(); });
+      std::ranges::sort(pairs.begin(), pairs.begin() + n, {}, &Pair::matching);
+      uint64_t counted = 0;
+      for (const Pair& p : std::span(pairs.data(), n)) rows *= matching(j, p.x, p.y, counted);
     }
     return std::max(rows, 1e-3);
   }
@@ -528,6 +825,17 @@ private:
   };
 
   const Tree* chooseOrder(Joins& j) {
+    const Tree* t = findOrder(j);
+    if (options_.notes && t->probe) note("joins: {}, {:.0f} us and about {:.0f} rows", orderOf(j, *t), t->cost / 1e3, t->rows);
+    return t;
+  }
+  /// Those who read come first, and then the tables they look into.
+  std::string orderOf(const Joins& j, const Tree& t) const {
+    if (!t.probe) return nameOf(*j.inner[static_cast<size_t>(std::countr_zero(t.set))]);
+    const std::string build = orderOf(j, *t.build);
+    return std::format("{} x {}", orderOf(j, *t.probe), t.build->probe ? "(" + build + ")" : build);
+  }
+  const Tree* findOrder(Joins& j) {
     const auto n = static_cast<uint32_t>(j.inner.size());
     if (n == 1) return leafTree(j, 0);
     for (const Edge& e : j.edges) j.neighbors[e.ra] |= 1u << e.rb, j.neighbors[e.rb] |= 1u << e.ra;
@@ -580,8 +888,9 @@ private:
     Pipe* p;
     if (r.block) {
       Pipe* inner = planBlock(*r.block, false);
+      if (std::ranges::any_of(r.block->select, [&](const Ex* e) { return e->uses & widened_; })) widened_ |= r.bit();
       p = newPipe();
-      p->node = inner->node, p->rows = inner->rows;
+      p->node = inner->node, p->rows = inner->rows, p->groups = inner->groups, p->passed = inner->passed;
       p->sources.push_back({.kind = Source::Kind::Block, .relations = r.bit(), .node = {}, .inner = inner, .block = r.block});
     } else {
       p = newPipe();
@@ -591,9 +900,11 @@ private:
     }
     if (estimated_.size() <= r.id) estimated_.resize(q_.relations.size());
     estimated_[r.id] = p->rows;
-    p->root = r.id;
+    p->roots = r.bit();
     if (!conditions.empty()) {
+      const double before = p->rows;
       p->rows *= selectivity(conditions);
+      if (!r.block) filtered_ += before, kept_ += p->rows;
       filter(*p, conditions);
     }
     return p;
@@ -603,25 +914,40 @@ private:
   Joins prepare(Block& block) {
     Joins j(arena_);
     j.block = &block;
-    for (Relation* r : block.relations) (r->join == Join::Inner ? j.inner : j.others).push_back(r);
-    if (j.inner.empty()) throw SqlError("a query needs a table");
-    if (j.inner.size() > 32) throw SqlError("a query can only join 32 tables");
+    Exs where(block.where, arena_);
+    std::pmr::vector<Relation*> subqueries(arena_); // that can be joined in any order
+    for (Relation* r : block.relations) (r->join != Join::Inner ? j.others : r->block && r->block->groups ? subqueries : j.inner).push_back(r);
+    if (j.inner.size() + subqueries.size() > 32) throw SqlError("a query can only join 32 tables");
+    if (j.inner.empty() && subqueries.empty()) throw SqlError("a query needs a table");
+    if (options_.deriveEqualities) deriveEqualities(where);
     Exs local(arena_);
-    std::pmr::vector<const Ex*> rest(arena_);
-    for (size_t i = 0; i < j.inner.size(); ++i) {
+    const auto addLeaf = [&] {
+      const size_t i = j.leaves.size();
       local.clear();
-      for (const Ex* e : block.where)
+      for (const Ex* e : where)
         if (e->uses == j.inner[i]->bit() || (!e->uses && i == 0)) local.push_back(e);
       j.leaves.push_back(leaf(*j.inner[i], local));
+    };
+    while (j.leaves.size() < j.inner.size()) addLeaf();
+    for (Relation* r : subqueries) { // the groups that a few rows need are best made for these
+      const auto few = std::ranges::find_if(j.leaves, [&](Pipe* p) {
+        settle(j, *p, false);
+        const On on = split(where, *r, p->relations());
+        if (!restricts(*p, *r, on) || !isUnique(*p, swapped(on.pairs))) return false;
+        std::erase_if(where, [&](const Ex* e) { return std::ranges::contains(on.inside, e) || std::ranges::contains(on.used, e); });
+        attachRestricted(*p, *r, on);
+        return true;
+      });
+      if (few == j.leaves.end()) j.inner.push_back(r), addLeaf();
     }
-    for (const Ex* e : block.where) {
+    for (const Ex* e : where) {
       if (!e->uses || (std::has_single_bit(e->uses) && j.of(e->uses))) continue;
       j.rest.push_back(e);
-      if (!isEquality(e) || !std::has_single_bit(e->a->uses) || !std::has_single_bit(e->b->uses) || e->a->uses == e->b->uses) continue;
+      if (!isEquality(e) || !std::has_single_bit(e->a->uses) || !std::has_single_bit(e->b->uses)) continue;
       const uint32_t a = j.of(e->a->uses), b = j.of(e->b->uses);
-      if (a && b) j.edges.push_back({e, e->a, e->b, static_cast<uint32_t>(std::countr_zero(a)), static_cast<uint32_t>(std::countr_zero(b))});
+      if (a && b && a != b) j.edges.push_back({e, e->a, e->b, static_cast<uint32_t>(std::countr_zero(a)), static_cast<uint32_t>(std::countr_zero(b)), equalAs(e->a) == equalAs(e->b) ? equalAs(e->a) : 0});
     }
-    for (Pipe* p : j.leaves) settle(j, *p);
+    for (Pipe* p : j.leaves) settle(j, *p, j.inner.size() == 1);
     return j;
   }
 
@@ -639,17 +965,16 @@ private:
   }
 
   Pipe* build(Joins& j, const Tree& t) {
-    if (!t.probe) return j.leaves[t.root];
+    if (!t.probe) return j.leaves[static_cast<size_t>(std::countr_zero(t.set))];
     Pipe* p = build(j, *t.probe);
     Pipe* b = build(j, *t.build);
     probe(*p, b, takePairs(j, p->relations(), b->relations()), Join::Inner);
     p->rows = t.rows;
-    settle(j, *p);
+    settle(j, *p, false);
     return p;
   }
-
-  /// Applies all conditions and other joins for which everything is there.
-  void settle(Joins& j, Pipe& p) {
+  /// Applies all conditions for which everything is there, and other joins if they drop many rows or no inner join is left.
+  void settle(Joins& j, Pipe& p, bool isLast) {
     for (bool again = true; std::exchange(again, false);) {
       const uint64_t here = p.relations();
       Exs conditions(arena_);
@@ -661,7 +986,7 @@ private:
           uint64_t uses = 0;
           for (const Ex* e : r->on) uses |= e->uses;
           uses &= ~r->bit();
-          return !(uses & ~here) && (r->join == Join::Semi || r->join == Join::Anti) == drops;
+          return !(uses & ~here) && (r->join == Join::Semi || r->join == Join::Anti) == drops && (isLast || dropsMany(*r));
         });
         if (r == j.others.end()) continue;
         Relation* next = *r;
@@ -673,38 +998,152 @@ private:
     }
   }
 
-  /// A join of another kind.
-  void attach(Pipe& p, Relation& r) {
-    Exs inside(arena_), residual(arena_);
-    std::pmr::vector<KeyPair> pairs(arena_);
-    const Ex* onlyIf = nullptr;
-    for (const Ex* e : r.on) {
+  /// The conditions of a join of another kind.
+  struct On {
+    explicit On(std::pmr::memory_resource* arena) : inside(arena), residual(arena), used(arena), pairs(arena) {}
+    Exs inside, residual, used; // about the relation alone; that compare it in another way; that are in `pairs`
+    std::pmr::vector<KeyPair> pairs;
+    const Ex* onlyIf = nullptr; // about the other side alone
+  };
+  /// Those with a relation outside of `known` are left out.
+  On split(std::span<const Ex* const> conditions, const Relation& r, uint64_t known = ~uint64_t{0}) {
+    On on(arena_);
+    for (const Ex* e : conditions) {
+      if (e->uses & ~(known | r.bit()) || (~known && !(e->uses & r.bit()))) continue;
       if (!(e->uses & ~r.bit())) {
-        inside.push_back(e);
+        on.inside.push_back(e);
       } else if (!(e->uses & r.bit())) {
-        onlyIf = onlyIf ? x_.both(onlyIf, e) : e;
+        on.onlyIf = on.onlyIf ? x_.both(on.onlyIf, e) : e;
       } else if (isEquality(e) && e->a->uses == r.bit() && !(e->b->uses & r.bit())) {
-        pairs.push_back({e->b, e->a});
+        on.pairs.push_back({e->b, e->a}), on.used.push_back(e);
       } else if (isEquality(e) && e->b->uses == r.bit() && !(e->a->uses & r.bit())) {
-        pairs.push_back({e->a, e->b});
+        on.pairs.push_back({e->a, e->b}), on.used.push_back(e);
       } else {
-        residual.push_back(e);
+        on.residual.push_back(e);
       }
     }
+    return on;
+  }
+  /// Whether the join is better done before others.
+  bool dropsMany(const Relation& r) {
+    const On on = split(r.on, r);
+    if (r.join != Join::Semi || !on.residual.empty() || on.pairs.empty()) return false;
+    double rows = 1e18; // that it has at least
+    if (!r.block) rows = static_cast<double>(q_.tables[r.table].table()->rows());
+    else if (r.block->having.empty()) return false;
+    else for (const Relation* x : r.block->relations) rows = std::min(rows, rowsIn(*x));
+    double partners = rows * selectivity(on.inside);
+    if (r.block) partners *= selectivity(r.block->having, rowsIn(r) / groupsOf(r.block->keys, rowsIn(r)));
+    for (const KeyPair& k : on.pairs) partners /= r.block ? distinct(k.probe) : distinct(k.probe, k.build);
+    return partners < .5;
+  }
+  /// How many rows a relation has before anything is filtered, or the largest one in its block.
+  double rowsIn(const Relation& r) const {
+    if (!r.block) return static_cast<double>(q_.tables[r.table].table()->rows());
+    double most = 1;
+    for (const Relation* x : r.block->relations) most = std::max(most, rowsIn(*x));
+    return most;
+  }
+  /// Whether all workers can add to it at the same time.
+  static bool canBeInEntry(const Ex* aggregate) {
+    const Function f = aggregate->function;
+    if (f == Function::CountRows || f == Function::Count) return true;
+    return f == Function::Min || f == Function::Max ? canBeKey(aggregate->a) && aggregate->a->type.kind != TypeKind::Bool : !isDouble(aggregate->a);
+  }
+  bool isWorthRestricting(double keys, double rows) const {
+    return options_.restrictGroups == Use::IfPossible || (options_.restrictGroups == Use::IfFaster && keys * kFewerRows < rows);
+  }
+  /// Whether a subquery only needs the groups that the few rows of `p` look for.
+  bool restricts(const Pipe& p, const Relation& r, const On& on) {
+    if (options_.restrictGroups == Use::Never || !r.block || (r.join != Join::Inner && !on.residual.empty()) || on.pairs.empty() || on.onlyIf) return false;
+    const Block& block = *r.block;
+    if (!block.groups || block.distinct || block.limit != UINT64_MAX || block.offset || block.keys.empty() || block.keys.size() != block.groupBy.size() || on.pairs.size() != block.keys.size()) return false;
+    for (const auto& [known, pipe] : finished_)
+      if (known == &block) return false;
+    if (std::ranges::count(q_.relations, &block, &Relation::block) > 1) return false; // somebody else needs all of them
+    for (const Ex* key : block.keys)
+      if (!canBeKey(key) || std::ranges::none_of(on.pairs, [&](const KeyPair& k) { return k.build->kind == Kind::Column && block.select[k.build->column] == key && k.probe->type == key->type; })) return false;
+    bool fits = true;
+    const auto look = [&](const Ex* e) { forEachAggregate(e, [&](const Ex* a) { fits &= !a->distinct && canBeInEntry(a); }); };
+    for (const Ex* e : block.select) look(e);
+    for (const Ex* e : block.having) look(e);
+    for (const KeyPair& k : on.pairs) fits &= !(widthOf(k.probe, k.build) >> 62) && widthOf(k.probe, k.build) <= 2 * widthOf(k.build, k.build);
+    return fits && isWorthRestricting(p.rows, rowsIn(r));
+  }
+
+  /// The rows of `p` are a table, and the rows of `input` that find an entry add to its group. `pairs` has the keys of `input`
+  /// and those of `p`, of which each combination may come once.
+  Pipe* groupsIn(Pipe& p, Pipe& input, const std::pmr::vector<KeyPair>& pairs, Duplicates duplicates) {
+    std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
+    for (const KeyPair& k : pairs) mine.push_back(value(input, k.probe)), theirs.push_back(value(p, k.build));
+    const NodeId table = addTable(p, theirs, pairs, duplicates, input, input.rows, true);
+    Pipe* groups = newPipe();
+    groups->node = groups->groups = plan_.add(GroupJoin{input.node, table, plan_.list(mine)});
+    groups->rows = p.rows, groups->perGroup = input.rows / std::max(p.rows, 1.0), groups->roots = p.roots;
+    groups->sources.push_back({.kind = Source::Kind::Entry, .relations = p.relations(), .node = groups->node, .build = table, .inner = &p});
+    groups->sources.push_back({.kind = Source::Kind::Groups, .relations = input.relations(), .node = groups->node, .inner = &input, .pairs = keep(pairs)});
+    return groups;
+  }
+  /// Joins with a subquery of groups, but makes only those that some row looks for.
+  void attachRestricted(Pipe& p, Relation& r, const On& on) {
+    Block& block = *r.block;
+    note("{}: only the groups that about {:.0f} rows look for", nameOf(r), p.rows);
+    Joins j = prepare(block);
+    Pipe* input = build(j, *chooseOrder(j));
+    settle(j, *input, true);
+    if (!j.others.empty() || !j.rest.empty()) throw SqlError("a join has no condition that connects it with the others");
+    std::pmr::vector<KeyPair> pairs(arena_); // of its keys
+    for (const KeyPair& k : on.pairs) pairs.push_back({block.select[k.build->column], k.probe});
+    if (estimated_.size() <= r.id) estimated_.resize(q_.relations.size());
+    estimated_[r.id] = p.rows;
+    for (const KeyPair& k : on.pairs)
+      if (k.probe->lo < k.build->lo || k.probe->hi > k.build->hi) widened_ |= r.bit();
+    const auto wrap = [&](Pipe* groups) {
+      filter(*groups, block.having);
+      Pipe* b = newPipe();
+      b->node = groups->node, b->groups = groups->groups, b->passed = groups->passed, b->rows = groups->rows * selectivity(block.having, groups->perGroup), b->roots = r.bit();
+      b->sources.push_back({.kind = Source::Kind::Block, .relations = r.bit(), .node = {}, .inner = groups, .block = &block});
+      filter(*b, on.inside);
+      return b;
+    };
+    if (isUnique(p, swapped(on.pairs)) && !p.multiplies) { // the groups are in the entries of these rows, and that is the join
+      Pipe* before = newPipe(p);
+      Pipe* groups = groupsIn(*before, *input, pairs, Duplicates::Refuse);
+      const Source entry = groups->sources[0];
+      p = *wrap(groups);
+      p.sources.push_back(entry);
+      p.roots |= before->roots;
+      return;
+    }
+    Pipe* rows = materialize(*newPipe(p)); // they look for their group later
+    Pipe* keys = newPipe(*rows);
+    Pipe* b = wrap(groupsIn(*keys, *input, pairs, Duplicates::Drop));
+    p = *rows;
+    probe(p, b, on.pairs, Join::Inner, true);
+  }
+
+  /// A join of another kind.
+  void attach(Pipe& p, Relation& r) {
+    On on = split(r.on, r);
+    auto& [inside, residual, used, pairs, onlyIf] = on;
+    if (r.join == Join::Semi && restricts(p, r, on)) return attachRestricted(p, r, on);
     Pipe* b = leaf(r, inside);
-    const double before = p.rows;
     double partners = b->rows; // for a row
-    for (const KeyPair& k : pairs) partners /= std::max(distinct(k.probe), distinct(k.build));
+    for (const KeyPair& k : pairs) partners /= distinct(k.probe, k.build);
     const double found = std::clamp(partners, 0.01, 1.0);
-    if (r.join == Join::Semi) p.rows *= found;
-    if (r.join == Join::Anti) p.rows *= std::max(1 - found, .1);
-    if (r.join == Join::Outer) p.rows *= std::max(partners, 1.0);
+    double after = p.rows;
+    if (r.join == Join::Semi) after *= found;
+    if (r.join == Join::Anti) after *= std::max(1 - found, .1);
+    if (r.join == Join::Outer) after *= std::max(partners, 1.0);
+    if (!residual.empty()) p.rows = after;
     if (!residual.empty()) return attachWith(p, *b, r, pairs, residual, onlyIf);
-    if (r.join == Join::Semi && !onlyIf && !pairs.empty() && before * 4 < b->rows && isUnique(p, swapped(pairs)) && std::ranges::all_of(pairs, [](const KeyPair& k) { return canBeKey(k.probe); }) && choosePairs(pairs) == pairs.size()) {
+    if (r.join == Join::Semi && !onlyIf && !pairs.empty() && p.rows * 4 < b->rows && isUnique(p, swapped(pairs)) && std::ranges::all_of(pairs, [](const KeyPair& k) { return canBeKey(k.probe); }) && choosePairs(pairs) == pairs.size()) {
       note("{}: finds the few rows that it needs in the rows before it", nameOf(r));
-      return keepFound(p, *b, pairs);
+      keepFound(p, *b, pairs), p.rows = after;
+      return;
     }
     probe(p, b, std::move(pairs), r.join, r.single, onlyIf);
+    p.rows = after;
     if (r.join == Join::Mark) p.sources.back().mark = r.id, p.sources.back().relations = r.bit();
   }
   std::pmr::vector<KeyPair> swapped(const std::pmr::vector<KeyPair>& pairs) {
@@ -714,11 +1153,11 @@ private:
   }
 
   /// A semi join the other way around: the rows of `p` are the table, and `b` marks those that it finds.
-  void keepFound(Pipe& p, Pipe& b, std::span<const KeyPair> pairs) {
+  void keepFound(Pipe& p, Pipe& b, const std::pmr::vector<KeyPair>& pairs) {
     Pipe* before = newPipe(p);
     std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
     for (const KeyPair& k : pairs) mine.push_back(value(*before, k.probe)), theirs.push_back(value(b, k.build));
-    const NodeId build = plan_.add(HashBuild{before->node, plan_.list(mine), Duplicates::Refuse});
+    const NodeId build = addTable(*before, mine, swapped(pairs), Duplicates::Refuse, b, b.rows, true);
     p.node = plan_.add(GroupJoin{b.node, build, plan_.list(theirs)});
     p.sources.clear();
     p.sources.push_back({.kind = Source::Kind::Entry, .relations = before->relations(), .node = p.node, .build = build, .inner = before});
@@ -731,22 +1170,31 @@ private:
     const bool swaps = e->kind == Kind::Binary && e->b->uses == r.bit();
     const Ex *own = swaps ? e->b : e->a, *other = swaps ? e->a : e->b;
     if (r.join == Join::Outer || residual.size() > 1 || pairs.empty() || e->kind != Kind::Binary || e->binary < BinaryOp::Less || e->binary == BinaryOp::Equal || e->binary >= BinaryOp::And || own->uses != r.bit() || other->uses & r.bit() || !canBeKey(own))
-      throw SqlError("a subquery refers to the query around it in a way that is not supported");
+      throw SqlError(r.join == Join::Outer ? "an outer join is only supported with equalities between both sides" : "a subquery refers to the query around it in a way that is not supported");
+    const Ex *least = x_.aggregate(Function::Min, own, false), *most = x_.aggregate(Function::Max, own, false);
     Exs keys(arena_);
     for (const KeyPair& k : pairs) keys.push_back(k.build);
-    Pipe* groups = newPipe();
-    groups->rows = groupsOf(keys, b.rows), groups->root = r.id;
-    groups->node = plan_.add(Aggregate{b.node, valuesOf(b, keys), Grouping::Hash});
-    groups->sources.push_back({.kind = Source::Kind::Groups, .relations = r.bit(), .node = groups->node, .inner = &b, .keys = keep(keys)});
-    const Ex *least = x_.aggregate(Function::Min, own, false), *most = x_.aggregate(Function::Max, own, false);
-
-    std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
-    for (const KeyPair& k : pairs) mine.push_back(value(p, k.probe)), theirs.push_back(value(*groups, k.build));
-    if (onlyIf) mine[0] = of(value(p, onlyIf)).choose(of(mine[0]), of(constant(x_.null(pairs[0].probe->type)))).id();
+    Pipe* groups;
+    if (isWorthRestricting(p.rows, b.rows) && !onlyIf && std::ranges::all_of(pairs, [](const KeyPair& k) { return canBeKey(k.build) && k.build->type == k.probe->type; })) {
+      note("{}: only the groups that about {:.0f} rows look for", nameOf(r), p.rows);
+      Pipe* rows = materialize(*newPipe(p));
+      groups = groupsIn(*newPipe(*rows), b, swapped(pairs), Duplicates::Drop);
+      groups->sources.erase(groups->sources.begin() + 1, groups->sources.end());
+      groups->sources.push_back({.kind = Source::Kind::Groups, .relations = r.bit(), .node = groups->node, .inner = &b, .pairs = keep(swapped(pairs))});
+      p = *rows;
+    } else {
+      groups = newPipe();
+      groups->rows = groupsOf(keys, b.rows);
+      const Grouping grouping = chooseGrouping(b, keys, std::array{least, most}, groups->rows);
+      groups->node = plan_.add(Aggregate{b.node, valuesOf(b, keys), grouping});
+      if (isDirect(grouping)) groups->groups = groups->node;
+      note("{}: the smallest and the largest value for each key {}, about {:.0f}", nameOf(r), nameOf(grouping), groups->rows);
+      groups->sources.push_back({.kind = Source::Kind::Groups, .relations = r.bit(), .node = groups->node, .inner = &b, .keys = keep(keys)});
+    }
+    groups->roots = r.bit();
+    probe(p, groups, pairs, r.join == Join::Semi ? Join::Inner : Join::Outer, true, onlyIf);
     const Value with = of(value(p, other));
-    const NodeId build = plan_.add(HashBuild{groups->node, plan_.list(theirs), Duplicates::Refuse});
-    p.node = plan_.add(HashProbe{p.node, build, plan_.list(mine), r.join == Join::Semi ? Join::Inner : Join::Outer});
-    const auto kept = [&](const Ex* aggregate) { return of(plan_.add(Expr(ColumnRef{plan_.add(plan::Column{p.node, FromEntry{plan_.add(plan::Column{build, Computed{value(*groups, aggregate)}})}})}))); };
+    const auto kept = [&](const Ex* aggregate) { return of(value(p, aggregate)); };
     const auto holds = [&](const Ex* bound) { return swaps ? with.with(e->binary, kept(bound)) : kept(bound).with(e->binary, with); };
     // x < y for some x if it is for the smallest one, and y < x if it is for the largest one.
     const Value found = e->binary == BinaryOp::NotEqual ? holds(least) || holds(most) : holds(swaps ? most : least);
@@ -757,6 +1205,59 @@ private:
   }
 
   // ---- Groups ---------------------------------------------------------------------------------------
+
+  bool fitArray(std::span<const Ex* const> keys) const {
+    double combinations = 1;
+    for (const Ex* k : keys) combinations *= canBeKey(k) && !(k->uses & widened_) ? valuesOf(k) + 1 : 1e18;
+    return options_.arrays && combinations <= kMaxGroupsInArray;
+  }
+  /// Where the groups go. `aggregates` are all that somebody may want to know about them, `input` is what they are made of.
+  Grouping chooseGrouping(const Pipe& input, std::span<const Ex* const> keys, std::span<const Ex* const> aggregates, double groups, bool second = false) {
+    if (keys.empty()) return Grouping::Array;
+    double combinations = 1, states = 1;
+    bool canBeArray = true, canBeShared = options_.shared != Use::Never, canBeLocal = !second && options_.own != Use::Never;
+    for (const Ex* k : keys) combinations *= valuesOf(k) + 1, canBeArray &= canBeKey(k) && !(k->uses & widened_);
+    double most = 0; // rows
+    for (const Relation* r : q_.relations)
+      if (r->table != UINT32_MAX) most = std::max(most, static_cast<double>(q_.tables[r->table].table()->rows()));
+    for (const Ex* a : aggregates) {
+      const bool counts = a->function == Function::Count || a->function == Function::CountRows;
+      const bool adds = a->function == Function::Sum || a->function == Function::Average;
+      if (a->a) states += !counts + ((counts || adds) && a->a->nullable); // and how many are not null
+      if (counts) continue;
+      canBeShared &= canBeKey(a->a) && a->a->type.kind != TypeKind::Bool;
+      canBeLocal &= adds && a->a->lo >= 0 && !input.grows && static_cast<double>(a->a->hi) * most < 0x1p62;
+    }
+    const bool isCounted = keys.size() == 1 && isCount(keys[0]); // the largest count is known when the pipeline begins
+    if (fitArray(keys) && (combinations <= kFewGroups || !canBeShared)) return Grouping::Array;
+    if (!canBeArray || !canBeShared) return Grouping::Hash;
+    const double bytes = states * 8, workers = std::max(options_.workers, 1u), limit = static_cast<double>(memoryLimit()) / 8;
+    if (isCounted) combinations = std::min(combinations, most);
+    const double shared = combinations * bytes, hashed = groups * (bytes + 32);
+    if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return Grouping::Hash;
+    const bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    note("{:.0f} rows with {:.0f} of {:.0f} possible groups: {:.0f} KB in an array, {:.0f} KB in a hash table", input.rows, groups, combinations, shared / 1024, hashed / 1024);
+    if (isCounted || options_.shared == Use::IfPossible || shared <= std::max(kSmallTable, hashed * kMostEmpty)) return local ? Grouping::Local : Grouping::Shared;
+    return Grouping::Hash;
+  }
+  /// Whether it is how many rows some groups have, or zero instead of null.
+  bool isCount(const Ex* e) const {
+    switch (e->kind) {
+    case Kind::Constant: return e->isNull || e->value == 0;
+    case Kind::Column: return e->column != Ex::kFound && q_.relations[e->relation]->block && isCount(q_.relations[e->relation]->block->select[e->column]);
+    case Kind::Aggregate: return !e->distinct && (e->function == Function::Count || e->function == Function::CountRows);
+    case Kind::Case: return isCount(e->b) && isCount(e->c);
+    default: return false;
+    }
+  }
+  static const char* nameOf(Grouping g) {
+    switch (g) {
+    case Grouping::Array: return "in an array";
+    case Grouping::Shared: return "in an array that all workers share";
+    case Grouping::Local: return "in an array for each worker";
+    default: return "in a hash table";
+    }
+  }
 
   /// The last join, if the groups can be in its table: then there is one for each entry, and those who find it add to it.
   const Tree* fusible(const Joins& j, const Tree& t, const Exs& keys) {
@@ -772,7 +1273,12 @@ private:
       const uint64_t set = setOf(b);
       // The joins after it have to do without it.
       bool last = true;
-      for (const Tree* later = &t; later != k; later = later->probe) last &= !std::ranges::any_of(j.edges, [&](const Edge& e) { return ((e.condition->a->uses | e.condition->b->uses) & set) && ((e.condition->a->uses | e.condition->b->uses) & setOf(*later->build)); });
+      for (const Tree* later = &t; later != k; later = later->probe) {
+        const auto connects = [&](const Edge& e, uint64_t x, uint64_t y) { return (x >> e.ra & y >> e.rb & 1) || (x >> e.rb & y >> e.ra & 1); };
+        last &= !std::ranges::any_of(j.edges, [&](const Edge& e) {
+          return connects(e, b.set, later->build->set) && !(e.equal && std::ranges::any_of(j.edges, [&](const Edge& o) { return o.equal == e.equal && connects(o, later->probe->set & ~b.set, later->build->set); }));
+        });
+      }
       if (!last || !isUnique(j, b, t.set & ~b.set) || b.multiplies || b.rows < kFewRows) continue;
       std::pmr::vector<const Ex*> others(arena_);
       bool fits = true;
@@ -789,6 +1295,7 @@ private:
         fits &= isEquality(e) && !(own->uses & ~set) && !(other->uses & set) && canBeKey(own) && (!(own->uses & ~known) || std::ranges::contains(keys, own) || std::ranges::contains(keys, other));
         if (!fits) break;
         others.push_back(other);
+        if (const uint32_t n = equalAs(own); n && n == equalAs(other) && std::ranges::any_of(others.begin(), others.end() - 1, [&](const Ex* o) { return equalAs(o) == n; })) continue;
         combinations = combinations >> 62 || widthOf(own, other) >> 62 ? static_cast<unsigned __int128>(1) << 63 : combinations * widthOf(own, other);
       }
       fits &= others.size() == 1 || !(combinations >> 62);
@@ -802,13 +1309,12 @@ private:
     Joins j = prepare(block);
     const Tree* t = chooseOrder(j);
     const Exs& keys = block.keys;
-    unsigned __int128 combinations = 1;
-    for (const Ex* k : keys) combinations = canBeKey(k) && !(combinations >> 62) && !(widthOf(k, k) >> 62) ? combinations * widthOf(k, k) : static_cast<unsigned __int128>(1) << 63;
     const bool dropped = keys.size() < block.groupBy.size();
-    const bool array = options_.arrays && !dropped && combinations <= kMaxGroupsInArray;
+    const bool array = !dropped && fitArray(keys);
     Exs aggregates(arena_);
     const Ex* different = nullptr; // of which equal values count once
     const auto collect = [&](const Ex* e) { forEachAggregate(e, [&](const Ex* a) {
+      if (!std::ranges::contains(aggregates, a)) aggregates.push_back(a);
       if (!a->distinct) return;
       if (different && different != a->a) throw SqlError("only one value can be counted without repetitions in a query");
       different = a->a;
@@ -818,28 +1324,34 @@ private:
     for (const Sort& o : block.orderBy) collect(o.value);
 
     Pipe* groups = newPipe();
-    if (const Tree* last = array || different ? nullptr : fusible(j, *t, keys)) {
+    if (const Tree* last = array || different || !std::ranges::all_of(aggregates, canBeInEntry) ? nullptr : fusible(j, *t, keys)) {
       Tree rest = *t;
       if (last == t) rest = *t->probe;
       else rest = *without(*t, last);
       Pipe* p = build(j, rest);
       Pipe* b = build(j, *last->build);
+      settle(j, *b, true);
+      settle(j, *p, true);
       if (!j.others.empty() || b->multiplies) throw std::logic_error("this join cannot have the groups");
-      const auto pairs = takePairs(j, p->relations(), b->relations());
+      auto pairs = takePairs(j, p->relations(), b->relations());
+      const auto implied = takeImplied(pairs);
       std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
       for (const KeyPair& k : pairs) mine.push_back(value(*p, k.probe)), theirs.push_back(value(*b, k.build));
-      const NodeId table = plan_.add(HashBuild{b->node, plan_.list(theirs), Duplicates::Refuse});
+      const NodeId table = addTable(*b, theirs, pairs, Duplicates::Refuse, *p, p->rows, true);
       groups->node = plan_.add(GroupJoin{p->node, table, plan_.list(mine)});
-      groups->rows = std::min(b->rows, t->rows), groups->root = UINT32_MAX;
-      note("groups: in the entries of the join with {}, about {:.0f}", nameOf(*j.inner[last->build->root]), groups->rows);
+      groups->rows = std::min(b->rows, t->rows), groups->perGroup = t->rows / std::max(groups->rows, 1.0);
+      pairs.insert(pairs.end(), implied.begin(), implied.end());
+      note("groups: in the entries of the join with {}, about {:.0f}", nameOf(*j.inner[static_cast<size_t>(std::countr_zero(last->build->roots))]), groups->rows);
       const Source entry{.kind = Source::Kind::Entry, .relations = b->relations(), .node = groups->node, .build = table, .inner = b};
       p->sources.push_back(entry);
       groups->sources.push_back(entry);
       groups->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = groups->node, .inner = p, .pairs = keep(pairs)});
+      groups->roots = b->roots, groups->groups = groups->node;
       return groups;
     }
 
     Pipe* p = build(j, *t);
+    settle(j, *p, true);
     if (!j.others.empty()) throw SqlError("a join has no condition that connects it with the others");
     const uint64_t determined = dropped ? q_.determinedBy(block, keys) : 0;
     if (different) {
@@ -851,10 +1363,12 @@ private:
       first->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = first->node, .inner = p, .keys = keep(inner), .determined = determined});
       p = first;
     }
-    groups->rows = groupsOf(keys, p->rows);
-    groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), array ? Grouping::Array : Grouping::Hash});
+    groups->rows = groupsOf(keys, p->rows), groups->perGroup = p->rows / groups->rows;
+    const Grouping grouping = dropped ? Grouping::Hash : chooseGrouping(*p, keys, aggregates, groups->rows, different != nullptr);
+    groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), grouping});
+    if (isDirect(grouping)) groups->groups = groups->node;
     groups->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = groups->node, .inner = p, .keys = keep(keys), .determined = determined, .second = different != nullptr});
-    if (!keys.empty()) note("groups: {}, about {:.0f}{}", array ? "in an array" : "in a hash table", groups->rows, dropped ? ", without keys that follow from others" : "");
+    if (!keys.empty()) note("groups: {}, about {:.0f}{}", nameOf(grouping), groups->rows, dropped ? ", without keys that follow from others" : "");
     return groups;
   }
   /// The same joins without this one.
@@ -873,6 +1387,70 @@ private:
       if (x) forEachAggregate(x, f);
   }
 
+  /// A GROUP BY over an outer join of which each group has one row of the left side: groups the right side before the
+  /// join, and then there is nothing left to group.
+  void groupEarly(Block& block) {
+    Relation* r = nullptr;
+    for (Relation* x : block.relations) {
+      if (x->join != Join::Outer || x->single) continue;
+      if (r) return;
+      r = x;
+    }
+    if (!r || block.keys.empty() || r->block || std::ranges::any_of(block.where, [&](const Ex* e) { return e->uses & r->bit(); })) return;
+    const On on = split(r->on, *r);
+    if (on.pairs.empty() || on.onlyIf || !on.residual.empty() || q_.relations.size() == 64) return;
+    for (const KeyPair& k : on.pairs)
+      if (!canBeKey(k.build) || k.build->type != k.probe->type) return;
+    const uint64_t known = q_.determinedBy(block, block.keys);
+    for (const Relation* x : block.relations)
+      if (x != r && (x->join == Join::Inner ? !(known & x->bit()) : std::ranges::any_of(x->on, [&](const Ex* e) { return e->uses & r->bit(); }))) return;
+    Exs aggregates(arena_);
+    bool fits = true;
+    const auto look = [&](const Ex* e) { forEachAggregate(e, [&](const Ex* a) {
+      fits &= !a->distinct && (a->function == Function::CountRows || a->a->uses == r->bit());
+      if (!std::ranges::contains(aggregates, a)) aggregates.push_back(a);
+    }); };
+    const auto forEachResult = [&](auto&& f) {
+      for (const Ex*& e : block.select) f(e);
+      for (const Ex*& e : block.having) f(e);
+      for (Sort& o : block.orderBy) f(o.value);
+    };
+    forEachResult([&](const Ex*& e) { look(e), fits &= e->aggregates || !(e->uses & r->bit()); });
+    for (const Ex* k : block.groupBy) fits &= !(k->uses & r->bit());
+    if (!fits || aggregates.empty()) return;
+
+    Block* groups = new (arena_->allocate(sizeof(Block), alignof(Block))) Block(arena_);
+    groups->groups = true;
+    groups->relations.push_back(r), groups->ids = r->bit();
+    groups->where = on.inside;
+    for (const KeyPair& k : on.pairs)
+      if (!std::ranges::contains(groups->keys, k.build)) groups->keys.push_back(k.build);
+    groups->groupBy = groups->select = groups->keys;
+    groups->select.insert(groups->select.end(), aggregates.begin(), aggregates.end());
+    groups->names.resize(groups->select.size());
+    std::erase(block.relations, r);
+    r->join = Join::Inner, r->on.clear();
+    Relation* joined = q_.addRelation(&block);
+    joined->name = r->name, joined->join = Join::Outer, joined->single = true, joined->block = groups;
+    const auto columnOf = [&](const Ex* e) {
+      const auto at = static_cast<uint32_t>(std::ranges::find(groups->select, e) - groups->select.begin());
+      return x_.column(joined->id, at, e->type, true, e->lo, e->hi);
+    };
+    for (const KeyPair& k : on.pairs) joined->on.push_back(x_.binary(BinaryOp::Equal, k.probe, columnOf(k.build)));
+    forEachResult([&](const Ex*& e) {
+      e = x_.replace(e, [&](const Ex* a) -> const Ex* {
+        if (a->kind != Kind::Aggregate) return nullptr;
+        const Ex* c = columnOf(a);
+        if (a->function != Function::Count && a->function != Function::CountRows) return c;
+        return x_.choose(x_.unary(UnaryOp::IsNull, c), x_.constant(a->type, a->function == Function::CountRows), c);
+      });
+    });
+    block.where.insert(block.where.end(), block.having.begin(), block.having.end());
+    block.unique = block.keys; // as before
+    block.having.clear(), block.groupBy.clear(), block.keys.clear(), block.groups = false;
+    note("{}: grouped before the outer join", nameOf(*r));
+  }
+
   // ---- Blocks ---------------------------------------------------------------------------------------
 
   /// The rows of a block. If it is the whole query, they end in a node that can be the result, with a TopK in top_ if they
@@ -882,24 +1460,24 @@ private:
       for (const auto& [known, pipe] : finished_)
         if (known == &block && !pipe->scalar) return newPipe(*pipe);
     Pipe* p;
+    if (block.groups && options_.groupEarly) groupEarly(block);
     if (block.groups) {
       p = planGroups(block);
-      if (!block.having.empty()) p->rows *= selectivity(block.having), filter(*p, block.having);
+      if (!block.having.empty()) p->rows *= selectivity(block.having, p->perGroup), filter(*p, block.having);
     } else {
       Joins j = prepare(block);
       p = build(j, *chooseOrder(j));
+      settle(j, *p, true);
       if (!j.others.empty() || !j.rest.empty()) throw SqlError("a join has no condition that connects it with the others");
     }
     if (block.distinct) {
       Exs keys(arena_);
       for (const Ex* e : block.select)
         if (!std::ranges::contains(keys, e) && (e->uses || e->aggregates)) keys.push_back(e);
-      unsigned __int128 combinations = 1;
-      for (const Ex* k : keys) combinations = canBeKey(k) && !(combinations >> 62) && !(widthOf(k, k) >> 62) ? combinations * widthOf(k, k) : static_cast<unsigned __int128>(1) << 63;
       if (keys.empty()) keys.push_back(x_.constant(typeOf<Dec<0>>(), 0));
       Pipe* groups = newPipe();
       groups->rows = groupsOf(keys, p->rows);
-      groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), options_.arrays && combinations <= kMaxGroupsInArray ? Grouping::Array : Grouping::Hash});
+      groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), fitArray(keys) ? Grouping::Array : Grouping::Hash});
       groups->sources.push_back({.kind = Source::Kind::Groups, .relations = ~uint64_t{0}, .node = groups->node, .inner = p, .keys = keep(keys)});
       p = groups;
     }
@@ -938,11 +1516,21 @@ private:
   std::pmr::vector<std::pair<const Ex*, List<uint8_t>>> lists_; // maps that are in the plan
   std::pmr::vector<std::pair<const Ex*, uint32_t>> patterns_;
   std::pmr::vector<std::pair<const Block*, Pipe*>> finished_; // several relations can have the rows of one block
+  struct Table {
+    NodeId build;
+    TableSize size;
+    uint64_t relations; // that the first key is from
+  };
+  std::pmr::vector<Table> tables_;
+  std::pmr::vector<std::pair<const Ex*, uint32_t>> equal_; // columns that are equal, with numbers for each such set
+  double filtered_ = 0, kept_ = 0; // rows of the tables with filters, before and after
+  uint64_t widened_ = 0;          // relations of which the code knows larger ranges, because it has other columns in their place
+  double perGroup_ = 1;           // how many rows of a group sums are estimated for
   std::vector<double> estimated_; // rows of each relation before its filters
   NodeId top_;
 };
 } // namespace
 
-void planQuery(Query& query, const PlannerOptions& options, Plan& plan) { Planner(query, options, plan).run(); }
+Strategy planQuery(Query& query, const PlannerOptions& options, Plan& plan) { return Planner(query, options, plan).run(); }
 
 } // namespace umb::sql

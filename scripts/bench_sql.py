@@ -22,10 +22,11 @@ def main():
         first = text.split(".print")[1].split("\n", 1)[1]
         plain = subprocess.run([os.path.join(ROOT, "scripts/plain_sql.sh")], input=first, check=True, capture_output=True, text=True).stdout
         times = subprocess.run([binary, "times", data, runs], input=plain, check=True, capture_output=True, text=True).stdout.split("\n")[1].split()
-        hand = subprocess.run([binary, "bench", f"q{n}", data, runs], check=True, capture_output=True, text=True).stdout
-        medians = [float(m) for m in re.findall(r"JIT C, vector filter +\d+ +[\d.]+ +([\d.]+)", hand)]
+        # Q11 has a fixed fraction, so from SF10 on no row passes and there is nothing to time.
+        hand = subprocess.run([binary, "bench", f"q{n}", data, runs], check=n != 11, capture_output=True, text=True).stdout
+        medians = [f"{float(m):.2f}" for m in re.findall(r"JIT C, vector filter +\d+ +[\d.]+ +([\d.]+)", hand)] or ["", ""]
         *steps, one, many, _ = times
-        print(f"| Q{n} | {' | '.join(steps)} | {one} | {medians[0]:.2f} | {many} | {medians[1]:.2f} |", flush=True)
+        print(f"| Q{n} | {' | '.join(steps)} | {one} | {medians[0]} | {many} | {medians[1]} |", flush=True)
 
 
 main()

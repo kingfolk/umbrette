@@ -511,6 +511,29 @@ uint64_t Table::distinct(uint32_t column) const {
   return std::clamp<uint64_t>(range == UINT64_MAX ? range : range + 1, 1, std::max<uint64_t>(rows_, 1));
 }
 
+bool Table::isClustered(uint32_t column) const {
+  const auto* data = static_cast<const std::byte*>(load(column));
+  const ColumnSchema& s = schemas_[column];
+  if (s.type.kind == Kind::Text || s.type.kind == Kind::Double || s.bytes > 8) return false;
+  std::atomic<uint8_t>& known = columns_[column].clustered;
+  if (const uint8_t k = known.load(std::memory_order_relaxed)) return k == 2;
+  constexpr uint64_t kSamples = 128, kNear = 64;
+  uint64_t near = 0;
+  const auto at = [&](uint64_t row) {
+    uint64_t v = 0;
+    std::memcpy(&v, data + row * s.bytes, s.bytes);
+    return v;
+  };
+  const uint64_t n = rows_ ? std::min(rows_ - 1, kSamples) : 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    const uint64_t row = i * ((rows_ - 1) / n), a = at(row), b = at(row + 1);
+    near += std::max(a, b) - std::min(a, b) <= kNear;
+  }
+  const bool is = near * 16 >= n * 15;
+  known.store(is ? 2 : 1, std::memory_order_relaxed); // others find the same
+  return is;
+}
+
 const ColumnSchema& PinnedTable::need(uint32_t column) {
   if (columns_[column]) return table_->schema().columns[column];
   columns_[column] = table_->load(column);

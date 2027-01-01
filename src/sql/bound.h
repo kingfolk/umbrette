@@ -81,7 +81,7 @@ struct Sort {
 
 /// In this order: joins and filters; groups; `having`; `select`; `distinct`; order and limit.
 struct Block {
-  explicit Block(std::pmr::memory_resource* arena) : relations(arena), where(arena), groupBy(arena), keys(arena), having(arena), select(arena), names(arena), orderBy(arena) {}
+  explicit Block(std::pmr::memory_resource* arena) : relations(arena), where(arena), groupBy(arena), keys(arena), unique(arena), having(arena), select(arena), names(arena), orderBy(arena) {}
 
   std::pmr::vector<Relation*> relations;
   uint64_t ids = 0; // one bit for each of these
@@ -89,6 +89,7 @@ struct Block {
   bool groups = false; // there is a GROUP BY or an aggregate. Then all after `where` consists of aggregates and of values that are the same in a group
   std::pmr::vector<const Ex*> groupBy;
   std::pmr::vector<const Ex*> keys; // those of them from which the others follow
+  std::pmr::vector<const Ex*> unique; // values that no two rows have in common, if the planner knows some apart from `keys`
   std::pmr::vector<const Ex*> having;
   std::pmr::vector<const Ex*> select;
   std::pmr::vector<std::string_view> names; // of these

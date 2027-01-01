@@ -132,7 +132,7 @@ and how many different values it has, which columns are unique, and whether neig
 
 | Choice | Alternatives | What decides |
 |---|---|---|
-| Order of joins | all without cross products up to 12 relations, else as written | the cost of filling and probing each table, of mispredicted branches, and of groups that cannot be in the last table. `a = c` is added if `a = b` and `b = c` |
+| Order of joins | all without cross products if they come from at most 500 pairs of sets, else those that join neighbors in a line | the cost of filling and probing each table, of mispredicted branches, and of groups that cannot be in the last table. `a = c` is added if `a = b` and `b = c` |
 | Table of a join | hashed, or direct with an entry for each possible key | bytes to clear, cache misses, and whether the rows come in the order of the key |
 | Groups | an array for each worker; one that all share, with atomic updates; the same with sums of their own for each worker; a hash table | how many combinations of keys are possible, how many rows and groups there are, workers and the memory limit |
 | Hash table of groups | each worker looks for the group of a row at once, or divides the rows by their keys first | the latter if there are more groups than a worker finds in its cache, or many with fewer than four rows each, unless the rows come in the order of the key |

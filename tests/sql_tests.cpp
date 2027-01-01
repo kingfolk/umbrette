@@ -538,6 +538,123 @@ void testWidePlans(WorkerPool& pool) {
   db.expect(query, sums + "\n");
 }
 
+/// Joins of many relations, which are connected in all kinds of ways and written in any order. The search for their order has a
+/// limit, and what it finds has to have the same result and cost little more than the best order.
+void testManyRelations(WorkerPool& pool) {
+  constexpr int kTables = 16, kRows = 30;
+  Database db(pool);
+  // Table i has the rows 0, 1, ... with a key for each other table.
+  const auto keyOf = [](int table, int row, int other) { return (row * (2 * other + 1) + table) % kRows; };
+  for (int i = 0; i < kTables; ++i) {
+    std::string definition = std::format("create table t{} (id bigint not null unique, v bigint not null, g bigint not null", i), csv;
+    for (int k = 0; k < kTables; ++k) definition += std::format(", k{} bigint not null", k);
+    for (int row = 0; row < kRows; ++row) {
+      csv += std::format("{},{},{}", row, row * 7 % kRows, row % 3);
+      for (int k = 0; k < kTables; ++k) csv += std::format(",{}", keyOf(i, row, k));
+      csv += "\n";
+    }
+    db.create(definition + ")", csv);
+  }
+  enum Graph { Chain, Star, Snowflake, Cycle, Same };
+  uint32_t random = 1;
+  const auto pick = [&](size_t n) { return (random = random * 1664525 + 1013904223) / 65536 % n; };
+  for (const Graph graph : {Chain, Star, Snowflake, Cycle, Same})
+    for (const int n : {3, 6, 9, 13, 16}) {
+      // Each table but the first one is found by a key of its parent, so that there is one row for each of table 0.
+      std::vector<int> parents(static_cast<size_t>(n), 0);
+      for (int i = 1; i < n; ++i) parents[static_cast<size_t>(i)] = graph == Chain || graph == Cycle ? i - 1 : graph == Snowflake && i > n / 2 ? i - n / 2 : 0;
+      std::vector<std::string> tables, conditions;
+      std::vector<int> limits(static_cast<size_t>(n), kRows);
+      for (int i = 0; i < n; ++i) {
+        tables.insert(tables.begin() + static_cast<std::ptrdiff_t>(pick(tables.size() + 1)), std::format("t{}", i));
+        if (i) conditions.push_back(graph == Same ? std::format("t{}.id = t{}.id", pick(static_cast<size_t>(i)), i) : std::format("t{}.k{} = t{}.id", parents[static_cast<size_t>(i)], i, i));
+        if (i % 4 == 2) conditions.push_back(std::format("t{}.v < {}", i, limits[static_cast<size_t>(i)] = 20 + static_cast<int>(pick(9))));
+      }
+      if (graph == Cycle) conditions.push_back(std::format("t{}.g = t0.g", n - 1));
+      int64_t count = 0, sum = 0;
+      for (int row = 0; row < kRows; ++row) {
+        std::vector<int> rows{row};
+        bool passes = true;
+        for (int i = 1; i < n; ++i) {
+          const int parent = parents[static_cast<size_t>(i)];
+          rows.push_back(graph == Same ? row : keyOf(parent, rows[static_cast<size_t>(parent)], i));
+          passes &= rows.back() * 7 % kRows < limits[static_cast<size_t>(i)];
+        }
+        if (graph == Cycle) passes &= rows.back() % 3 == row % 3;
+        if (passes) ++count, sum += rows.back() * 7 % kRows;
+      }
+      check(count > 0, "some rows are left");
+      std::string query = std::format("select count(*), sum(t{}.v) from ", n - 1);
+      for (size_t i = 0; i < tables.size(); ++i) query += (i ? ", " : "") + tables[i];
+      for (size_t i = 0; i < conditions.size(); ++i) query += (i ? " and " : " where ") + conditions[i];
+      db.expect(query, std::format("{}|{}\n", count, sum));
+
+      // "order of 9 relations: the best of a line, from 94 pairs instead of more than 500", and "joins: a x b, 12 us and ..."
+      const auto search = [&](uint32_t mostPairs) {
+        std::vector<std::string> notes;
+        const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.mostPairs = mostPairs, .notes = &notes}});
+        const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("order of"); });
+        check(note != notes.end(), "there is a note about the search");
+        if (note == notes.end()) return std::pair(false, 0);
+        return std::pair(note->contains("a line"), std::stoi(note->substr(note->find("from ") + 5)));
+      };
+      const auto [limited, pairs] = search(500);
+      // A line has at most this many, as one side of each of its joins may have only one relation.
+      check(limited ? pairs <= std::max(500, n * n) + 2 * n * n : pairs <= 500, std::format("{} pairs are not too many for {}", pairs, query));
+      if (n <= 6) check(!limited, std::format("there are not too many pairs to compare all for {}", query));
+      if (n > 12 || (graph == Star && n > 8)) check(limited, std::format("there are too many pairs to compare all for {}", query));
+      check(search(0).first, std::format("no pair is allowed for {}", query));
+    }
+
+  // Many rows that look into small tables, of which the later ones drop the most, or into tables with others behind them.
+  std::string csv, definition = "create table f (id bigint not null unique";
+  for (int k = 0; k < kTables; ++k) definition += std::format(", k{} bigint not null", k);
+  for (int row = 0; row < 20000; ++row) {
+    csv += std::to_string(row);
+    for (int k = 0; k < kTables; ++k) csv += std::format(",{}", (row / (k + 1) + row * k) % kRows);
+    csv += "\n";
+  }
+  db.create(definition + ")", csv);
+  for (const bool deep : {false, true}) {
+    constexpr int n = 10;
+    std::string from = "f", where;
+    for (int i = 0; i < n; ++i) {
+      from += std::format(", t{}", i);
+      where += std::format("{}{}.k{} = t{}.id", i ? " and " : "", deep && i >= n / 2 ? std::format("t{}", i - n / 2) : "f", i, i);
+      if (i % 2) where += std::format(" and t{}.v < {}", i, kRows - 2 * i);
+    }
+    const std::string query = std::format("select count(*) from {} where {}", from, where);
+    const auto cost = [&](const sql::PlannerOptions& options) { // in microseconds
+      std::vector<std::string> notes;
+      sql::PlannerOptions noted = options;
+      noted.notes = &notes;
+      const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = noted});
+      const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("joins: "); });
+      check(note != notes.end(), "there is a note about the order");
+      return note == notes.end() ? 0 : std::stod(note->substr(note->rfind(", ") + 2));
+    };
+    const double best = cost({.mostPairs = UINT32_MAX}), line = cost({.mostPairs = 0}), written = cost({.searchOrder = false});
+    check(best > 100 && written > best * 1.5, std::format("the order makes a difference: {} and {} us for {}", best, written, query));
+    check(line >= best * .99 && line <= best * 1.1, std::format("a line has a good order: {} instead of {} us for {}", line, best, query));
+  }
+
+  // A join that makes many rows of one costs at least a nanosecond for each of them, and comes after one that drops most.
+  std::string many;
+  for (int row = 0; row < 3000; ++row) many += std::format("{}\n", row % kRows);
+  db.create("create table many (g bigint not null)", many);
+  int64_t left = 0;
+  for (int row = 0; row < 20000; ++row) left += (row / 2 + row) % kRows * 7 % kRows < 3;
+  const auto expect = [&](const std::string& query, int64_t rows, std::string_view order) {
+    db.expect(query, std::format("{}\n", rows));
+    std::vector<std::string> notes;
+    const sql::CompiledSql planned(db.compiler(), db.catalog(), query, {.planner = {.notes = &notes}});
+    const auto note = std::ranges::find_if(notes, [](const std::string& s) { return s.starts_with("joins: "); });
+    check(note != notes.end() && note->contains(order) && std::stod(note->substr(note->rfind(", ") + 2)) * 1e3 >= static_cast<double>(rows), std::format("{} has the order {}: {}", query, order, note == notes.end() ? "" : *note));
+  };
+  expect("select count(*) from f, many where f.k0 = many.g", 2'000'000, "f x many");
+  expect("select count(*) from f, many, t1 where f.k0 = many.g and f.k1 = t1.id and t1.v < 3", left * 100, "f x t1");
+}
+
 void testErrors(WorkerPool& pool) {
   Database db(pool);
   db.create("create table t (a bigint, s varchar, day date, ok boolean)", "1,x,2000-01-01,true\n2,y,2001-01-01,false\n");
@@ -605,6 +722,7 @@ void testSql(WorkerPool& pool) {
   testGroupsInJoin(pool);
   testManyGroups(pool);
   testWidePlans(pool);
+  testManyRelations(pool);
   testErrors(pool);
   testLifetime();
 }

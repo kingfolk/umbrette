@@ -2,6 +2,59 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## A limit for the search, 2027-01-01
+
+The search for the order of joins compared all pairs of sets of relations, which are 448 for a star with 8 relations and 11,264 with 12. For more than
+12 relations it took the order in which they are written. Now it counts the pairs first. If there are more than 500, a greedy search puts the
+relations in a line, and only neighbors in this line are joined. The 22 queries have at most 116 pairs, so their plans are the same.
+
+Medians in µs from SQL to code, for a table with 20,000 rows that is joined with tables of 50 rows, for a chain of such tables, and for a table
+that is joined with itself by its key. 2,000 compilations each.
+
+| Relations | Planning before | Planning after | In all before | In all after |
+|---|---:|---:|---:|---:|
+| star, 6 | 16.2 | 14.7 | 28.7 | 25.8 |
+| star, 8 | 66.7 | 69.0 | 81.9 | 84.1 |
+| star, 9 | 148 | 22.2 | 166 | 39.7 |
+| star, 10 | 334 | 27.1 | 354 | 46.9 |
+| star, 11 | 757 | 32.1 | 780 | 54.1 |
+| star, 12 | 1717 | 38.3 | 1743 | 62.2 |
+| star, 13 | 10.0 | 43.6 | 35.9 | 69.8 |
+| star, 25 | 22.6 | 197 | 77.3 | 255 |
+| chain, 24 | 18.4 | 140 | 58.7 | 182 |
+| same key, 8 | 775 | 56.0 | 789 | 67.4 |
+| same key, 32 | 44.8 | 298 | 96.2 | 352 |
+
+From 13 relations on, planning takes longer than before, because there is a search now. It pays off where the order matters. This is a star with
+2 million rows and tables of 50 to 20,000 rows, of which the last three drop the most, in ms with one and with eight workers:
+
+| Relations | Before | After |
+|---|---:|---:|
+| 9 | 3.25 / 0.70 | 3.28 / 0.68 |
+| 12 | 4.07 / 0.93 | 4.05 / 0.92 |
+| 13 | 18.4 / 3.78 | 4.61 / 1.06 |
+| 15 | 21.9 / 4.53 | 4.25 / 1.15 |
+
+How good is a line? In 192 random chains, stars, snowflakes, cycles and dense graphs with 8 to 12 relations and too many pairs, its order is expected to cost
+1% more than the best one on average and 25% in the worst case. The order in which they are written costs 2.0 times as much, and 455 times in the worst
+case. If a line is forced for the 22 queries, only Q5 is slower, by 9% with one worker.
+
+Two ways to find the line are better than one. To join what leaves the fewest rows is the best rule for most graphs, but one dense graph took 9
+times as long as with the best order. To join what drops the most rows for its cost is worse on average and avoids that.
+
+A mistake came to light on the way: where a key has several partners, the loss by branches that are hard to predict was negative, so that a join
+seemed to cost less the more rows it made. The cost of a join with 2 million results was -3 ms. This changes no plan of the 22 queries.
+
+### Subqueries that read no rows
+
+`select count(*) from customer c where (select coalesce(sum(o_totalprice), 0) from orders where o_custkey = c_custkey) = 0` gave 0 and now gives
+500 at SF 0.01, like DuckDB. Without the fix, two of 1,200 random queries found this as soon as they had such expressions.
+
+### Correctness
+
+All 22 queries match DuckDB at SF 0.01 and 1 with every parameter set, and at SF 0.01 with zeros. 8,400 random queries match it in all ways of
+planning, of which the line is one. The tests pass, also with the address and thread sanitizers.
+
 ## Small groups, 2027-01-01
 
 Five queries took up to 1.5 to 2.4 times as long in SQL as by hand, depending on the scale factor and the number of workers. There were four reasons.

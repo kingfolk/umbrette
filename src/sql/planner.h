@@ -15,6 +15,7 @@ enum class Use : uint8_t { IfFaster, Never, IfPossible };
 struct PlannerOptions {
   // Joins.
   bool searchOrder = true;      // else as they are written
+  uint32_t mostPairs = 500;     // of sets of relations that the search joins; if there are more, it joins neighbors in a line
   bool deriveEqualities = true; // a = c from a = b and b = c, for more orders
   Use direct = Use::IfFaster;   // tables with an entry for each possible key
   Use lateFilters = Use::IfFaster; // conditions that compare columns of a row, after its first join

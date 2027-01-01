@@ -12,7 +12,7 @@ handwritten plan before adding a SQL front end.
 
 P0 establishes that dynamic plans can preserve the JIT's speed. P1 makes the engine usable on new
 schemas and SQL queries. P2 improves plan selection and reuse once the first SQL path works.
-All of them are done. Each one lists what it did not reach.
+M0 to M10 are done. Each one lists what it did not reach. M8 to M11 come from a review of the finished M7.
 
 | Priority | Milestone | Depends on | Evidence of completion |
 |---|---|---|---|
@@ -24,6 +24,10 @@ All of them are done. Each one lists what it did not reach.
 | P1 | [M5 · SQL to native code](#m5-sql-to-native-code) | M3 | SQL text runs end to end for Q6, Q1 and Q3 |
 | P2 | [M6 · Physical optimization](#m6-physical-optimization) | M4, M5 | The optimizer selects and explains fast plans |
 | P2 | [M7 · Prepared queries and reuse](#m7-prepared-queries-and-reuse) | M5 | Repeated executions reuse code safely |
+| P0 | [M8 · Subqueries that read no rows](#m8-subqueries-that-read-no-rows) | M6 | Any expression of aggregates has its value for no rows |
+| P0 | [M9 · A limit for the search](#m9-a-limit-for-the-search) | M6 | Planning time grows slowly with the number of joins |
+| P1 | [M10 · Many groups](#m10-many-groups) | M6 | Q10, Q11 and Q16 lose half as much time against the handwritten plans |
+| P2 | [M11 · Other data](#m11-other-data) | M7 | Tables that are not like TPC-H run correctly and fast |
 
 M4 and M5 can proceed independently after M3. M5 can use the unique-key joins and aggregation from
 M2. M7 can start once SQL binding and execution have stable interfaces.
@@ -269,6 +273,51 @@ were exchanged, misses and stale code are counted apart, and their times are in 
   error that says so.
 - If a table is replaced, its old version stays in memory until somebody asks for the query again or calls `refresh`.
 - The plan stays as it was when the data changes within its bounds, also if another one would be faster now.
+
+### M8 Subqueries that read no rows
+
+- [x] Compute what a subquery with one value gives for no rows from its whole expression, and use the null of the outer join only if
+  that is null for sure. Whether a row has a partner and whether its value is null are two questions.
+- [x] Cover a sum, only nulls, a valid zero and no rows, with `COALESCE`, `CASE`, `IS NULL` and `COUNT` inside and around the subquery.
+  Let the random queries have such expressions.
+
+**Done.** `(select coalesce(sum(x), 0) ...) = 0` lost the rows without a partner, without an error. The tests found a second case: if an
+aggregate made no difference, as in `case when count(*) > 1 then 3 else 3 end`, the query counted as one without groups. What was not reached:
+
+- `EXISTS` over a query with aggregates and subqueries that use a value of the query around them in anything but an equality are errors.
+
+### M9 A limit for the search
+
+- [x] Count the pairs of sets that the search for an order has to compare before it starts, and say in `explain` how many there are and
+  why it did not try them all.
+- [x] With more than 500 pairs, put the relations in a line that a greedy search finds, and find the best way to join neighbors. What the
+  greedy search found is kept, so no work is lost and there is always a complete plan.
+- [x] Test chains, stars, snowflakes, cycles and dense graphs, written in any order, and compare the cost with that of the best order.
+
+**Exit.** A star with 6 to 13 relations compiles in less than 100 µs (P50), and the plans of the 22 queries stay the same.
+
+**Done.** The results are in [docs/measurements.md](docs/measurements.md). There is no limit of 12 relations any more; 32 is the most that a query
+can have. On the way, joins with several partners for a key turned out to have a negative cost. What was not reached:
+
+- A line does not have all orders. The groups can only be in the table of its last join if that divides the line at one place.
+
+### M10 Many groups
+
+- [x] Divide the rows by their keys before anybody looks for a group, if there are many groups or few rows in each.
+- [x] Compare orders of joins with what the groups cost after them.
+
+**Exit.** With eight workers at SF1, Q10, Q11 and Q16 together take at most 1.73 ms longer than by hand, which is half of what it was.
+
+**Done.** It is 1.1 ms. What was not reached:
+
+- Q10 keeps the name, address, phone number and comment of every customer in the table of its join. It could read them for the first
+  20 rows alone.
+
+### M11 Other data
+
+- [ ] Import facts and dimensions that have nothing to do with TPC-H, with dictionaries of their own, nulls, long strings and skew, and run
+  queries with parameters over them while tables are replaced. Count what is an error and where the planner is wrong.
+- [ ] Decide after that what SQL needs next. Joins of strings with different dictionaries come first.
 
 ## Measurement protocol
 

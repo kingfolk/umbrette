@@ -444,7 +444,7 @@ private:
 
   /// With what the processor loses where it cannot predict whether a key is there.
   double costOf(const TableSize& t, bool unique) const {
-    const double share = t.found / std::max(t.probes, 1.0);
+    const double share = std::min(t.found / std::max(t.probes, 1.0), 1.0); // if a key has several partners on average, most have one
     return t.probes * std::min(share, 1 - share) * kMisprediction + (unique && isBetterDirect(t) ? costOfDirect(t) : costOfHashed(t, !unique));
   }
 
@@ -810,31 +810,26 @@ private:
   /// Dynamic Programming Algorithm for the Generation of Optimal Bushy Join Trees without Cross Products").
   class Search {
   public:
-    Search(Planner& planner, const Joins& j) : planner_(planner), j_(j), n_(static_cast<uint32_t>(j.inner.size())), best_(size_t{1} << n_, nullptr, planner.arena_) {}
+    Search(Planner& planner, const Joins& j) : planner_(planner), j_(j), n_(static_cast<uint32_t>(j.inner.size())), best_(planner.arena_) {}
+    /// How many pairs of sets there are to join, or one more than `most` if there are more than that.
+    uint32_t pairs(uint32_t most) {
+      most_ = most, pairs_ = 0;
+      forEachPair();
+      return pairs_;
+    }
     const Tree* run() {
+      most_ = UINT32_MAX, pairs_ = 0;
+      best_.assign(size_t{1} << n_, nullptr);
       for (uint32_t i = 0; i < n_; ++i) best_[1u << i] = planner_.leafTree(j_, i);
-      for (uint32_t i = n_; i-- > 0;) {
-        const uint32_t one = 1u << i;
-        complements(one);
-        grow(one, (one << 1) - 1);
-      }
+      forEachPair();
       return best_.back();
     }
 
-    /// The fastest order among those that end with a join whose table can have the groups, if that is better than what `run`
-    /// has found and a hash table for them.
     const Tree* withGroups(const Exs& keys) {
-      const Tree &fastest = *best_.back(), *found = &fastest;
       const auto all = static_cast<uint32_t>(best_.size() - 1);
-      double cost = planner_.options_.orderToFuse == Use::IfPossible ? 1e300 : fastest.cost + planner_.costOfGroups(fastest.rows, planner_.groupsOf(keys, fastest.rows));
-      for (uint32_t b = 1; b < all; ++b) {
-        const Tree *build = best_[b], *probe = best_[all ^ b];
-        if (!build || !probe || !(neighbors(b) & (all ^ b))) continue;
-        const Tree t = planner_.join(j_, *probe, *build, fastest.rows);
-        const double other = t.cost + build->rows * kToReadEntry;
-        if (other < cost && planner_.fusible(j_, t, keys) == &t) cost = other, found = planner_.newTree(t);
-      }
-      return found;
+      return planner_.withGroups(j_, *best_.back(), keys, [&](auto&& f) {
+        for (uint32_t b = 1; b < all; ++b) f(best_[all ^ b], best_[b]);
+      });
     }
 
   private:
@@ -843,15 +838,23 @@ private:
       for (uint32_t s = set; s; s &= s - 1) all |= j_.neighbors[static_cast<size_t>(std::countr_zero(s))];
       return all & ~set;
     }
+    /// Those with larger parts come later. Ends early if there are too many.
+    void forEachPair() {
+      for (uint32_t i = n_; i-- > 0 && pairs_ <= most_;) {
+        const uint32_t one = 1u << i;
+        complements(one);
+        grow(one, (one << 1) - 1);
+      }
+    }
     void grow(uint32_t set, uint32_t excluded) {
       const uint32_t near = neighbors(set) & ~excluded;
-      for (uint32_t s = near & -near; s; s = (s - near) & near) complements(set | s);
-      for (uint32_t s = near & -near; s; s = (s - near) & near) grow(set | s, excluded | near);
+      for (uint32_t s = near & -near; s && pairs_ <= most_; s = (s - near) & near) complements(set | s);
+      for (uint32_t s = near & -near; s && pairs_ <= most_; s = (s - near) & near) grow(set | s, excluded | near);
     }
     void complements(uint32_t set) {
       const uint32_t excluded = set | ((set & -set) * 2 - 1);
       const uint32_t near = neighbors(set) & ~excluded;
-      for (uint32_t s = near; s;) {
+      for (uint32_t s = near; s && pairs_ <= most_;) {
         const uint32_t v = std::bit_floor(s);
         s ^= v;
         consider(set, v);
@@ -860,21 +863,153 @@ private:
     }
     void growComplement(uint32_t set, uint32_t other, uint32_t excluded) {
       const uint32_t near = neighbors(other) & ~excluded;
-      for (uint32_t s = near & -near; s; s = (s - near) & near)
-        if (best_[other | s]) consider(set, other | s);
-      for (uint32_t s = near & -near; s; s = (s - near) & near) growComplement(set, other | s, excluded | near);
+      for (uint32_t s = near & -near; s && pairs_ <= most_; s = (s - near) & near) consider(set, other | s);
+      for (uint32_t s = near & -near; s && pairs_ <= most_; s = (s - near) & near) growComplement(set, other | s, excluded | near);
     }
     void consider(uint32_t a, uint32_t b) {
-      const Tree &x = *best_[a], &y = *best_[b];
-      const Tree*& best = best_[a | b];
-      const double rows = best ? best->rows : planner_.joinedRows(j_, x, y);
-      for (const Tree& t : {planner_.join(j_, x, y, rows), planner_.join(j_, y, x, rows)})
-        if (!best || t.cost < best->cost) best = planner_.newTree(t);
+      ++pairs_;
+      if (!best_.empty()) planner_.consider(j_, *best_[a], *best_[b], best_[a | b]);
     }
     Planner& planner_;
     const Joins& j_;
     const uint32_t n_;
-    std::pmr::vector<const Tree*> best_;
+    uint32_t most_ = 0, pairs_ = 0;
+    std::pmr::vector<const Tree*> best_; // for each set, and empty as long as they are only counted
+  };
+  /// The fastest order among those that end with a join whose table can have the groups, if that is better than the fastest of
+  /// all and a hash table for them. `forEach` calls its argument with the two sides of the last join.
+  const Tree* withGroups(const Joins& j, const Tree& fastest, const Exs& keys, auto&& forEach) {
+    const Tree* found = &fastest;
+    double cost = options_.orderToFuse == Use::IfPossible ? 1e300 : fastest.cost + costOfGroups(fastest.rows, groupsOf(keys, fastest.rows));
+    forEach([&](const Tree* probe, const Tree* build) { // all of these are connected with each other, as all relations are
+      if (!build || !probe) return;
+      const Tree t = join(j, *probe, *build, fastest.rows);
+      const double other = t.cost + build->rows * kToReadEntry;
+      if (other < cost && fusible(j, t, keys) == &t) cost = other, found = newTree(t);
+    });
+    return found;
+  }
+  void consider(const Joins& j, const Tree& x, const Tree& y, const Tree*& best) {
+    const double rows = best ? best->rows : joinedRows(j, x, y);
+    for (const Tree& t : {join(j, x, y, rows), join(j, y, x, rows)})
+      if (!best || t.cost < best->cost) best = newTree(t);
+  }
+
+  /// An order for more relations than `Search` can try. It puts them in a line, and then finds the best way to join neighbors
+  /// (Neumann and Radke, "Adaptive Optimization of Very Large Join Queries"). There are at most n^3 / 6 pairs of these, and if
+  /// that is too much, one side has few relations.
+  /// The line comes from joining the pair that looks best until one is left, in two ways. As that only joins neighbors, too, the
+  /// result is never slower.
+  class Line {
+  public:
+    Line(Planner& planner, const Joins& j) : planner_(planner), j_(j), n_(static_cast<uint32_t>(j.inner.size())), best_(size_t{n_} * n_, nullptr, planner.arena_) {}
+    const Tree* run() {
+      // The fewest rows are best for most queries, but now and then something cheap in between is much better.
+      const Part byRows = joinGreedily([](const Tree& t) { return t.rows; });
+      const Part bySavings = joinGreedily([](const Tree& t) { return (t.rows - t.probe->rows) / (t.cost - t.probe->cost - t.build->cost); });
+      const Part& better = byRows.tree->cost <= bySavings.tree->cost ? byRows : bySavings;
+      place(better, *better.tree, 0);
+      const uint32_t smaller = mostInSmaller();
+      for (uint32_t size = 2; size <= n_; ++size)
+        for (uint32_t first = 0; first + size <= n_; ++first)
+          for (uint32_t k = 1; k < size; ++k) {
+            if (std::min(k, size - k) > smaller) continue;
+            const Tree *x = at(first, k), *y = at(first + k, size - k);
+            if (x && y && near(*x) & y->set) ++pairs_, planner_.consider(j_, *x, *y, at(first, size));
+          }
+      return at(0, n_);
+    }
+    /// See there. This only knows the orders that divide the line at one place.
+    const Tree* withGroups(const Exs& keys) {
+      return planner_.withGroups(j_, *at(0, n_), keys, [&](auto&& f) {
+        for (uint32_t k = 1; k < n_; ++k) f(at(0, k), at(k, n_ - k)), f(at(k, n_ - k), at(0, k));
+      });
+    }
+    uint32_t pairs() const { return pairs_; }
+
+  private:
+    struct Part {
+      const Tree* tree;
+      uint32_t near;                    // the relations next to it
+      std::array<uint8_t, 32> relations; // as they will be in the line
+      uint32_t count;
+    };
+    /// How many relations the smaller side of a join can have so that there are not too many pairs. It is at least one.
+    uint32_t mostInSmaller() const {
+      for (uint32_t most = 1;; ++most) {
+        uint32_t pairs = 0;
+        for (uint32_t size = 2; size <= n_; ++size) pairs += (n_ - size + 1) * std::min(size - 1, 2 * (most + 1));
+        if (pairs > planner_.options_.mostPairs || most >= n_ / 2) return most;
+      }
+    }
+    const Tree*& at(uint32_t first, uint32_t size) { return best_[size_t{first} * n_ + size - 1]; }
+    uint32_t near(const Tree& t) const {
+      uint32_t all = 0;
+      for (uint64_t s = t.set; s; s &= s - 1) all |= j_.neighbors[static_cast<size_t>(std::countr_zero(s))];
+      return all;
+    }
+    /// Joins the pair with the smallest rank again and again.
+    Part joinGreedily(auto&& rank) {
+      std::pmr::vector<Part> parts(planner_.arena_);
+      for (uint32_t i = 0; i < n_; ++i) parts.push_back({.tree = planner_.leafTree(j_, i), .near = j_.neighbors[i], .relations = {static_cast<uint8_t>(i)}, .count = 1});
+      struct Pair {
+        const Tree* tree = nullptr;
+        double rank = 0;
+      };
+      std::pmr::vector<Pair> pairs(size_t{n_} * n_, planner_.arena_); // of parts, the first one with the smaller position
+      const auto look = [&](uint32_t a, uint32_t b) {
+        const Tree &x = *parts[a].tree, &y = *parts[b].tree;
+        Pair& p = pairs[size_t{a} * n_ + b];
+        p.tree = nullptr;
+        if (!(parts[a].near & y.set)) return;
+        planner_.consider(j_, x, y, p.tree);
+        ++pairs_;
+        p.rank = rank(*p.tree);
+      };
+      for (uint32_t a = 0; a < n_; ++a)
+        for (uint32_t b = a + 1; b < n_; ++b) look(a, b);
+      for (uint32_t left = n_; left > 1; --left) {
+        uint32_t x = 0, y = 0;
+        for (uint32_t a = 0; a < n_; ++a)
+          for (uint32_t b = a + 1; b < n_; ++b)
+            if (pairs[size_t{a} * n_ + b].tree && (!y || pairs[size_t{a} * n_ + b].rank < pairs[size_t{x} * n_ + y].rank)) x = a, y = b;
+        Part &to = parts[x], &from = parts[y];
+        to.tree = pairs[size_t{x} * n_ + y].tree;
+        connect(to, from);
+        for (uint32_t i = 0; i < n_; ++i) {
+          pairs[size_t{std::min(i, y)} * n_ + std::max(i, y)].tree = nullptr;
+          if (i != x && parts[i].tree && i != y) look(std::min(i, x), std::max(i, x));
+        }
+        from.tree = nullptr;
+      }
+      return parts[0];
+    }
+    /// Puts one part behind the other, and turns them around so that relations which are joined meet, if that is possible.
+    void connect(Part& a, Part& b) const {
+      const auto meet = [&](uint32_t x, uint32_t y) { return j_.neighbors[x] >> y & 1; };
+      const auto turn = [](Part& p) { std::reverse(p.relations.begin(), p.relations.begin() + p.count); };
+      const uint32_t first = a.relations[0], last = a.relations[a.count - 1], start = b.relations[0], end = b.relations[b.count - 1];
+      if (!meet(last, start)) {
+        if (meet(last, end)) turn(b);
+        else if (meet(first, start)) turn(a);
+        else if (meet(first, end)) turn(a), turn(b);
+      }
+      std::ranges::copy_n(b.relations.begin(), b.count, a.relations.begin() + a.count);
+      a.count += b.count, a.near |= b.near;
+    }
+    /// Keeps the parts of this tree, whose relations begin here in the line.
+    void place(const Part& line, const Tree& t, uint32_t first) {
+      at(first, static_cast<uint32_t>(std::popcount(t.set))) = &t;
+      if (!t.probe) return;
+      const bool inFront = t.probe->set >> line.relations[first] & 1;
+      const Tree &a = inFront ? *t.probe : *t.build, &b = inFront ? *t.build : *t.probe;
+      place(line, a, first), place(line, b, first + static_cast<uint32_t>(std::popcount(a.set)));
+    }
+    Planner& planner_;
+    const Joins& j_;
+    const uint32_t n_;
+    uint32_t pairs_ = 0;
+    std::pmr::vector<const Tree*> best_; // for each part of the line
   };
 
   const Tree* chooseOrder(Joins& j) { return noted(j, findOrder(j)); }
@@ -917,10 +1052,21 @@ private:
       const auto other = static_cast<uint32_t>(std::countr_zero(missing));
       j.neighbors[0] |= 1u << other, j.neighbors[other] |= 1;
     }
-    if (options_.searchOrder && n <= kMaxSearched) {
+    if (options_.searchOrder) {
+      const auto find = [&](auto&& search) {
+        const Tree* const fastest = search.run();
+        return keys && options_.orderToFuse != Use::Never && !fusible(j, *fastest, *keys) ? search.withGroups(*keys) : fastest;
+      };
       Search search(*this, j);
-      const Tree* const fastest = search.run();
-      return keys && options_.orderToFuse != Use::Never && !fusible(j, *fastest, *keys) ? search.withGroups(*keys) : fastest;
+      const uint32_t pairs = n > kMaxSearched ? UINT32_MAX : search.pairs(options_.mostPairs);
+      if (pairs <= options_.mostPairs && n <= kMaxSearched) {
+        if (options_.notes) note("order of {} relations: the best of all, from {} pairs", n, pairs);
+        return find(search);
+      }
+      Line line(*this, j);
+      const Tree* const found = find(line);
+      if (options_.notes) note("order of {} relations: the best of a line, from {} pairs instead of more than {}", n, line.pairs(), options_.mostPairs);
+      return found;
     }
 
     // As they are written, as long as something connects them; the larger side is read and the other one is the table.

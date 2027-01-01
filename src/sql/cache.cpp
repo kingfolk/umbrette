@@ -10,12 +10,12 @@ namespace umb::sql {
 void QueryCache::appendKey(std::pmr::string& key, std::string_view text, const Options& options) {
   // A new option does not compile here before it has a place in the key.
   const auto& [planner, strategy, explanation, constants, expected, hideLiterals, headroom] = options;
-  const auto& [searchOrder, deriveEqualities, direct, lateFilters, arrays, shared, own, partition, fuse, orderToFuse, lookUpGroups, restrictGroups, restrictEarly, groupEarly, shareReads, workers, notes] = planner;
+  const auto& [searchOrder, mostPairs, deriveEqualities, direct, lateFilters, arrays, shared, own, partition, fuse, orderToFuse, lookUpGroups, restrictGroups, restrictEarly, groupEarly, shareReads, workers, notes] = planner;
   for (const bool b : {searchOrder, deriveEqualities, arrays, fuse, lookUpGroups, groupEarly, shareReads, hideLiterals, headroom, constants != nullptr}) key += b ? '1' : '0';
   for (const Use u : {direct, lateFilters, shared, own, partition, orderToFuse, restrictGroups, restrictEarly}) key += static_cast<char>('0' + static_cast<int>(u));
   key += strategy ? static_cast<char>('0' + static_cast<int>(*strategy)) : '-';
   const auto add = [&](const auto& number) { key.append(reinterpret_cast<const char*>(&number), sizeof number); };
-  add(workers);
+  add(workers), add(mostPairs);
   if (constants) {
     add(constants->size());
     for (const Argument& a : *constants) {

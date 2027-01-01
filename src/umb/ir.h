@@ -311,6 +311,7 @@ private:
   bool unreachable_ = false; // a filter that is always false came before
   std::pmr::vector<Inst> insts_;
   std::pmr::vector<Range> ranges_; // parallel to insts_
+  std::array<uint64_t, 4> loaded_{}; // one bit for each column that has been loaded before
   std::pmr::vector<Range> intervals_;
   std::pmr::vector<ValueId> operands_;
   std::pmr::vector<Table> tables_;

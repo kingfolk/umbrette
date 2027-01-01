@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -118,7 +119,7 @@ public:
   Frames(const Frames&) = delete;
   ~Frames() {
     forEachActive([&](std::byte* frame) {
-      for (const ir::Merge& m : merges())
+      for (const ir::Merge& m : code_.merges)
         if (m.kind->destroy) m.kind->destroy(frame + m.frameOffset, m.cells);
     });
   }
@@ -130,7 +131,7 @@ public:
     std::byte* const frame = at(worker);
     if (std::exchange(active(worker), true)) return frame;
     std::memset(frame, 0, code_.frameBytes);
-    for (const ir::Merge& m : merges())
+    for (const ir::Merge& m : code_.merges)
       if (m.kind->initialize) m.kind->initialize(frame + m.frameOffset, m.cells);
     bind(frame);
     return frame;
@@ -140,7 +141,7 @@ public:
   bool mergeInto(std::byte* state) {
     bool fits = true;
     forEachActive([&](const std::byte* frame) {
-      for (const ir::Merge& m : merges()) fits &= m.kind->merge(state + m.stateOffset, frame + m.frameOffset, m.cells);
+      for (const ir::Merge& m : code_.merges) fits &= m.kind->merge(state + m.stateOffset, frame + m.frameOffset, m.cells);
     });
     return fits;
   }
@@ -149,7 +150,6 @@ private:
   struct alignas(kCacheLine) Line {
     std::byte bytes[kCacheLine];
   };
-  std::span<const ir::Merge> merges() const { return std::span(code_.merges).first(code_.mergeCount); }
   std::byte* at(unsigned worker) { return memory_[worker * lines_].bytes; }
   /// Kept in the last byte behind the frame, because nobody else writes to its cache line.
   bool& active(unsigned worker) { return reinterpret_cast<bool&>(at(worker)[lines_ * sizeof(Line) - 1]); }
@@ -229,7 +229,7 @@ public:
   /// Setup: makes room in the tables that the pipeline fills and checks those that it uses.
   PipelineRun(const PipelineCode& code, uint64_t rows, std::byte* state, WorkerPool& pool)
       : code_(code), state_(state), pool_(pool), frames_(code, pool.size()) {
-    for (const ir::Table& t : tables()) {
+    for (const ir::Table& t : code_.tables) {
       if (t.rows) {
         rowStore(t).open(t.entryBytes, t.keys, pool.size());
         continue;
@@ -243,25 +243,23 @@ public:
         throw std::logic_error("lookup in a hash table that is not built yet");
       }
     }
-    for (size_t i = 0; i < ownSums().size(); ++i) {
-      const ir::OwnSum& sum = code.ownSums[i];
-      ownSums()[i].emplace(sum, reinterpret_cast<const DenseTableBase*>(state + sum.stateOffset)->access, pool.size());
-    }
+    for (const ir::OwnSum& sum : code.ownSums) owned_.emplace_back(sum, reinterpret_cast<const DenseTableBase*>(state + sum.stateOffset)->access, pool.size());
+    arrays_.resize(owned_.size() * pool.size());
   }
 
   /// All workers run the generated code.
   Status work(const void* const* columns, uint64_t rows) {
-    for (const ir::Table& t : tables())
+    for (const ir::Table& t : code_.tables)
       if (!t.rows) sumBound(t) = ir::addSaturating(sumBound(t), t.added); // from here on, entries change
     constexpr uint64_t kGrain = 8 * kVectorRows;
     std::atomic<Status> result = Status::Ok;
     pool_.parallelFor(rows, kGrain, [&](unsigned worker, uint64_t begin, uint64_t end) {
       if (result.load(std::memory_order_relaxed) != Status::Ok) return;
-      std::array<void*, PipelineCode::kMaxOwnSums> own;
-      std::ranges::transform(ownSums(), own.begin(), [&](auto& arrays) { return arrays->of(worker); });
+      void** const own = arrays_.data() + worker * owned_.size();
+      std::ranges::transform(owned_, own, [&](OwnArrays& arrays) { return arrays.of(worker); });
       std::byte* const frame = frames_.of(worker, [&](std::byte* f) { bind(worker, f); });
-      if (const Status s = scan(code_, columns, begin, end, frame, own.data(), state_); s != Status::Ok) result.store(s, std::memory_order_relaxed);
-      for (const ir::Table& t : tables())
+      if (const Status s = scan(code_, columns, begin, end, frame, own, state_); s != Status::Ok) result.store(s, std::memory_order_relaxed);
+      for (const ir::Table& t : code_.tables)
         if (t.rows) rowStore(t).publish(rowAccess(frame, t));
         else if (fills(t)) hashTable(t).publish(worker, access(frame, t).cursor);
     });
@@ -271,13 +269,13 @@ public:
   /// Adds what each worker has to the state.
   Status merge() {
     bool fits = frames_.mergeInto(state_);
-    for (const auto& arrays : ownSums()) fits &= arrays->addUp(pool_);
+    for (const OwnArrays& arrays : owned_) fits &= arrays.addUp(pool_);
     return fits ? Status::Ok : Status::Overflow;
   }
 
   /// Makes the filled tables ready for lookups.
   Status finalize() {
-    for (const ir::Table& t : tables()) {
+    for (const ir::Table& t : code_.tables) {
       if (fills(t)) hashTable(t).build(pool_);
       if (!t.rows) continue;
       if (const Status s = rowStore(t).finish(code_.rowMerges, pool_); s != Status::Ok) return s;
@@ -286,8 +284,6 @@ public:
   }
 
 private:
-  std::span<const ir::Table> tables() const { return std::span(code_.tables).first(code_.tableCount); }
-  std::span<std::optional<OwnArrays>> ownSums() { return std::span(owned_).first(code_.ownSumCount); }
   HashTableBase& hashTable(const ir::Table& t) const { return *reinterpret_cast<HashTableBase*>(state_ + t.stateOffset); }
   DenseTableBase& denseTable(const ir::Table& t) const { return *reinterpret_cast<DenseTableBase*>(state_ + t.stateOffset); }
   uint64_t& sumBound(const ir::Table& t) const { return t.dense ? denseTable(t).sumBound : hashTable(t).sumBound; }
@@ -296,7 +292,7 @@ private:
   static RowAccess& rowAccess(std::byte* frame, const ir::Table& t) { return *reinterpret_cast<RowAccess*>(frame + t.frameOffset); }
   static HashTableAccess& access(std::byte* frame, const ir::Table& t) { return *reinterpret_cast<HashTableAccess*>(frame + t.frameOffset); }
   void bind(unsigned worker, std::byte* frame) const {
-    for (const ir::Table& t : tables()) {
+    for (const ir::Table& t : code_.tables) {
       if (t.rows) {
         rowAccess(frame, t) = rowStore(t).accessOf(worker);
         continue;
@@ -314,7 +310,8 @@ private:
   std::byte* const state_;
   WorkerPool& pool_;
   Frames frames_;
-  std::array<std::optional<OwnArrays>, PipelineCode::kMaxOwnSums> owned_;
+  std::deque<OwnArrays> owned_;
+  std::vector<void*> arrays_; // for each worker those of `owned_`
 };
 
 } // namespace

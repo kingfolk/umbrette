@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "umb/type.h"
@@ -97,7 +98,8 @@ private:
   const uint64_t rows_;
   const uint64_t version_ = nextVersion();
   std::unique_ptr<Column[]> columns_;
-  std::vector<uint32_t> ranked_; // for each column
+  std::unordered_map<std::string_view, uint32_t> names_; // those of columns_
+  std::vector<uint32_t> ranked_;                         // for each column
   static constexpr uint32_t kMaxParts = 16;
   struct Part {
     uint32_t text, from, length;

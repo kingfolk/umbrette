@@ -261,8 +261,15 @@ struct Plan {
   std::pmr::vector<TextPattern> patterns;
   NodeId output; // an Output
 
+  /// What has been added, to find it again.
+  struct Known {
+    explicit Known(std::pmr::memory_resource* memory) : hashes(memory), slots(memory) {}
+    std::pmr::vector<uint32_t> hashes;
+    std::pmr::vector<uint32_t> slots; // a hash table with positions counted from 1, or empty if there are only few
+  };
+
 private:
-  std::pmr::vector<uint32_t> exprHashes_, columnHashes_;
+  Known knownExprs_, knownColumns_;
 };
 /// For people to read. A column is a number after #, and each node names those that it adds.
 std::string toString(const Plan& plan);

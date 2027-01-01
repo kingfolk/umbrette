@@ -173,6 +173,7 @@ private:
     uint32_t seenIn = 0, madeIn = 0; // passes that have checked it and that have made `number`
     uint32_t heldIn[2] = {0, 0};     // and `holds`,
     uint32_t testedIn = 0;           // and `test`
+    uint32_t lastState = kNone;      // in states_, with this argument
     ir::ValueId test{kNone};         // TextTest: the outcome as the runtime writes it down
     ir::ValueId holds[2] = {{kNone}, {kNone}}; // conditions: whether it is false, and whether it is true
     Number number;
@@ -226,6 +227,7 @@ private:
     Form form = Form::Plain;
     Handle field;
     uint8_t bytes = sizeof(uint64_t);
+    uint32_t next = kNone; // with the same argument
   };
 
   // ---- Errors and access by position --------------------------------------------------------------
@@ -791,10 +793,12 @@ private:
     p.firstState = static_cast<uint32_t>(states_.size());
     const Node& sink = node(p.sink);
     const auto stateOf = [&](Kind kind, ExprId argument) { // an average and a sum of the same values share it
-      uint32_t i = p.firstState;
-      while (i < states_.size() && (states_[i].kind != kind || states_[i].argument != argument)) ++i;
-      if (i == states_.size()) states_.push_back({kind, argument, formOf(kind, exprs_[argument.index], p.rowBound), {}});
-      return i;
+      uint32_t& last = exprs_[argument.index].lastState;
+      for (uint32_t i = last; i != kNone && i >= p.firstState; i = states_[i].next)
+        if (states_[i].kind == kind) return i;
+      states_.push_back({kind, argument, formOf(kind, exprs_[argument.index], p.rowBound), {}});
+      states_.back().next = std::exchange(last, static_cast<uint32_t>(states_.size() - 1));
+      return last;
     };
     const bool hashed = !asSingle(sink) && !asArray(sink) && !std::holds_alternative<GroupJoin>(sink);
     bool needsRows = !hashed;

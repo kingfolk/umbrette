@@ -15,6 +15,7 @@
 
 #include "umb/abi.h"
 #include "umb/dense_table.h"
+#include "umb/few.h"
 #include "umb/hash_table.h"
 #include "umb/ir.h"
 #include "umb/table.h"
@@ -451,24 +452,18 @@ constexpr const char* name(Strategy s) {
 /// Generated code, the filters that the runtime applies before calling it, and what has to be in its frame.
 struct PipelineCode {
   static constexpr size_t kMaxFilters = 8; // further predicates stay in the generated code
-  static constexpr size_t kMaxTables = 6;
-  static constexpr size_t kMaxOwnSums = 4;
-  static constexpr size_t kMaxMerges = 16; // neighboring aggregates count as one
   static constexpr size_t kMaxColumns = 256;
   PipelineFn fn = nullptr;
   void* memory = nullptr; // start of the allocation; `fn` may point behind it
   uint32_t filterCount = 0;
-  uint32_t tableCount = 0;
-  uint32_t ownSumCount = 0;
-  uint32_t mergeCount = 0;
   uint32_t frameBytes = 0;
   uint32_t codeBytes = 0;
   uint32_t columnCount = 0; // with those that the runtime makes for the results of text tests, or 0 if there are none
   std::array<uint64_t, kMaxColumns / 64> columns{}; // one bit for each column that the pipeline reads
   std::array<ColumnFilter, kMaxFilters> filters{};
-  std::array<ir::Table, kMaxTables> tables{};
-  std::array<ir::OwnSum, kMaxOwnSums> ownSums{};
-  std::array<ir::Merge, kMaxMerges> merges{};
+  Few<ir::Table, 6> tables;
+  Few<ir::OwnSum, 2> ownSums;
+  Few<ir::Merge, 8> merges; // neighboring aggregates count as one
   std::vector<TextFilter> texts;
   std::vector<RowMerge> rowMerges; // of the groups that the pipeline makes
 };

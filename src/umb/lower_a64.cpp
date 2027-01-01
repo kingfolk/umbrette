@@ -1442,15 +1442,9 @@ PipelineCode Compiler::publish(const ir::Function& fn, Strategy strategy) {
   }
   for (const Inst& i : fn.insts())
     if ((i.op == Op::Load || i.op == Op::Byte) && std::ranges::none_of(fn.texts(), [&](const TextFilter& t) { return t.into == i.a; })) reads(i.a);
-  if (fn.tables().size() > PipelineCode::kMaxTables) throw CompileError("pipeline uses too many hash tables");
-  result.tableCount = static_cast<uint32_t>(fn.tables().size());
-  std::ranges::copy(fn.tables(), result.tables.begin());
-  if (fn.ownSums().size() > PipelineCode::kMaxOwnSums) throw CompileError("pipeline has too many sums of its own");
-  result.ownSumCount = static_cast<uint32_t>(fn.ownSums().size());
-  std::ranges::copy(fn.ownSums(), result.ownSums.begin());
-  if (fn.merges().size() > PipelineCode::kMaxMerges) throw CompileError("aggregates of the pipeline are too scattered");
-  result.mergeCount = static_cast<uint32_t>(fn.merges().size());
-  std::ranges::copy(fn.merges(), result.merges.begin());
+  result.tables.assign(fn.tables());
+  result.ownSums.assign(fn.ownSums());
+  result.merges.assign(fn.merges());
   result.frameBytes = fn.frameBytes();
   result.codeBytes = static_cast<uint32_t>(b.code.code_size());
   // Copies the code into MAP_JIT memory, toggling write permission and flushing the instruction cache.

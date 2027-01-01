@@ -53,8 +53,11 @@ ValueId Function::constant(uint64_t v) { return append({.op = Op::Const}, {v, v}
 
 ValueId Function::load(uint32_t column, uint8_t bytes, Range range, uint32_t offset) {
   if (range.isPoint()) return constant(range.lo);
-  for (uint32_t i = 0; i < insts_.size(); ++i) // a pipeline reads a handful of columns
+  uint64_t& loaded = loaded_[column / 64 % loaded_.size()];
+  const uint64_t bit = uint64_t{1} << column % 64;
+  for (uint32_t i = 0; i < insts_.size() && loaded & bit; ++i) // which does not happen often
     if (insts_[i].op == Op::Load && insts_[i].a == column && insts_[i].offset == offset) return {i};
+  loaded |= bit;
   return append({.op = Op::Load, .bytes = bytes, .offset = fieldOffset(offset), .a = column}, range);
 }
 

@@ -106,7 +106,73 @@ RawTable randomTable(std::mt19937_64& rng, uint64_t rows) {
 }
 } // namespace
 
+/// What a planner can learn from some rows.
+void testSamples() {
+  RawTable raw{.name = "t", .rows = 20'000, .columns = {}};
+  const auto add = [&](const char* name, auto&& valueOf, auto&& isNull) {
+    RawColumn c{.name = name, .type = typeOf<Dec<0>>()};
+    for (uint64_t row = 0; row < raw.rows; ++row) c.numbers.push_back(valueOf(row)), c.nulls.push_back(isNull(row));
+    raw.columns.push_back(std::move(c));
+  };
+  const auto never = [](uint64_t) { return false; };
+  add("skewed", [](uint64_t row) { return static_cast<int64_t>(row % 2 ? 1'000'000 : row * 7919 % 20'000); }, never);
+  add("nulls", [](uint64_t row) { return static_cast<int64_t>(row % 3000) - 100; }, [](uint64_t row) { return row % 4 != 0; });
+  add("far", [](uint64_t row) { return static_cast<int64_t>(row * 31 % 5) * 1'000'000; }, never);
+  add("same", [](uint64_t) { return int64_t{5}; }, never);
+  add("empty", [](uint64_t) { return int64_t{0}; }, [](uint64_t) { return true; });
+  const auto table = makeTable(raw);
+  const auto of = [&](const char* name) { return *table->find(name); };
+  for (uint32_t c = 0; c < table->columns(); ++c) {
+    const auto sample = table->sample(c);
+    check(sample->values.size() == ColumnSample::kRows && std::ranges::is_sorted(sample->values) && sample == table->sample(c), "the sample is made once");
+  }
+  const auto near = [](double a, double b) { return std::abs(a - b) < .07; };
+  check(near(table->sample(of("skewed"))->mostCommon, .5) && !table->sample(of("nulls"))->mostCommon && near(table->sample(of("far"))->mostCommon, .2), "only a value that stands out is common");
+  check(table->sample(of("same"))->mostCommon == 1 && !table->sample(of("empty"))->mostCommon, "all rows, and none");
+  const ColumnSample& nulls = *table->sample(of("nulls"));
+  check(near(nulls.share(nulls.nulls), .75) && nulls.below(-100, false) == 0 && nulls.below(3000, true) == nulls.count() && nulls.below(-101, true) == 0, "nulls are no values");
+  check(near(nulls.share(nulls.below(1400, false), .125), .125) && nulls.share(0, .5) < .001, "a sample counts if it contradicts what is usual");
+  check(table->distinct(of("far")) == 5 && table->distinct(of("same")) == 1 && table->distinct(of("empty")) == 1, "few values, also if they are far from each other");
+  check(table->distinct(of("skewed")) == 20'000, "a sample does not have all of many values");
+}
+
+/// Strings that change their numbers, and those that become others.
+void testChangedStrings() {
+  using enum StringChange::Kind;
+  const auto tableOf = [](std::vector<std::string> strings) {
+    RawTable raw{.name = "t", .rows = strings.size() * 8, .columns = {{.name = "s", .type = {.kind = Kind::Text}}}};
+    for (int i = 0; i < 8; ++i) raw.columns[0].strings.insert(raw.columns[0].strings.end(), strings.begin(), strings.end());
+    return makeTable(raw);
+  };
+  const auto namesOf = [](const Table& t) -> const Dictionary& { return *(t.load(0), t.schema().columns[0].type.names); };
+  auto first = tableOf({"b", "d", "D", "é"});
+  auto other = tableOf({"a", "b", "c", "é", "z"});
+  const Dictionary &names = namesOf(*first), &to = namesOf(*other);
+  const auto numbers = [&](const StringChange& change) { // in the order of the strings: D, b, d, é
+    const NewStrings strings = umb::changed(names, change);
+    check(strings.numbers.size() == names.size + 1 && std::ranges::max(strings.numbers) <= strings.largest, "one for each string and for null");
+    return std::vector(strings.numbers.begin() + 1, strings.numbers.end());
+  };
+  check(numbers({.kind = Same, .to = &to}) == std::vector<uint32_t>{5, 1, 5, 4}, "the same string, or none");
+  check(numbers({.kind = Before, .to = &to}) == std::vector<uint32_t>{0, 1, 3, 4}, "how many are less, in the order of their bytes");
+  check(numbers({.kind = After, .to = &to}) == std::vector<uint32_t>{0, 2, 3, 5}, "or the same");
+  check(numbers({.kind = Length}) == std::vector<uint32_t>{1, 1, 1, 1}, "characters, not bytes");
+  checkThrows<std::runtime_error>([&] { umb::changed(names, {.kind = Lower}); }, "a letter that is not ASCII");
+  const NewStrings upper = umb::changed(to, {.kind = Part, .from = 0, .length = 0});
+  check(upper.names && upper.names->dictionary()->size == 1 && upper.largest == 0, "all strings can become the same one");
+
+  // A table keeps them as long as the other one is there.
+  const StringChange change{.kind = Same, .to = &to};
+  const auto made = first->changed(names, change, other);
+  check(made == first->changed(names, change, other) && made != first->changed(names, {.kind = Before, .to = &to}, other), "each is made once");
+  other.reset();
+  other = tableOf({"x", "y"});
+  check(first->changed(names, {.kind = Same, .to = &namesOf(*other)}, other)->numbers[1] == 2, "nobody gets what was made for a table that is gone");
+}
+
 void testCatalog() {
+  testSamples();
+  testChangedStrings();
   const Directory directory;
   std::mt19937_64 rng(1);
   for (const uint64_t rows : {0, 1, 7, 300, 5000}) {

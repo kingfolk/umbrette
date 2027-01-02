@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "sql/bound.h"
+#include "sql/expectation.h"
 #include "sql/parameters.h"
 #include "sql/planner.h"
 #include "umb/catalog.h"
@@ -41,6 +42,7 @@ class CompiledSql {
 public:
   /// Throws SqlError if the text is wrong or needs something that is not there yet.
   CompiledSql(Compiler& compiler, const Catalog& catalog, std::string_view text, const Options& options = {}, Timings* timings = nullptr);
+  CompiledSql(CompiledSql&&) = default; // a copy would read the columns of this one
 
   /// Throws SqlError unless there is a suitable value for each parameter.
   Result run(std::span<const Argument> arguments, WorkerPool& pool = WorkerPool::serial()) const;
@@ -49,6 +51,12 @@ public:
   /// The same code for the tables that are in the catalog now. Null if it could be wrong for them, and then `why` gets the
   /// reason; see PinnedTable::replacedBy. This one still has the old ones.
   std::shared_ptr<const CompiledSql> withTablesOf(const Catalog& catalog, std::string* why = nullptr) const;
+  /// Which shares of the rows of its tables probably pass the conditions that depend on these parameters. Empty if that says
+  /// nothing. Throws SqlError like `run`.
+  std::vector<double> sharesFor(std::span<const Argument> arguments) const;
+  /// Those for the values that the planner expected. Empty if it got none.
+  const std::vector<double>& expectedShares() const { return code_->shares; }
+
   /// Whether the catalog still has these tables.
   bool isCurrent(const Catalog& catalog) const;
 
@@ -67,6 +75,8 @@ private:
     std::vector<std::shared_ptr<const void>> owners; // of dictionaries that are only here
     std::vector<Slot> slots;
     std::vector<Argument> literals;
+    std::vector<Expectation> expectations;
+    std::vector<double> shares;
     uint32_t parameters = 0;
     Strategy strategy = Strategy::ShortCircuit;
     std::optional<plan::CompiledPlan> plan;
@@ -74,6 +84,7 @@ private:
   CompiledSql() = default;
   const Dictionary* current(const Dictionary* names) const;
   static plan::ParameterValue valueOf(Slot slot, const Code& code, std::span<const Argument> arguments);
+  void valuesOf(std::span<const Argument> arguments, std::pmr::vector<plan::ParameterValue>& values) const;
 
   std::shared_ptr<const Code> code_;
   std::vector<PinnedTable> tables_;

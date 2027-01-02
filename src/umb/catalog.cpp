@@ -410,21 +410,26 @@ Table::Table(std::string name, uint64_t rows, std::vector<ColumnSource> columns,
     : name_(std::move(name)), rows_(rows), uniques_([&] {
         for (uint32_t i = 0; i < columns.size(); ++i)
           if (columns[i].schema.unique && !columns[i].schema.nullable) uniques.push_back({i});
+        // Nobody compares texts, but their positions.
+        const auto isText = [](const ColumnSource& c) { return c.schema.type.kind == Kind::Text; };
+        for (auto& set : uniques)
+          for (uint32_t& c : set)
+            if (isText(columns[c])) c = static_cast<uint32_t>(columns.size() + static_cast<size_t>(std::count_if(columns.begin(), columns.begin() + c, isText)));
         return std::move(uniques);
       }()) {
   const auto given = static_cast<uint32_t>(columns.size());
-  const auto addNumbers = [&](bool nullable, std::function<LoadedColumn()> load) {
-    columns.push_back({.name = "", .schema = {.name = "", .type = {.kind = Kind::Enum}, .bytes = sizeof(uint32_t), .min = 0, .max = 0, .base = nullable ? -1 : 0, .nullable = nullable}, .load = std::move(load)});
+  const auto addNumbers = [&](bool nullable, bool unique, std::function<LoadedColumn()> load) {
+    columns.push_back({.name = "", .schema = {.name = "", .type = {.kind = Kind::Enum}, .bytes = sizeof(uint32_t), .min = 0, .max = 0, .base = nullable ? -1 : 0, .nullable = nullable, .unique = unique}, .load = std::move(load)});
   };
   ranked_.resize(given);
   for (uint32_t i = 0; i < given; ++i) {
     if (columns[i].schema.type.kind != Kind::Text) continue;
     const auto column = ranked_[i] = static_cast<uint32_t>(columns.size());
-    addNumbers(columns[i].schema.nullable, [this, i, column] { return number(i, column, std::identity()); });
+    addNumbers(columns[i].schema.nullable, columns[i].schema.unique, [this, i, column] { return number(i, column, std::identity()); });
   }
   firstPart_ = static_cast<uint32_t>(columns.size());
   const bool hasTexts = firstPart_ > given;
-  for (uint32_t i = 0; hasTexts && i < kMaxParts; ++i) addNumbers(false, {}); // for `part`
+  for (uint32_t i = 0; hasTexts && i < kMaxParts; ++i) addNumbers(false, false, {}); // for `part`
   columns_ = std::make_unique<Column[]>(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     columns_[i].source = std::move(columns[i]);
@@ -504,28 +509,76 @@ uint32_t Table::part(uint32_t text, uint32_t from, uint32_t length) const {
   return column;
 }
 
+namespace {
+std::string withCase(std::string_view s, bool upper) {
+  std::string other(s);
+  for (char& c : other) {
+    if (c & 0x80) throw std::runtime_error("upper and lower case are only known for ASCII so far");
+    if (c >= (upper ? 'a' : 'A') && c <= (upper ? 'z' : 'Z')) c ^= 0x20;
+  }
+  return other;
+}
+} // namespace
+
+NewStrings changed(const Dictionary& names, const StringChange& change) {
+  using Change = StringChange::Kind;
+  NewStrings made{.numbers = std::vector<uint32_t>(std::max<uint64_t>(names.size, 1) + 1)};
+  const std::span numbers = std::span(made.numbers).subspan(1);
+  if (change.to) {
+    const Dictionary& to = *change.to;
+    const bool few = names.size * static_cast<uint64_t>(std::bit_width(to.size)) < names.size + to.size;
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < names.size; ++i) {
+      const std::string_view s = names.at(i);
+      if (few) at = to.lowerBound(s);
+      else while (at < to.size && to.at(at) < s) ++at;
+      const bool same = at < to.size && to.at(at) == s;
+      numbers[i] = static_cast<uint32_t>(change.kind == Change::Before ? at : change.kind == Change::After ? at + same : same ? at : to.size);
+    }
+    made.largest = static_cast<uint32_t>(to.size);
+  } else if (change.kind == Change::Length) {
+    for (uint64_t i = 0; i < names.size; ++i) {
+      numbers[i] = static_cast<uint32_t>(std::ranges::count_if(names.at(i), [](char c) { return (c & 0xc0) != 0x80; })); // the first bytes of characters
+      made.largest = std::max(made.largest, numbers[i]);
+    }
+  } else {
+    std::vector<std::string> all;
+    for (uint64_t i = 0; i < names.size; ++i)
+      all.push_back(change.kind == Change::Part ? std::string(substring(names.at(i), change.from, change.length)) : withCase(names.at(i), change.kind == Change::Upper));
+    std::vector<std::string> different = all;
+    std::ranges::sort(different);
+    const auto rest = std::ranges::unique(different);
+    different.erase(rest.begin(), rest.end());
+    for (uint64_t i = 0; i < names.size; ++i) numbers[i] = static_cast<uint32_t>(std::ranges::lower_bound(different, all[i]) - different.begin());
+    made.largest = static_cast<uint32_t>(std::max<size_t>(different.size(), 1) - 1);
+    made.names = std::make_shared<Strings>(std::move(different));
+  }
+  return made;
+}
+
+std::shared_ptr<const NewStrings> Table::changed(const Dictionary& names, const StringChange& change, const std::shared_ptr<const Table>& other) const {
+  {
+    const std::scoped_lock lock(changesMutex_);
+    // Another dictionary can have the address of one that is gone.
+    std::erase_if(changes_, [](const Change& c) { return c.change.to && c.other.expired(); });
+    for (const Change& c : changes_)
+      if (c.names == &names && c.change == change) return c.strings;
+  }
+  auto strings = std::make_shared<const NewStrings>(umb::changed(names, change)); // others need not wait for that
+  const std::scoped_lock lock(changesMutex_);
+  changes_.push_back({&names, change, other, strings});
+  return strings;
+}
+
 uint64_t Table::distinct(uint32_t column) const {
-  const void* const data = load(column);
+  load(column); // so that the schema is complete
   const ColumnSchema& s = schemas_[column];
   if (s.unique || s.type.kind == Kind::Text || s.type.kind == Kind::Double) return std::max<uint64_t>(rows_, 1);
-  const uint64_t range = s.max - std::max<uint64_t>(s.min, s.nullable);
-  if (s.bytes == 1 && rows_ && range) { // such as letters, of which few are in use
-    std::atomic<uint16_t>& known = columns_[column].distinct;
-    if (const uint16_t n = known.load(std::memory_order_relaxed)) return n;
-    constexpr uint64_t kSamples = 4096;
-    std::bitset<256> seen;
-    const auto* const values = static_cast<const uint8_t*>(data);
-    if (rows_ <= kSamples) {
-      for (uint64_t row = 0; row < rows_; ++row) seen.set(values[row]);
-    } else { // not at equal distances, because values can repeat in the same way
-      for (uint64_t i = 1; i <= kSamples; ++i) seen.set(values[static_cast<uint64_t>(static_cast<unsigned __int128>(i * 0x9e3779b97f4a7c15) * rows_ >> 64)]);
-    }
-    if (s.nullable) seen.reset(0);
-    const auto count = static_cast<uint16_t>(std::max<size_t>(seen.count(), 1));
-    known.store(count, std::memory_order_relaxed); // others find the same
-    return count;
-  }
-  return std::clamp<uint64_t>(range == UINT64_MAX ? range : range + 1, 1, std::max<uint64_t>(rows_, 1));
+  const uint64_t range = s.max - std::max<uint64_t>(s.min, s.nullable), most = std::clamp<uint64_t>(range == UINT64_MAX ? range : range + 1, 1, std::max<uint64_t>(rows_, 1));
+  if (range < 1) return 1;
+  const ColumnSample* const some = sample(column).get();
+  if (!some || (!some->isAll && some->single * 8 > some->different)) return most; // there are many more
+  return std::clamp<uint64_t>(some->different + (some->isAll ? 0 : some->single), 1, most);
 }
 
 bool Table::isClustered(uint32_t column) const {
@@ -549,6 +602,50 @@ bool Table::isClustered(uint32_t column) const {
   const bool is = near * 16 >= n * 15;
   known.store(is ? 2 : 1, std::memory_order_relaxed); // others find the same
   return is;
+}
+
+double ColumnSample::share(size_t n, double usual) const {
+  const double all = static_cast<double>(values.size()), expected = usual * all;
+  if (!isAll && std::abs(static_cast<double>(n) - expected) <= 3 * std::sqrt(expected * std::max(1 - usual, 0.)) + 2) return usual;
+  return std::max(static_cast<double>(n), .5) / all;
+}
+size_t ColumnSample::below(int64_t v, bool orSame) const {
+  const __int128 kept = __int128{v} - base;
+  if (kept < 0) return 0;
+  const auto at = orSame ? std::ranges::upper_bound(values, static_cast<uint64_t>(kept)) : std::ranges::lower_bound(values, static_cast<uint64_t>(kept));
+  return std::max(static_cast<size_t>(at - values.begin()), nulls) - nulls;
+}
+
+const std::shared_ptr<const ColumnSample>& Table::sample(uint32_t column) const {
+  const auto* data = static_cast<const std::byte*>(load(column));
+  const ColumnSchema& s = schemas_[column];
+  Column& c = columns_[column];
+  std::call_once(c.sampled, [&] {
+    if (!rows_ || s.type.kind == Kind::Double || s.bytes > 8) return;
+    const bool isText = s.type.kind == Kind::Text;
+    const auto sample = std::make_shared<ColumnSample>();
+    const uint64_t n = std::min<uint64_t>(rows_, ColumnSample::kRows);
+    sample->isAll = rows_ == n, sample->base = isText ? 0 : s.base;
+    sample->values.assign(n, 1);
+    if (isText && s.nullable) sample->values = this->sample(s.validity)->values;
+    for (uint64_t i = 0; i < n && !isText; ++i) { // not at equal distances, because values can repeat in the same way
+      const uint64_t row = sample->isAll ? i : static_cast<uint64_t>(static_cast<unsigned __int128>((i + 1) * 0x9e3779b97f4a7c15) * rows_ >> 64);
+      std::memcpy(&(sample->values[i] = 0), data + row * s.bytes, s.bytes);
+    }
+    std::ranges::sort(sample->values);
+    if (s.nullable) sample->nulls = static_cast<size_t>(std::ranges::upper_bound(sample->values, 0) - sample->values.begin());
+    size_t most = 0;
+    for (auto at = sample->values.begin() + static_cast<ptrdiff_t>(sample->nulls); at != sample->values.end();) {
+      const auto next = std::find_if(at, sample->values.end(), [&](uint64_t v) { return v != *at; });
+      most = std::max(most, static_cast<size_t>(next - at));
+      ++sample->different, sample->single += next - at == 1;
+      at = next;
+    }
+    constexpr size_t kChance = 8; // so many can be the same without a reason
+    if (most >= kChance && !isText) sample->mostCommon = sample->share(most);
+    c.sample = sample;
+  });
+  return c.sample;
 }
 
 const void* PinnedTable::need(const Table& table, uint32_t column) {

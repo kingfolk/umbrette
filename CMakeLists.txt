@@ -26,6 +26,7 @@ add_library(umb STATIC
   src/sql/binder.cpp
   src/sql/cache.cpp
   src/sql/csv.cpp
+  src/sql/expectation.cpp
   src/sql/expressions.cpp
   src/sql/keys.cpp
   src/sql/parameters.cpp

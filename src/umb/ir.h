@@ -60,7 +60,7 @@ enum class Op : uint8_t {
   Narrow,  // a = lower and b = upper half of a number with a sign, which is then a. Ends the query if that does not fit
   Float,   // a, b = the bits of doubles; bytes = FloatOp. Comparisons give a bit
   Param,   // the 8 bytes at b in the state, which are the same for all rows
-  Map,     // entry a of a table of bytes that is part of the code; b = index into intervals_, see mapOrigin
+  Map,     // entry a of a table; b = index into intervals_, see mapOrigin. The table has bytes and is part of the code, or if bytes = 4, it has entries of this size and lies elsewhere
   Bit,     // 1 if predicate a holds, else 0
   And,     // a, b = bits
   Or,      // a, b = bits
@@ -79,6 +79,8 @@ enum class Op : uint8_t {
           // kParted as well
   Init,   // like Store, but only if the Upsert just before has made a new row
   Store,  // a = value, b = address, offset = field, bytes = its size
+  StoreNew, // like Store, but leaves the field alone if it has the value already. Else workers that write the same would
+            // take the cache line from each other
   Claim,  // like Store for a value that is not zero, but ends the query if the field was not zero before. Workers can do
           // this with the same entry at the same time
   Sum,    // a = value, b = address or kFrame, offset = field
@@ -90,7 +92,9 @@ enum class Op : uint8_t {
 };
 
 enum class Relation : uint8_t { Less, LessEqual, Equal, NotEqual };
-enum class FloatOp : uint8_t { Add, Sub, Mul, Div, FromInt, FromWide, Less, LessEqual, Equal }; // FromInt: a = b = number with a sign; FromWide: a, b = its lower and upper 64 bits
+/// FromInt: a = b = number with a sign; FromWide: a, b = its lower and upper 64 bits. Floor, Ceiling and Nearest: a = b, and the
+/// result is a whole number with a sign. If that does not fit, they end the query.
+enum class FloatOp : uint8_t { Add, Sub, Mul, Div, FromInt, FromWide, Floor, Ceiling, Nearest, Less, LessEqual, Equal };
 
 /// Which entries a lookup passes on. These can be combined.
 enum Match : uint8_t {
@@ -179,7 +183,7 @@ inline constexpr uint32_t kFrame = UINT32_MAX;
 struct Inst {
   Op op;
   uint8_t bytes = 0;        // Load, Field, Store, Init, Min, Max: element size. Sum: 1 if the sum wraps around
-  uint16_t checked : 1 = 0; // Sum, Count: the field may exceed 64 bits. Filled in by boundSums()
+  uint16_t checked : 1 = 0; // Sum, Count: the field may exceed 64 bits. Filled in by boundSums(). Min, Max: see `extreme`
   uint16_t offset : 15 = 0;
   uint32_t a = 0, b = 0;
   uint32_t uses = 0; // filled in by countUses()
@@ -229,6 +233,8 @@ public:
   ValueId either(ValueId bit, ValueId other);
   /// table[v - lo], where lo is the smallest value that `v` can take. The table has to cover them all.
   ValueId map(ValueId v, std::span<const uint8_t> table);
+  /// The same with a table that has to exist as long as the code. All its entries are in `results`.
+  ValueId map(ValueId v, std::span<const uint32_t> table, Range results);
   /// Address of the element that `index` selects. The array holds `count` elements of `stride` bytes
   /// at `stateOffset`; its first element belongs to the index `first`, or else to the smallest value that `index` can take.
   ValueId element(ValueId index, uint32_t stateOffset, uint32_t stride, uint64_t count, uint64_t first = UINT64_MAX);
@@ -242,6 +248,8 @@ public:
   ValueId lookup(uint32_t tableOffset, uint32_t entryBytes, ValueId key, uint8_t keyBytes, int match = kFirst, uint64_t tableRows = 1);
   /// With kOwn, the result may only be the target of `sum` and `count`, which then use arrays of the worker.
   ValueId at(uint32_t tableOffset, uint32_t entryBytes, ValueId key, int place = kShared);
+  /// The same with kOwn for an entry that `at` has found.
+  ValueId own(ValueId entry);
   /// `merged`: entries with the same key are allowed, and the runtime may add up their fields.
   ValueId insert(uint32_t tableOffset, uint32_t entryBytes, uint8_t keyBytes, bool merged = false);
   /// A new row of a RowStore, with any content.
@@ -252,6 +260,8 @@ public:
   void init(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   ValueId field(ValueId address, uint32_t offset, uint8_t bytes, Range range);
   void store(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
+  /// See Op::StoreNew.
+  void storeNew(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   /// See Op::Claim.
   void claim(ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
   /// `target` is an address, or {kFrame} for a field at `offset` in the state. `kind` tells how to merge what each
@@ -264,7 +274,8 @@ public:
   void sumWide(ValueId target, uint32_t offset, ValueId v);
   void sumFloat(ValueId target, uint32_t offset, ValueId v);
   /// Op::Min or Op::Max. In the state or in groups it has to be Max with 8 bytes.
-  void extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v);
+  /// With `readFirst`, a worker only writes what changes the field, for fields of a shared entry that most values do not change.
+  void extreme(Op op, ValueId address, uint32_t offset, uint8_t bytes, ValueId v, bool readFirst = false);
 
   /// Counts the uses reachable from a root; dead values end up with zero.
   void countUses();
@@ -284,7 +295,7 @@ public:
   /// Of an InRange: the range that the value had when this was added. What has been assumed since may be true only for
   /// rows that pass, so the test must not rely on it.
   Range known(const Inst& inRange) const { return intervals_[inRange.b + 1]; }
-  /// Of a Map: how far the entry for the value 0 lies from the first map, which may be before it.
+  /// Of a Map: how far the entry for the value 0 lies from the first map, which may be before it. Or its address, if the table is not part of the code.
   int64_t mapOrigin(const Inst& map) const { return static_cast<int64_t>(intervals_[map.b].lo - intervals_[map.b].hi); }
   std::span<const ValueId> operands(const Inst& filter) const { return std::span(operands_).subspan(filter.a, filter.b); }
   /// Includes tables whose lookups and inserts are unreachable: an empty table still has to be built.

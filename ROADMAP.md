@@ -12,7 +12,7 @@ handwritten plan before adding a SQL front end.
 
 P0 establishes that dynamic plans can preserve the JIT's speed. P1 makes the engine usable on new
 schemas and SQL queries. P2 improves plan selection and reuse once the first SQL path works.
-M0 to M10 are done. Each one lists what it did not reach. M8 to M11 come from a review of the finished M7.
+M0 to M11 are done. Each one lists what it did not reach. M8 to M11 come from a review of the finished M7, and M12 from what M11 found.
 
 | Priority | Milestone | Depends on | Evidence of completion |
 |---|---|---|---|
@@ -28,6 +28,7 @@ M0 to M10 are done. Each one lists what it did not reach. M8 to M11 come from a 
 | P0 | [M9 · A limit for the search](#m9-a-limit-for-the-search) | M6 | Planning time grows slowly with the number of joins |
 | P1 | [M10 · Many groups](#m10-many-groups) | M6 | Q10, Q11 and Q16 lose half as much time against the handwritten plans |
 | P2 | [M11 · Other data](#m11-other-data) | M7 | Tables that are not like TPC-H run correctly and fast |
+| P2 | [M12 · More questions](#m12-more-questions) | M11 | All 60 questions about other data have an answer |
 
 M4 and M5 can proceed independently after M3. M5 can use the unique-key joins and aggregation from
 M2. M7 can start once SQL binding and execution have stable interfaces.
@@ -315,9 +316,34 @@ can have. On the way, joins with several partners for a key turned out to have a
 
 ### M11 Other data
 
-- [ ] Import facts and dimensions that have nothing to do with TPC-H, with dictionaries of their own, nulls, long strings and skew, and run
+- [x] Import facts and dimensions that have nothing to do with TPC-H, with dictionaries of their own, nulls, long strings and skew, and run
   queries with parameters over them while tables are replaced. Count what is an error and where the planner is wrong.
-- [ ] Decide after that what SQL needs next. Joins of strings with different dictionaries come first.
+- [x] Decide after that what SQL needs next. Joins of strings with different dictionaries come first.
+
+**Done.** [scripts/gen_visits.sh](scripts/gen_visits.sh) makes the log of a shop with six tables, and [scripts/visits.sql](scripts/visits.sql) asks 60
+questions about it that were written before anybody tried them. The results are in [docs/measurements.md](docs/measurements.md).
+
+- At first 29 of the 60 had an answer, and all of these were right. 13 compared strings of different dictionaries, and 9 needed a function of dates,
+  numbers or strings. Now 51 have an answer.
+- The planner was wrong about skew, nulls and values that are more common than others. It now looks at a sample of each column.
+- A plan for some values of the parameters took up to 45 times as long for others. The cache now keeps several plans for such a query.
+- Workers that changed the same entry at the same time made five queries up to 23 times as slow as they are now.
+
+What was not reached:
+
+- 9 questions are still errors. They are the next milestone.
+- A plan is made for a number of workers. With fewer of them, some of the questions take up to twice as long as with a plan for these.
+- The planner takes conditions on several columns as independent of each other, also where the values belong together.
+
+### M12 More questions
+
+What the 9 questions need, those first that open up the most:
+
+- [ ] Window functions: sums that run along, ranks in a group and the row before. They are 3 of the 9.
+- [ ] `UNION` and `UNION ALL`, and full outer joins, which can be a union of two joins.
+- [ ] `ROLLUP`, as groups of groups.
+- [ ] `stddev` and `var` from sums that are there already, and `median`, which needs all values of a group.
+- [ ] `||`, and upper and lower case for more than ASCII.
 
 ## Measurement protocol
 

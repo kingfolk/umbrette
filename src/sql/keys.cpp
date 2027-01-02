@@ -38,6 +38,28 @@ const Ex* Query::partOf(const Ex* text, uint32_t from, uint32_t length) {
   return numbered(text, [&](const Table& t, uint32_t c) { return t.part(c, from, length); });
 }
 
+std::shared_ptr<const Table> Query::tableWith(const Dictionary& names) const {
+  for (const PinnedTable& t : tables)
+    for (uint32_t c = 0; c < t.table()->columns(); ++c)
+      if (t.has(c) && t.table()->schema().columns[c].type.names == &names) return t.table();
+  return nullptr;
+}
+const std::shared_ptr<const ColumnSample>& Query::sampleOf(const Ex* e) const {
+  static const std::shared_ptr<const ColumnSample> kNone;
+  if (e->kind != Ex::Kind::Column || e->column == Ex::kFound) return kNone;
+  const Relation& r = *relations[e->relation];
+  return r.block ? kNone : tables[r.table].table()->sample(e->column);
+}
+const Query::Change& Query::changed(const Dictionary& names, const StringChange& change) {
+  for (const Change& c : changes_)
+    if (c.names == &names && c.change == change) return c;
+  const auto table = tableWith(names), other = change.to ? tableWith(*change.to) : nullptr;
+  const auto strings = table && !change.to == !other ? table->changed(names, change, other) : std::make_shared<const NewStrings>(umb::changed(names, change));
+  owners.push_back(strings);
+  const auto* by = new (arena->allocate(sizeof(plan::Translation), alignof(plan::Translation))) plan::Translation{.first = 0, .numbers = strings->numbers, .largest = strings->largest};
+  return changes_.emplace_back(Change{&names, change, by, strings->names ? strings->names->dictionary() : nullptr});
+}
+
 void Query::forEachUnique(const Relation& r, const std::function<void(std::span<const Ex* const>)>& f) {
   Exs columns(arena);
   const auto add = [&](uint32_t c, const Type& type, bool nullable, int64_t lo, int64_t hi) { columns.push_back(expressions.column(r.id, c, type, nullable || r.join == Join::Outer, lo, hi)); };

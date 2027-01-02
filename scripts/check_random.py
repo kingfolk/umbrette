@@ -17,6 +17,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORDS = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "", "Alpha", "a b", "ab%c", "x_y", "quo'te", 'dou"ble', "co,mma", "ünï"]
 
 
+# Errors that depend on the values of a table. All other queries have to work.
+LIMITS = ("only known for ASCII so far", "too many digits to be rounded")
+
+
 class Column:
     def __init__(self, name, kind, sql, nullable, unique=False, values=None, scale=0):
         self.name, self.kind, self.sql, self.nullable, self.unique, self.values, self.scale = name, kind, sql, nullable, unique, values, scale
@@ -70,7 +74,8 @@ def make_column(r, name, rows):
         words = r.sample(WORDS, r.randint(1, 8))
         sql, make = "varchar", lambda: r.choice(words)
     elif kind == "many":
-        sql, make = "varchar", lambda: r.choice(WORDS) + str(r.randint(0, 10**6)) + r.choice(["", "-", " z", "%"])
+        most, ends = r.choice([(10**6, ["", "-", " z", "%"]), (40, [""])])  # those of two columns with few numbers are often the same
+        sql, make = "varchar", lambda: r.choice(WORDS) + str(r.randint(0, most)) + r.choice(ends)
     elif kind == "date":
         first, days = r.choice([(1992, 60), (1970, 20000), (1999, 400)])
         import datetime
@@ -93,8 +98,11 @@ def make_tables(r):
     def reference(rows):
         nulls = r.choice([0, .1])
         return Column("f_d", "int", "bigint", nulls > 0, values=[None if r.random() < nulls else r.randint(1, max(1, small * 2)) for _ in range(rows)])
+    codes = [w + str(i) for i in range(small // 8 + 1) for w in WORDS]  # keys that are strings, of which f has some that d does not have
+    d.append(Column("d_s", "many", "varchar", False, unique=True, values=r.sample(codes, small)))
+    strings = Column("f_s", "many", "varchar", True, values=[None if r.random() < .1 else r.choice(codes) for _ in range(large)])
     pairs = [(a, b) for a in range(1, small + 1) for b in range(r.randint(0, 3))]
-    f = [Column("f_id", "int", "bigint", False, unique=True, values=r.sample(range(large * 3 + 1), large)), reference(large),
+    f = [Column("f_id", "int", "bigint", False, unique=True, values=r.sample(range(large * 3 + 1), large)), reference(large), strings,
          Column("f_n", "int", "bigint", True, values=[r.choice([0, 1, 2, 3, None]) for _ in range(large)])] + others("f_", large, r.randint(3, 8))
     e = [Column("e_d", "int", "bigint", False, values=[a for a, _ in pairs]), Column("e_n", "int", "bigint", False, values=[b for _, b in pairs])] + others("e_", len(pairs), r.randint(1, 4))
     tables = [Table("d", small, d), Table("f", large, f), Table("e", len(pairs), e, [("e_d", "e_n")])]
@@ -145,8 +153,10 @@ class Queries:
     def value(self, s, depth=1):
         r = self.r
         p = r.random()
-        if p < .5:
+        if p < .4:
             return self.number(s, depth)
+        if p < .5:
+            return self.made(s)
         if p < .58:
             (a, _), (b, _) = self.number(s, 0), self.number(s, 0)
             return f"({a} / nullif({b}, 0))", "double"
@@ -164,6 +174,24 @@ class Queries:
             return f"(case when {self.condition(s, 0)} then 'yes' when {self.condition(s, 0)} then 'no' else 'maybe' end)", "few"
         n, c = r.choice(s.columns)
         return n, c.kind
+
+    def made(self, s):
+        """What a function makes of one or two columns."""
+        r = self.r
+        strings, dates = [n for n, _ in s.of("few", "many")], [n for n, _ in s.of("date")]
+        p = r.random()
+        if p < .5 and strings:
+            a, b = r.choice(strings), r.choice(strings)
+            return r.choice([(f"length({a})", "int"), (f"{r.choice(['lower', 'upper'])}({a})", "many"), (f"coalesce({a}, {b})", "many"), (f"coalesce({a}, 'none')", "many"),
+                             (f"(case when {self.condition(s, 0)} then {a} when {self.condition(s, 0)} then 'some' else {b} end)", "many"), (f"{r.choice(['greatest', 'least'])}({a}, {b})", "many")])
+        if p < .75 and dates:
+            a, b = r.choice(dates), r.choice(dates)
+            return r.choice([(f"extract({r.choice(['month', 'day', 'quarter', 'dow', 'isodow', 'doy', 'week'])} from {a})", "int"), (f"({a} - {b})", "int"), (f"({a} {r.choice('+-')} {r.randint(0, 400)})", "date"),
+                             (f"cast(date_trunc('{r.choice(['week', 'month', 'quarter', 'year'])}', {a}) as date)", "date"),
+                             (f"cast({a} {r.choice('+-')} interval '{r.randint(0, 20)}' {r.choice(['day', 'month', 'year'])} as date)", "date")])
+        (a, _), (b, _) = self.number(s, 0), self.number(s, 0)
+        return r.choice([(f"{r.choice(['floor', 'ceil', 'round'])}({a})", "double"), (f"round({a}, {r.randint(0, 3)})", "double"), (f"{r.choice(['floor', 'ceil', 'round'])}({a} / nullif({b}, 0))", "double"),
+                         (f"{r.choice(['greatest', 'least'])}({a}, {b})", "dec")])
 
     def literal(self, c):
         """One that often occurs in the column."""
@@ -200,6 +228,8 @@ class Queries:
             a, b = self.literal(c), self.literal(c)
             return f"{n} {r.choice(['', 'not '])}between {a} and {b}"
         op = r.choice(["<", "<=", ">", ">=", "=", "<>"])
+        if c.kind in ("few", "many") and p < .8:
+            return f"{n} {op} {r.choice(s.of('few', 'many'))[0]}"
         if c.kind in NUMBERS and p < .8:
             return f"{self.number(s, 1)[0]} {op} {self.number(s, 1)[0]}"
         return f"{n} {op} {self.literal(c)}"
@@ -234,19 +264,19 @@ class Queries:
             name = r.choice("dfe")
             return name, Scope(columns(name)), []
         if p < .55:
-            on = r.choice(["f_d = d_id", "f_d = d_id", "f_n = d_id", "d_id = f_d + 1"])
+            on = r.choice(["f_d = d_id", "f_s = d_s", "f_n = d_id", "d_id = f_d + 1"])
             return "f, d", Scope(columns("f") + columns("d")), [on]
         if p < .7:
             more = "" if r.random() < .5 else f" and {self.condition(Scope(columns('d')), 0)}"
             if r.random() < .3:
                 more += f" and {self.condition(Scope(columns('f')), 0)}"
-            return f"f left join d on f_d = d_id{more}", Scope(columns("f") + columns("d")), []
+            return f"f left join d on {r.choice(['f_d = d_id', 'f_d = d_id', 'f_s = d_s'])}{more}", Scope(columns("f") + columns("d")), []
         if p < .8:
             return "f, e, d", Scope(columns("f") + columns("e") + columns("d")), ["f_d = e_d", "f_n = e_n", "e_d = d_id"]
         if p < .87 and t["d"].rows < 100:
             return "d a, d b", Scope(columns("d", "a") + columns("d", "b")), [f"a.d_id {r.choice(['=', '<'])} b.d_id"]
         if p < .93:
-            return "d left join f on d_id = f_d", Scope(columns("f") + columns("d")), []
+            return f"d left join f on {r.choice(['d_id = f_d', 'd_s = f_s'])}", Scope(columns("f") + columns("d")), []
         inner, tables = Scope(columns("f")), "f where "
         if r.random() < .5:  # groups of a join
             inner, tables = Scope(columns("f") + columns("e")), "f, e where f_d = e_d and f_n = e_n and "
@@ -271,6 +301,11 @@ class Queries:
         e = Scope([("y." + c.name, c) for c in t["e"].columns])
         also = f" and {self.condition(f, 0)}" if r.random() < .6 else ""
         keys = [n for n in ("d_id", "f_d", "e_d") if n in names]
+        if "d_s" in names and r.random() < .15:
+            return r.choice([f"{r.choice(['', 'not '])}exists (select * from f x where x.f_s = d_s{also})", f"d_s in (select x.f_s from f x where {self.condition(f)})"])
+        if "f_s" in names and r.random() < .15:
+            d = Scope([("z." + c.name, c) for c in t["d"].columns])
+            return r.choice([f"{r.choice(['', 'not '])}exists (select * from d z where z.d_s = f_s and {self.condition(d, 0)})", f"f_s {r.choice(['', 'not '])}in (select z.d_s from d z where {self.condition(d)})"])
         if not keys:
             return None
         k = r.choice(keys)
@@ -414,7 +449,8 @@ def compare(want, got, kinds, complete):
         # By the exact values first, because the others can be rounded in another way.
         def key(row):
             pairs = list(zip(row.split("|"), kinds))
-            return [x for x, k in pairs if k != "double"], ["%.6f" % float(x) if x != "NULL" else x for x, k in pairs if k == "double"]
+            numbers = ["%.6f" % float(x) if x != "NULL" else x for x, k in pairs if k == "double"]
+            return [x for x, k in pairs if k != "double"], [n.replace("-0.000000", "0.000000") for n in numbers]
         want, got = sorted(want, key=key), sorted(got, key=key)
     for i in range(max(len(want), len(got))):
         if i >= min(len(want), len(got)) or not same(want[i], got[i], kinds):
@@ -455,7 +491,7 @@ def check(seed, count, binary):
             if got and got[0].startswith("error: "):
                 if "another result" in got[0]:
                     report.problems.append(f"{where}: {got[0]}\n  {q}")
-                else:
+                elif not any(x in got[0] for x in LIMITS):
                     report.unsupported.append((got[0][7:110], f"{where}: {q}"))
                 continue
             difference = compare(want, got, kinds, complete)

@@ -180,6 +180,7 @@ private:
     uint32_t depth = 0;
     Type type;
     Int lo = 0, hi = 0;
+    Reals reals;              // of a double
     uint32_t seenIn = 0, madeIn = 0; // passes that have checked it and that have made `number`
     uint32_t heldIn[2] = {0, 0};     // and `holds`,
     uint32_t testedIn = 0;           // and `test`
@@ -250,6 +251,7 @@ private:
     Handle field;
     uint8_t bytes = sizeof(uint64_t);
     uint32_t next = kNone; // with the same argument
+    bool own = false;      // of a GroupJoin: each worker has an array for it
   };
 
   // ---- Errors and access by position --------------------------------------------------------------
@@ -512,19 +514,19 @@ private:
   void resolve(const Expr& expr, Info& info) {
     if (const auto* c = std::get_if<Constant>(&expr)) { // most expressions are one of these two, and need no care
       info.type = c->type, info.nullable = c->null, info.depth = 1, info.state = State::Done;
-      if (c->type.kind == Type::Kind::Double) isDouble(info);
+      if (c->type.kind == Type::Kind::Double) isDouble(info, {std::bit_cast<double>(c->raw[0]), std::bit_cast<double>(c->raw[0])});
       else if (!c->null && c->type.kind != Type::Kind::String) info.lo = info.hi = static_cast<int64_t>(c->raw[0]);
       return;
     }
     if (const auto* r = std::get_if<ColumnRef>(&expr)) {
       const Info& from = resolve(r->column); // which notices if it needs itself
-      info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.nullable = from.nullable, info.depth = from.depth;
+      info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.reals = from.reals, info.nullable = from.nullable, info.depth = from.depth;
       info.state = State::Done;
       return;
     }
     open(info);
     uint32_t depth = 0;
-    const auto take = [&](const Info& from) { info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.nullable = from.nullable, depth = from.depth; };
+    const auto take = [&](const Info& from) { info.type = from.type, info.lo = from.lo, info.hi = from.hi, info.reals = from.reals, info.nullable = from.nullable, depth = from.depth; };
     const auto isCondition = [&] { info.type = typeOf<bool>(), info.lo = 0, info.hi = 1; };
     match(expr, Overloaded{
         [](const Constant&) UMB_INLINE {},
@@ -545,7 +547,7 @@ private:
           case UnaryOp::IsNull: isCondition(), info.nullable = false; break;
           case UnaryOp::ToDouble:
             expect(isWholeOrDecimal(x.type));
-            isDouble(info);
+            isDouble(info, realsOf(static_cast<double>(x.lo), static_cast<double>(x.hi), x.type.scale));
             break;
           case UnaryOp::Rescale:
             expect(isWholeOrDecimal(x.type) && x.type.scale + u.amount <= 18 && u.amount <= 18);
@@ -559,6 +561,19 @@ private:
             info.type = typeOf<Dec<0>>();
             info.lo = yearOfDay(x.lo), info.hi = yearOfDay(x.hi);
             if (info.hi - info.lo > 250) fail("the dates are too far from each other to know their years");
+            break;
+          case UnaryOp::Days:
+            expect(x.type.kind == Type::Kind::Date);
+            info.type = typeOf<Dec<0>>();
+            break;
+          case UnaryOp::Floor:
+          case UnaryOp::Ceiling:
+          case UnaryOp::Round:
+            expect(x.type.kind == Type::Kind::Double && u.amount <= 18);
+            info.type = {.kind = Type::Kind::Decimal, .scale = static_cast<uint8_t>(u.amount)};
+            info.lo = kSmallest, info.hi = kLargest;
+            if (const auto range = wholesOf(u.op, x.reals, u.amount)) info.lo = range->first, info.hi = range->second;
+            break;
           }
         },
         [&](const Case& c) UMB_INLINE {
@@ -567,7 +582,7 @@ private:
           if (x.type != y.type || x.type.kind == Type::Kind::String) fail(std::format("there is no choice between {} and {}", toString(x.type), toString(y.type)));
           const auto isNull = [&](ExprId e) { const auto* k = std::get_if<Constant>(&plan_.exprs[e.index]); return k && k->null; };
           take(isNull(c.then) ? y : x);
-          if (!isNull(c.then) && !isNull(c.otherwise)) info.lo = std::min(x.lo, y.lo), info.hi = std::max(x.hi, y.hi);
+          if (!isNull(c.then) && !isNull(c.otherwise)) info.lo = std::min(x.lo, y.lo), info.hi = std::max(x.hi, y.hi), info.reals = plan::bothOf(x.reals, y.reals);
           info.nullable = x.nullable || y.nullable;
           depth = std::max({condition.depth, x.depth, y.depth});
         },
@@ -583,6 +598,15 @@ private:
           info.nullable |= info.split;
           if (info.split && hi == UINT8_MAX) fail("a map with gaps has no room for 255");
           if (m.type.kind == Type::Kind::Bool && hi > 1) fail("a condition is 0 or 1");
+        },
+        [&](const Translated& t) UMB_INLINE {
+          const Info& x = resolve(t.value);
+          take(x);
+          const Translation& by = *t.by;
+          const auto isNumbered = [](Type::Kind k) { return k == Type::Kind::Decimal || k == Type::Kind::Date || k == Type::Kind::Char || k == Type::Kind::Enum; };
+          if (!isNumbered(x.type.kind) || !isNumbered(t.type.kind)) fail(std::format("there is no translation of a {} to a {}", toString(x.type), toString(t.type)));
+          if (x.lo < by.first || x.hi - by.first + 1 >= static_cast<Int>(by.numbers.size())) fail("a translation does not have all values");
+          info.type = t.type, info.lo = by.base, info.hi = Int{by.base} + by.largest;
         },
         [&](const TextTest& t) UMB_INLINE {
           const Info& x = resolve(t.column);
@@ -605,7 +629,7 @@ private:
   }
 
   static bool isWholeOrDecimal(const Type& t) { return t.kind == Type::Kind::Decimal || t.kind == Type::Kind::Count; }
-  static void isDouble(Info& info) { info.type = typeOf<double>(), info.lo = 0, info.hi = UINT64_MAX; }
+  static void isDouble(Info& info, const Reals& reals = {}) { info.type = typeOf<double>(), info.lo = 0, info.hi = UINT64_MAX, info.reals = reals; }
   /// Numbers outside of 64 bits end the query, so no value has them.
   static void limit(Info& info) {
     info.overflows = info.lo < kSmallest || info.hi > kLargest;
@@ -635,8 +659,8 @@ private:
       return;
     }
     if (kind == Type::Kind::Double && y.type.kind == kind) {
-      isDouble(info);
-      info.nullable |= b.op == BinaryOp::Div;
+      isDouble(info, realsOf(b.op, x.reals, y.reals));
+      info.nullable |= b.op == BinaryOp::Div && y.reals.canBeZero();
       return;
     }
     if (kind != Type::Kind::Decimal || y.type.kind != Type::Kind::Decimal || b.op == BinaryOp::Div) refuse();
@@ -667,7 +691,7 @@ private:
     const Node& from = node(column.node);
     uint32_t depth = 0;
     const auto take = [&](const Info& other) {
-      info.type = other.type, info.lo = other.lo, info.hi = other.hi, info.nullable = other.nullable, depth = other.depth;
+      info.type = other.type, info.lo = other.lo, info.hi = other.hi, info.reals = other.reals, info.nullable = other.nullable, depth = other.depth;
     };
     const auto expect = [&](bool fits) {
       if (!fits) fail(std::format("column {} does not suit node {}, a {}", id.index, column.node.index, nameOf(from)));
@@ -947,6 +971,11 @@ private:
       states_.push_back({.kind = Kind::Rows, .argument = {}, .field = {}});
     }
     p.stateCount = static_cast<uint32_t>(states_.size()) - p.firstState;
+    if (const auto* join = std::get_if<GroupJoin>(&sink); join && join->own) {
+      if (!isDirect(node(join->build))) fail("only the entries of a direct table can have sums of each worker");
+      size_t count = 0;
+      for (State_& s : states(p)) s.own = (s.kind == Kind::Rows || s.kind == Kind::Values || (s.kind == Kind::Sum && s.form == Form::Plain)) && count++ < kMaxLocal;
+    }
     if (!direct) return;
     p.presence = needsRows ? p.count : static_cast<uint32_t>(std::find_if(states_.begin() + p.firstState, states_.end(), isPositive) - states_.begin());
     const bool local = std::get<Aggregate>(sink).grouping == Grouping::Local;
@@ -974,6 +1003,7 @@ private:
         [&](const Unary& u) UMB_INLINE { see(u.a); },
         [&](const Case& c) UMB_INLINE { see(c.condition), see(c.then), see(c.otherwise); },
         [&](const Mapped& m) UMB_INLINE { see(m.value); },
+        [&](const Translated& t) UMB_INLINE { see(t.value); },
         [&](const TextTest& t) UMB_INLINE {
           see(t.column);
           if (!std::holds_alternative<Scan>(node(plan_.columns[t.column.index].node))) fail("text can only be tested where its table is scanned");
@@ -1604,6 +1634,8 @@ private:
     const ir::ValueId position = positionOf(p, build.keys, false).first;
     const ir::ValueId entry = fn_->at(table.offset, table.entry.stride(), position, p.isMeasured() ? 0 : ir::kInside);
     const auto put = [&](const Handle& field, uint8_t bytes, ir::ValueId v) {
+      // All rows with these keys bring the same values, so only the first one has to write.
+      if (build.readFirst && build.duplicates == Duplicates::Drop) return fn_->storeNew(entry, table.entry.offsetOf(field), bytes, v);
       if (field != p.present || build.duplicates != Duplicates::Refuse) return fn_->store(entry, table.entry.offsetOf(field), bytes, v);
       if (!fn_->range(v).hi) v = fn_->constant(1); // no row gets here, such as with a join on 1 = 2
       fn_->assume(v, {1, UINT64_MAX});
@@ -1687,8 +1719,13 @@ private:
     return row;
   }
 
-  void aggregate(const Pipe& p, ir::ValueId target) {
+  void aggregate(const Pipe& p, ir::ValueId entry) {
+    ir::ValueId own = kNever;
+    const auto* const join = std::get_if<GroupJoin>(&node(p.sink));
+    const bool readFirst = join ? join->readFirst : std::get<Aggregate>(node(p.sink)).readFirst;
     for (const State_& s : states(p)) {
+      if (s.own && own == kNever) own = fn_->own(entry);
+      const ir::ValueId target = s.own ? own : entry;
       if (s.kind == Kind::Any) { // new rows have it already
         if (isDirect(node(p.sink))) fn_->store(target, offsetOf(p, s.field), s.bytes, encode(s.argument, encodingOf(exprs_[s.argument.index])));
         continue;
@@ -1702,13 +1739,13 @@ private:
       const Info& x = exprs_[s.argument.index];
       switch (s.kind) {
       case Kind::Values: fn_->sum(target, offset, n.valid == kNever ? fn_->constant(1) : bitOf(n.valid)); break;
-      case Kind::Max: fn_->extreme(ir::Op::Max, target, offset, sizeof(uint64_t), encode(s.argument, {x.lo - 1, sizeof(uint64_t), true})); break;
+      case Kind::Max: fn_->extreme(ir::Op::Max, target, offset, sizeof(uint64_t), encode(s.argument, {x.lo - 1, sizeof(uint64_t), true}), readFirst); break;
       case Kind::Min: { // the largest distance from above
         const Int above = x.hi + 1 - n.base;
         const ir::Range r = fn_->range(n.ir);
         const ir::ValueId from = fn_->constant(static_cast<uint64_t>(above));
         const ir::ValueId distance = above >= Int{r.hi} && above < kPowers ? fn_->sub(from, n.ir) : fn_->wrap(ir::Op::Sub, from, n.ir, {1, static_cast<uint64_t>(x.hi - x.lo + 1)});
-        fn_->extreme(ir::Op::Max, target, offset, sizeof(uint64_t), masked(distance, n.valid));
+        fn_->extreme(ir::Op::Max, target, offset, sizeof(uint64_t), masked(distance, n.valid), readFirst);
         break;
       }
       default:
@@ -1958,7 +1995,7 @@ private:
         [&](const Binary& b) UMB_INLINE -> Number {
           if (b.op >= BinaryOp::Less) return condition(id, info);
           const Number x = valueOf(b.a), y = valueOf(b.b);
-          if (info.type.kind == Type::Kind::Double) return compute(b.op, x, y);
+          if (info.type.kind == Type::Kind::Double) return compute(b.op, x, y, exprs_[b.b.index].reals.canBeZero());
           return compute(b.op, x, exprs_[b.a.index], y, exprs_[b.b.index], info);
         },
         [&](const Unary& u) UMB_INLINE -> Number {
@@ -1969,6 +2006,17 @@ private:
           case UnaryOp::ToDouble: {
             const Number n = valueOf(u.a);
             return {.ir = toDouble(withSign(n), x.type.scale), .valid = n.valid};
+          }
+          case UnaryOp::Days: return valueOf(u.a);
+          case UnaryOp::Floor:
+          case UnaryOp::Ceiling:
+          case UnaryOp::Round: {
+            const Number n = valueOf(u.a);
+            ir::ValueId v = masked(withSign(n), n.valid); // null must not end the query
+            if (u.amount) v = fn_->floating(ir::FloatOp::Mul, v, real(static_cast<double>(powerOfTen(u.amount))));
+            const ir::ValueId whole = fn_->floating(u.op == UnaryOp::Floor ? ir::FloatOp::Floor : u.op == UnaryOp::Ceiling ? ir::FloatOp::Ceiling : ir::FloatOp::Nearest, v, v);
+            if (!wholesOf(u.op, x.reals, u.amount)) return withChecks(whole, info, n.valid);
+            return {.ir = fn_->wrap(ir::Op::Add, whole, fn_->constant(static_cast<uint64_t>(-info.lo)), rangeOf(info, info.lo)), .valid = n.valid, .base = info.lo};
           }
           case UnaryOp::Rescale: {
             if (!u.amount) return valueOf(u.a);
@@ -2007,6 +2055,16 @@ private:
           }
           return n;
         },
+        [&](const Translated& t) UMB_INLINE {
+          const Translation& by = *t.by;
+          const Number& x = valueOf(t.value);
+          Number n{.ir = x.ir, .valid = x.valid, .base = by.base};
+          Int first = by.first - 1, base = x.base; // null is before the first value
+          if (const ir::Range r = fn_->range(n.ir); base + r.lo < first || base + r.hi - first >= static_cast<Int>(by.numbers.size()))
+            base = exprs_[t.value.index].lo - 1, n.ir = within(x, exprs_[t.value.index]);
+          n.ir = fn_->map(n.ir, by.numbers.subspan(static_cast<size_t>(base + fn_->range(n.ir).lo - first)), {0, by.largest});
+          return n;
+        },
         [&](const TextTest&) UMB_INLINE { return condition(id, info); },
         [&](const Scalar& s) UMB_INLINE { return valueOfScalar(s); },
         [&](const Parameter&) UMB_INLINE {
@@ -2034,10 +2092,10 @@ private:
   }
   ir::ValueId real(double v) { return fn_->constant(std::bit_cast<uint64_t>(v)); }
 
-  Number compute(BinaryOp op, const Number& x, const Number& y) {
+  Number compute(BinaryOp op, const Number& x, const Number& y, bool canBeZero) {
     Number n{.valid = bothOf(x.valid, y.valid)};
     const ir::ValueId a = withSign(x), b = withSign(y);
-    if (op == BinaryOp::Div) n.valid = normal(bothOf(n.valid, opposite(fn_->floating(ir::FloatOp::Equal, b, real(0)))));
+    if (op == BinaryOp::Div && canBeZero) n.valid = normal(bothOf(n.valid, opposite(fn_->floating(ir::FloatOp::Equal, b, real(0)))));
     n.ir = fn_->floating(op == BinaryOp::Add ? ir::FloatOp::Add : op == BinaryOp::Sub ? ir::FloatOp::Sub : op == BinaryOp::Mul ? ir::FloatOp::Mul : ir::FloatOp::Div, a, b);
     return n;
   }
@@ -2123,6 +2181,15 @@ private:
     return {.ir = fn_->wrap(ir::Op::Add, below, fn_->constant(uint64_t{1} << 63), rangeOf(result, kSmallest)), .valid = valid, .base = kSmallest};
   }
 
+  /// The value minus (info.lo - 1), which is zero for null, and no more than it can be.
+  ir::ValueId within(const Number& x, const Info& info) {
+    const Int base = info.lo - 1;
+    const ir::ValueId v = masked(at(x, info, base), x.valid);
+    const ir::Range known = rangeOf(info, base);
+    if (fn_->range(v).hi > known.hi) fn_->assume(v, {0, known.hi});
+    return v;
+  }
+
   /// Looks the value up in a table. f(first, results) fills in the results for consecutive values, each as the distance from
   /// zero. Some of these can be out of the range that `info` has.
   template <class F>
@@ -2132,9 +2199,7 @@ private:
     Int base = x.base;
     if (const ir::Range r = fn_->range(v); Int{r.hi} - r.lo > info.hi - info.lo + 1) { // far more than there are values
       base = info.lo - 1;
-      v = masked(at(x, info, base), x.valid);
-      const ir::Range known = rangeOf(info, base);
-      if (fn_->range(v).hi > known.hi) fn_->assume(v, {0, known.hi});
+      v = within(x, info);
     }
     const ir::Range r = fn_->range(v);
     bytes_.resize(r.hi - r.lo + 1);

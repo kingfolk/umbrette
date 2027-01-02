@@ -10,6 +10,7 @@
 #include <iostream>
 #include <optional>
 #include <print>
+#include <ranges>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -639,6 +640,167 @@ void timePrepared(const std::filesystem::path& dir, std::string_view text, int r
   });
 }
 
+/// A number, or else a string.
+sql::Argument argumentOf(std::string_view text) {
+  int64_t digits = 0;
+  const size_t point = text.find('.');
+  std::string plain(text);
+  if (point != std::string_view::npos) plain.erase(point, 1);
+  const auto [end, error] = std::from_chars(plain.data(), plain.data() + plain.size(), digits);
+  if (error != std::errc() || end != plain.data() + plain.size()) return std::string(text);
+  return sql::Argument::decimal(digits, point == std::string_view::npos ? 0 : static_cast<unsigned>(text.size() - point - 1));
+}
+
+using ValueSets = std::vector<std::pair<std::string, std::vector<sql::Argument>>>;
+/// Queries with parameters, each in one line and followed by lines with values.
+std::vector<std::pair<std::string, ValueSets>> queriesWithValues(std::string_view text) {
+  const auto trimmed = [](std::string_view s) {
+    s.remove_prefix(std::min(s.find_first_not_of(' '), s.size()));
+    return s.substr(0, s.find_last_not_of(' ') + 1);
+  };
+  std::vector<std::pair<std::string, ValueSets>> all;
+  for (const auto part : std::views::split(text, '\n')) {
+    const std::string_view line(part.begin(), part.end());
+    if (line.empty() || line.starts_with('#')) continue;
+    if (!line.starts_with(' ')) {
+      all.emplace_back(line, ValueSets());
+      continue;
+    }
+    if (all.empty()) throw std::runtime_error("there are values without a query");
+    auto& [name, values] = all.back().second.emplace_back(trimmed(line), std::vector<sql::Argument>());
+    for (const auto value : std::views::split(line, '|')) values.push_back(argumentOf(trimmed(std::string_view(value.begin(), value.end()))));
+  }
+  return all;
+}
+
+/// Compares the plan that is made for these
+/// values with the one that is made for others, with the one that is made for any, and with what a cache gives for them.
+void timeValues(const Catalog& catalog, std::string_view text, int repeats) {
+  Compiler compiler;
+  WorkerPool pool;
+  size_t runs = 0, slower = 0, slowerAny = 0, slowerCached = 0;
+  std::vector<uint64_t> hits, others; // ns
+  const auto measure = [&](const std::string& query, const ValueSets& sets) {
+    std::println("{}", query);
+    std::vector<std::shared_ptr<const sql::CompiledSql>> plans; // for each set, then one for any, and those that the cache gives for each set
+    std::vector<std::string> texts(sets.size() + 1);
+    for (size_t i = 0; i <= sets.size(); ++i) plans.push_back(std::make_shared<sql::CompiledSql>(compiler, catalog, query, sql::Options{.explanation = &texts[i], .expected = i < sets.size() ? &sets[i].second : nullptr}));
+    sql::QueryCache cache(catalog);
+    for (int i = 0; i < 1000; ++i)
+      for (const auto& set : sets) {
+        sql::QueryCache::Outcome outcome;
+        const uint64_t start = nowNs();
+        const auto got = cache.get(compiler, query, {.expected = &set.second}, &outcome);
+        (outcome == sql::QueryCache::Outcome::Hit ? hits : others).push_back(nowNs() - start);
+        if (i == 999) plans.push_back(got);
+      }
+    for (size_t mine = 0; mine < sets.size(); ++mine) {
+      std::vector<std::array<std::vector<uint64_t>, 2>> times(plans.size());
+      for (int i = 0; i < repeats; ++i)
+        for (size_t p = 0; p < plans.size(); ++p)
+          for (const bool many : {false, true}) {
+            if (p > sets.size() && p != sets.size() + 1 + mine) continue;
+            const uint64_t start = nowNs();
+            plans[p]->run(sets[mine].second, many ? pool : WorkerPool::serial());
+            times[p][many].push_back(nowNs() - start);
+          }
+      const auto of = [&](size_t p, bool many) { return percentile(times[p][many], .5) / 1e6; };
+      const auto worst = [&](bool many) {
+        size_t w = mine;
+        for (size_t p = 0; p < sets.size(); ++p)
+          if ((texts[p] != texts[mine] || plans[p]->strategy() != plans[mine]->strategy()) && of(p, many) > of(w, many)) w = p;
+        return w;
+      };
+      std::print("  {:32}", sets[mine].first);
+      for (const bool many : {false, true}) {
+        const size_t w = worst(many);
+        const double own = of(mine, many), other = of(w, many), any = of(sets.size(), many), cached = of(sets.size() + 1 + mine, many);
+        const auto isSlower = [&](double t) { return t > own * 1.25 && t - own > .05; };
+        std::print("  {:8.3f} {:8.3f} {:8.3f} {:8.3f}", own, cached, any, other);
+        ++runs, slower += isSlower(other), slowerAny += isSlower(any), slowerCached += isSlower(cached);
+      }
+      std::println("");
+    }
+  };
+  std::println("median ms for 1 and {} workers, with the plan for these values, from a cache, for any values and for the worst other ones", pool.size());
+  for (const auto& [query, sets] : queriesWithValues(text)) measure(query, sets);
+  std::println("of {} times, those that are more than a quarter longer than with the plan for the same values: {} with one from a cache, {} with the one for any, {} with one for others", runs, slowerCached, slowerAny, slower);
+  std::println("a hit takes {:.2f} us (P99 {:.2f}), another plan {:.1f} us (P99 {:.1f}); {} plans", percentile(hits, .5) / 1e3, percentile(hits, .99) / 1e3, percentile(others, .5) / 1e3, percentile(others, .99) / 1e3, others.size());
+}
+
+/// Some threads run queries with a cache while another one puts the tables of two directories in place of each other. Each
+/// result has to be that of one of both for each table. Returns whether all are.
+bool replaceTables(const std::filesystem::path& first, const std::filesystem::path& second, std::string_view text, int seconds) {
+  constexpr int kThreads = 6;
+  const auto queries = queriesWithValues(text);
+  const Catalog one(first), other(second);
+  const auto sorted = [](Lines lines) {
+    std::ranges::sort(lines);
+    return lines;
+  };
+  Compiler compiler;
+  std::vector<std::vector<std::vector<Lines>>> right(queries.size()); // for each query and its values, all that can come out
+  for (size_t q = 0; q < queries.size(); ++q) {
+    const auto& [query, sets] = queries[q];
+    right[q].resize(sets.size());
+    Catalog mixed;
+    std::vector<std::string> used;
+    for (const auto& table : one.tables()) {
+      mixed.add(table);
+      if (query.contains(" " + table->name() + " ")) used.push_back(table->name());
+    }
+    for (uint32_t mix = 0; mix < uint32_t{1} << used.size(); ++mix) {
+      for (size_t t = 0; t < used.size(); ++t) mixed.add((mix >> t & 1 ? other : one).find(used[t]));
+      const sql::CompiledSql code(compiler, mixed, query);
+      for (size_t i = 0; i < sets.size(); ++i) right[q][i].push_back(sorted(printResult(code.run(sets[i].second))));
+    }
+  }
+
+  Catalog catalog;
+  for (const auto& table : one.tables()) catalog.add(table);
+  sql::QueryCache cache(catalog);
+  std::atomic<bool> done = false;
+  std::atomic<uint64_t> wrong = 0, failed = 0, swaps = 0;
+  std::array<std::array<std::vector<uint64_t>, 5>, kThreads> times; // ns, for each outcome
+  std::vector<std::thread> threads;
+  for (size_t t = 0; t < kThreads; ++t)
+    threads.emplace_back([&, t] {
+      Compiler mine;
+      for (uint64_t i = t * 7919; !done; i += 7919) {
+        const size_t q = i % queries.size(), v = i / queries.size() % queries[q].second.size();
+        const auto& arguments = queries[q].second[v].second;
+        try {
+          sql::QueryCache::Outcome outcome;
+          const uint64_t start = nowNs();
+          const auto code = cache.get(mine, queries[q].first, {.expected = &arguments}, &outcome);
+          times[t][static_cast<size_t>(outcome)].push_back(nowNs() - start);
+          wrong += !std::ranges::contains(right[q][v], sorted(printResult(code->run(arguments))));
+        } catch (const std::exception& e) {
+          if (!failed++) std::println(stderr, "{} for {}: {}", queries[q].first, queries[q].second[v].first, e.what());
+        }
+      }
+    });
+  const auto tables = one.tables();
+  const uint64_t end = nowNs() + static_cast<uint64_t>(seconds) * 1'000'000'000;
+  for (uint64_t i = 1; nowNs() < end; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto& table = tables[i * 5 % tables.size()];
+    catalog.add((i / tables.size() % 2 ? one : other).find(table->name()));
+    ++swaps;
+  }
+  done = true;
+  for (std::thread& t : threads) t.join();
+  uint64_t runs = 0;
+  for (size_t outcome = 0; outcome < 5; ++outcome) {
+    std::vector<uint64_t> all;
+    for (const auto& t : times) all.insert(all.end(), t[outcome].begin(), t[outcome].end());
+    runs += all.size();
+    if (!all.empty()) std::println("{:8} {:13} {:7.2f} us (P99 {:.2f})", all.size(), std::array{"hits", "rebound", "misses", "stale", "other plans"}[outcome], percentile(all, .5) / 1e3, percentile(all, .99) / 1e3);
+  }
+  std::println("{} queries while tables were replaced {} times: {} wrong results, {} errors", runs, swaps.load(), wrong.load(), failed.load());
+  return !wrong && !failed;
+}
+
 int usage() {
   std::println(stderr, "usage: umbrette import <table> <dir>          read its rows from stdin (see scripts/gen_tpch.sh)\n"
                        "       umbrette run <query> <dir>             run a query such as q6 with generated code\n"
@@ -651,6 +813,8 @@ int usage() {
                        "       umbrette times <dir> [runs]            time each step of the queries from stdin\n"
                        "       umbrette choices <dir> [runs]          time them with each choice of the planner, and without it\n"
                        "       umbrette prepared <dir> [runs]         time them with parameters and a cache for the code\n"
+                       "       umbrette values <dir> [runs]           time plans for some values of parameters with others\n"
+                       "       umbrette replace <dir> <dir> [seconds] run them while the tables of both take the place of each other\n"
                        "       umbrette bench <query> <dir> [runs]    measure compilation and execution\n"
                        "       umbrette scaling <query> <dir> [runs]  time it with more and more workers\n"
                        "       umbrette cold <query>                  time what happens once per process, in ns: make\n"
@@ -689,7 +853,7 @@ int main(int argc, char** argv) try {
   const std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 2) return usage();
   preferPerformanceCores();
-  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity" || args[0] == "times" || args[0] == "choices" || args[0] == "prepared") ? std::max(1, std::stoi(args[2])) : 31;
+  const int repeats = args.size() > 2 && (args[0] == "tpch" || args[0] == "selectivity" || args[0] == "times" || args[0] == "choices" || args[0] == "prepared" || args[0] == "values") ? std::max(1, std::stoi(args[2])) : 31;
   if (args[0] == "import" && args.size() == 3)
     return importAnyOf<Region, Nation, Supplier, Customer, Part, Partsupp, Orders, Lineitem>(args[1], args[2]) ? 0 : usage();
   if (args[0] == "create" && args.size() == 3) return createTable(args[1], args[2]), 0;
@@ -703,6 +867,8 @@ int main(int argc, char** argv) try {
   }
   if (args[0] == "times") return timeSql(Catalog(args[1]), readAll(std::cin), repeats), 0;
   if (args[0] == "choices") return timeChoices(Catalog(args[1]), readAll(std::cin), repeats), 0;
+  if (args[0] == "values") return timeValues(Catalog(args[1]), readAll(std::cin), repeats), 0;
+  if (args[0] == "replace" && args.size() > 2) return replaceTables(args[1], args[2], readAll(std::cin), args.size() > 3 ? std::stoi(args[3]) : 5) ? 0 : 1;
   if (args[0] == "prepared") return timePrepared(args[1], readAll(std::cin), repeats), 0;
   if (args[0] == "tpch") return benchAll(args[1], repeats), 0;
   if (args[0] == "selectivity") return selectivity(TpchFiles(args[1], q6().columns).view().lineitem, repeats), 0;

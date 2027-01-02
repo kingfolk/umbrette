@@ -2,6 +2,110 @@
 
 Reference numbers for the [measurement protocol](../ROADMAP.md#measurement-protocol), to compare later milestones with.
 
+## Other data, 2027-01-01
+
+[scripts/gen_visits.sh](../scripts/gen_visits.sh) makes the log of a shop: 2 million visits, 166,000 purchases, 200,000 visitors, 6,000 pages, 120
+countries and 80 campaigns. Keys are strings with a dictionary in each table, most columns have nulls, referrers are long, and a few visitors and pages
+have most of the rows. [scripts/visits.sql](../scripts/visits.sql) asks 60 questions, which were written before anybody tried them.
+
+### What is an error
+
+| | Before | After |
+|---|---:|---:|
+| right, in all ways of planning | 29 | 51 |
+| wrong | 0 | 0 |
+| compares strings of different dictionaries | 13 | 0 |
+| needs a function of dates, numbers or strings | 9 | 0 |
+| window functions | 3 | 3 |
+| union, full outer join, rollup, `stddev_samp`, `median`, `\|\|` | 6 | 6 |
+
+### How fast the questions are
+
+Medians in ms with one and with eight workers, without the time for the code, next to DuckDB 2.0.1 on its own file with one and eight threads. DuckDB tells its
+time in whole milliseconds and includes parsing and planning. For the 46 questions that take it 2 ms or more, it needs 8.0 times as long with one
+thread, and for the 45 with eight threads 10.7 times, as the geometric mean. The smallest factor is 1.5.
+
+| Question | Miss, us | Umbrette | DuckDB |
+|---|---:|---:|---:|
+| visits per day | 4.3 | 4.30 / 0.74 | 7 / 2 |
+| the most popular pages with their titles | 7.1 | 1.75 / 0.63 | 88 / 25 |
+| visits per continent, with different visitors | 8.4 | 24.6 / 10.9 | 79 / 25 |
+| pages that nobody has seen | 5.4 | 1.34 / 0.31 | 11 / 4 |
+| visitors who came on many days | 7.2 | 22.2 / 13.4 | 68 / 20 |
+| what each campaign sold | 10.9 | 3.47 / 1.98 | 39 / 8 |
+| visits from another country than the one of the visitor | 6.1 | 4.17 / 1.01 | 49 / 15 |
+| the best customers | 6.8 | 1.48 / 1.13 | 18 / 16 |
+| visits per hour | 3.4 | 3.40 / 0.73 | 20 / 5 |
+| visits on the last day of each visitor | 6.0 | 11.5 / 4.10 | 71 / 23 |
+| visits from Europe | 6.2 | 4.94 / 0.92 | 13 / 4 |
+| the same referrer many times | 3.9 | 16.7 / 6.44 | 200 / 65 |
+
+Over all 51, a hit takes 0.08 to 0.12 us, the same code for other tables 0.6 to 15 and 1.5 in the middle, and a miss 2.3 to 23 and 6.0 in the middle. 9 of them are
+made again for other tables, because they have so many strings that comparing these takes longer. To translate between two dictionaries takes up
+to 100 us for 6,000 strings, but only once for each pair.
+
+### Where the planner was wrong
+
+It took all values to be equally common and did not know how many are null. Now it has a sample of 1,024 rows for each column, which counts only if chance alone
+does not explain the difference to the old guess. The plans of the 22 TPC-H queries stay the same.
+
+- **Workers in each other's way.** One page has 6% of all visits, so the workers often want to add to the same entry. Medians in ms with eight workers:
+
+  | Question | Before | After | What changed |
+  |---|---:|---:|---|
+  | the most popular pages | 16.1 | 0.70 | sums of each worker, which are added up at the end |
+  | purchases per visitor | 3.9 | 1.4 to 2.0 | the same |
+  | pages that nobody has seen | 2.6 | 0.36 | a worker looks first whether the entry is there |
+  | visits on the last day of each visitor | 25.0 | 5.0 to 6.6 | a worker looks first whether the maximum changes |
+  | when visitors came first | 10.5 | 2.2 | the same |
+
+  With one worker, these plans for eight are not always better: the third question takes 1.4 instead of 0.7 ms, and the fourth 12.3 instead of 8.0. A plan
+  for one worker does without all this. To look first costs a branch, which is a loss without a common key: Q22 took 3.2 instead of 2.1 ms with one worker. So
+  the plan says where to do it.
+- **Nulls.** 95% of the visits have no campaign, and a join drops them. The planner did not know that and joined another table first, which took
+  9.8 / 2.0 ms instead of 3.3 / 0.7.
+- **Groups by a rounded number**, such as `floor(second / 3600)`, were in a hash table. The range of the result is known, so now they are in an array.
+
+After that, `build/umbrette choices` finds two questions of the 51 where another way is more than 20% and 0.1 ms faster. For the best customers, one worker and
+eight workers want different plans. First and last names of something take 0.68 instead of 0.54 ms with eight workers.
+
+### Parameters whose values make a difference
+
+[scripts/visits_values.sql](../scripts/visits_values.sql) has 9 queries with 33 sets of values, with which few or most rows pass. Each is timed with one and
+with eight workers, so there are 66 times. So many of them are more than a quarter longer than with the plan for the same values:
+
+| Plan | Times |
+|---|---:|
+| made for other values of the same query, the worst one | 33 |
+| made for any values | 14 |
+| from the cache, with expected values | 1 |
+
+Before, the cache gave the plan that it had made first, for whatever values that was. The worst case was 45 times as long. Now it made 26 plans for the 33 sets. A hit with expected values takes 0.75 us (P99 0.88), and another
+plan 10.8 (P99 16.5).
+
+### Tables that are replaced
+
+Six threads ran these 9 queries for five seconds while the six tables were replaced 1,704 times by those of another shop. Each of the 1,003,441 results has
+to be that of one shop or the other for each table, and all were. The times include waiting for a core:
+
+| What happened | Times | P50, us | P99, us |
+|---|---:|---:|---:|
+| hit | 989,889 | 1.33 | 33.4 |
+| the same code for another table | 9,093 | 4.96 | 64.5 |
+| made again for other tables | 3,839 | 20.8 | 160 |
+| another plan for other values | 590 | 16.9 | 130 |
+| miss | 30 | 22.5 | 126 |
+
+### TPC-H
+
+The times at SF1 are the same as before, with a geometric mean of 1.00 with one worker and 1.00 with eight, and so are the times to compile, with 1.01.
+
+### Correctness
+
+The 51 questions match DuckDB with 20,000 and with 2 million visits. All 22 queries match it at SF 0.01 and 1 with every parameter set, and at SF 0.01
+with zeros. 9,600 random queries match it, which now compare strings of different dictionaries and use the new functions, and 8,000 random plans match their
+interpreter. The tests pass, also with the address and thread sanitizers, and so do replaced tables.
+
 ## A limit for the search, 2027-01-01
 
 The search for the order of joins compared all pairs of sets of relations, which are 448 for a star with 8 relations and 11,264 with 12. For more than

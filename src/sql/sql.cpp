@@ -35,6 +35,9 @@ CompiledSql::CompiledSql(Compiler& compiler, const Catalog& catalog, std::string
   if (options.strategy) code->strategy = *options.strategy;
   lap(&Timings::plan);
   if (options.explanation) *options.explanation = plan::toString(plan);
+  if (options.headroom) code->expectations = Expectation::of(query); // without that, nobody asks for them
+  if (options.expected)
+    for (const Expectation& e : code->expectations) code->shares.push_back(e.share(query.expected));
 
   tables_.reserve(query.tables.size()), data_.reserve(query.tables.size());
   for (PinnedTable& t : query.tables) tables_.push_back(std::move(t));
@@ -59,15 +62,10 @@ CompiledSql::CompiledSql(Compiler& compiler, const Catalog& catalog, std::string
 }
 
 Result CompiledSql::run(std::span<const Argument> arguments, WorkerPool& pool) const {
-  if (arguments.size() != code_->parameters) throw SqlError(std::format("the query needs {} values for its parameters and not {}", code_->parameters, arguments.size()));
   std::array<std::byte, 512> buffer;
   std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size());
   std::pmr::vector<plan::ParameterValue> values(&arena);
-  values.reserve(code_->slots.size());
-  for (Slot slot : code_->slots) {
-    slot.type.names = current(slot.type.names);
-    values.push_back(valueOf(slot, *code_, arguments));
-  }
+  valuesOf(arguments, values);
   Result result = code_->plan->run(data_, values, pool);
   for (Type& t : result.types) {
     if (t.kind == Type::Kind::Count) t = typeOf<Dec<0>>();
@@ -76,6 +74,26 @@ Result CompiledSql::run(std::span<const Argument> arguments, WorkerPool& pool) c
   result.owners = code_->owners;
   for (const PinnedTable& t : tables_) result.owners.push_back(t.table());
   return result;
+}
+
+void CompiledSql::valuesOf(std::span<const Argument> arguments, std::pmr::vector<plan::ParameterValue>& values) const {
+  if (arguments.size() != code_->parameters) throw SqlError(std::format("the query needs {} values for its parameters and not {}", code_->parameters, arguments.size()));
+  values.reserve(code_->slots.size());
+  for (Slot slot : code_->slots) {
+    slot.type.names = current(slot.type.names);
+    values.push_back(valueOf(slot, *code_, arguments));
+  }
+}
+
+std::vector<double> CompiledSql::sharesFor(std::span<const Argument> arguments) const {
+  std::array<std::byte, 512> buffer;
+  std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size());
+  std::pmr::vector<plan::ParameterValue> values(&arena);
+  valuesOf(arguments, values);
+  std::vector<double> shares;
+  shares.reserve(code_->expectations.size());
+  for (const Expectation& e : code_->expectations) shares.push_back(e.share(values));
+  return shares;
 }
 
 plan::ParameterValue CompiledSql::valueOf(Slot slot, const Code& code, std::span<const Argument> arguments) {

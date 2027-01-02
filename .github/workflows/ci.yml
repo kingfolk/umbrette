@@ -29,6 +29,10 @@ jobs:
         run: brew install duckdb
       - name: Compare random queries with DuckDB
         run: scripts/check_random.py 0 100 60
+      - name: Compare questions about other data with DuckDB, and run queries while its tables are replaced
+        run: |
+          scripts/gen_visits.sh 20 && scripts/gen_visits.sh 23 && scripts/check_visits.py 20
+          build/umbrette replace data/visits20 data/visits23 5 < scripts/visits_values.sql
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB
@@ -55,6 +59,10 @@ jobs:
         run: brew install duckdb
       - name: Compare random queries with DuckDB
         run: scripts/check_random.py 100 130 40
+      - name: Compare questions about other data with DuckDB, and run queries while its tables are replaced
+        run: |
+          scripts/gen_visits.sh 20 && scripts/gen_visits.sh 23 && scripts/check_visits.py 20
+          build/umbrette replace data/visits20 data/visits23 5 < scripts/visits_values.sql
       - name: Generate TPC-H data
         run: scripts/gen_tpch.sh 0.01
       - name: Compare with DuckDB

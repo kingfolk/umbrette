@@ -2107,11 +2107,46 @@ void testLayoutErrors(Strategy strategy) {
   rejects("an atomic count in entries of 12 bytes", [](ir::Function& fn, auto v) { fn.count(fn.lookup(0, 12, v, 4), 0); });
   rejects("an atomic minimum at 2", [](ir::Function& fn, auto v) { fn.extreme(ir::Op::Min, fn.at(0, 16, v), 2, 4, v); });
   function([](ir::Function& fn, auto v) { fn.extreme(ir::Op::Min, fn.at(0, 12, v), 4, 4, v); });
+  function([](ir::Function& fn, auto v) { fn.sum(fn.own(fn.at(0, 16, v)), 8, v); });
+  rejects("sums of the worker in an entry of a hash table", [](ir::Function& fn, auto v) { fn.own(fn.lookup(0, 16, v, 4)); });
+  rejects("sums of the worker for an entry that is not there", [](ir::Function& fn, auto v) { fn.own(fn.at(0, 16, v, ir::kOptional)); });
+  rejects("a value that does not fit the field", [](ir::Function& fn, auto v) { fn.storeNew(fn.at(0, 16, v), 8, 1, fn.load(1, 4, {0, 256})); });
   const auto sums = [](uint32_t n) { return [n](ir::Function& fn, auto v) { for (uint32_t i = 0; i < n; ++i) fn.sum({ir::kFrame}, 8 * i, v); }; };
   function(sums(64));
   rejects("more sums than the head of a frame can hold", sums(65));
   function([](ir::Function& fn, auto v) { fn.element(v, 0, 64, 1 << 24), fn.element(v, 8, 64, 1 << 23); });
   rejects("arrays of more than 2 GiB", [](ir::Function& fn, auto v) { fn.element(v, 0, 64, 1 << 24), fn.element(v, 8, 64, 1 << 24); });
+}
+
+/// A store that leaves out what is there already, for fields of each size and for several workers.
+void testStoreNew(Strategy strategy, WorkerPool& pool) {
+  constexpr uint32_t kKeys = 300, kEntry = 24;
+  struct State {
+    DenseTable<std::array<uint64_t, 3>> table;
+  };
+  const NotesData data(20'000, kKeys, 211);
+  Compiler compiler;
+  for (const uint8_t bytes : {1, 2, 4, 8}) {
+    // All rows of a key have the same value, which is zero for the first one.
+    const auto code = compiler.build("notes", data.key.size(), strategy, nullptr, [&](ir::Function& fn) {
+      const auto key = fn.load(0, 4, {0, kKeys - 1});
+      const auto value = bytes == 1 ? fn.constant(200) : key;
+      fn.storeNew(fn.at(0, kEntry, key, ir::kInside), 8, bytes, value);
+    });
+    State state;
+    state.table.reserve(kKeys - 1);
+    const void* const columns[]{data.key.data()};
+    check(code.run(columns, data.key.size(), memoryOf(state), pool) == Status::Ok, "the values are stored");
+    std::vector<bool> seen(kKeys);
+    for (const uint32_t k : data.key) seen[k] = true;
+    size_t wrong = 0;
+    for (uint32_t k = 0; k < kKeys; ++k) {
+      const auto& entry = state.table[k];
+      const uint64_t want = !seen[k] ? 0 : bytes == 1 ? 200 : k;
+      wrong += entry[0] != 0 || entry[1] != want || entry[2] != 0;
+    }
+    check(wrong == 0, std::format("{} entries are wrong with {} bytes", wrong, bytes));
+  }
 }
 
 /// Aggregates that a pipeline updates in any order and several times. Everything arrives in the state once, and
@@ -2405,6 +2440,7 @@ void testEngine(WorkerPool& pool) {
     testTinyTpch(s, pool);
     testLayoutCode(s);
     testLayoutErrors(s);
+    testStoreNew(s, pool);
     testMerges(s, pool);
     testBatch(s);
     testAssumptions(s);

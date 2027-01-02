@@ -15,10 +15,14 @@
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -72,7 +76,25 @@ enum class UnaryOp : uint8_t {
   ToDouble, // of a decimal or a count
   Rescale,  // a decimal with `amount` more digits behind the point, or a count as a decimal
   Year,     // of a date, as a decimal
+  Days,     // of a date, as a decimal: how many there are from 1992-01-01 to it
+  Floor,    // of a double: the largest whole number that is not above it, as a decimal
+  Ceiling,  // the smallest one that is not below it
+  Round,    // of a double: the nearest decimal with `amount` digits behind the point, away from zero if there are two
 };
+/// Between which all values of a double lie for sure. They are slightly further apart than computing with doubles says.
+struct Reals {
+  double lo = -std::numeric_limits<double>::infinity(), hi = std::numeric_limits<double>::infinity();
+  bool isKnown() const { return std::isfinite(lo) && std::isfinite(hi); }
+  bool canBeZero() const { return lo <= 0 && hi >= 0; }
+};
+/// Of decimals with these extremes as they are kept.
+Reals realsOf(double lo, double hi, uint32_t scale);
+/// Of what Add, Sub, Mul or Div makes of two doubles.
+Reals realsOf(BinaryOp op, const Reals& a, const Reals& b);
+Reals bothOf(const Reals& a, const Reals& b);
+/// The extremes of Floor, Ceiling or Round, and zero in between. Nothing if they are not known.
+std::optional<std::pair<int64_t, int64_t>> wholesOf(UnaryOp op, const Reals& a, uint32_t amount);
+
 struct Unary {
   UnaryOp op;
   ExprId a;
@@ -93,6 +115,20 @@ struct Mapped {
   bool operator==(const Mapped& o) const {
     return value == o.value && first == o.first && bytes.first == o.bytes.first && bytes.count == o.bytes.count && type == o.type;
   }
+};
+/// Other values for those from `first` on, in a table that has to exist as long as the code: numbers[value - first + 1] + base.
+struct Translation {
+  int64_t first;
+  std::span<const uint32_t> numbers; // numbers[0] is for null, where any number will do
+  uint32_t largest;                  // that there can be
+  int64_t base = 0;
+};
+/// What a value becomes, as one of this type. There has to be a number for every value that is possible.
+struct Translated {
+  ExprId value;
+  const Translation* by; // which is only needed until the plan is compiled
+  Type type;
+  bool operator==(const Translated&) const = default;
 };
 /// Whether the string matches. Only for a text column of the table that the pipeline scans.
 struct TextTest {
@@ -115,7 +151,7 @@ struct Parameter {
   bool nullable = false;
   bool operator==(const Parameter&) const = default;
 };
-using Expr = std::variant<Constant, ColumnRef, Binary, Unary, Case, Mapped, TextTest, Scalar, Parameter>;
+using Expr = std::variant<Constant, ColumnRef, Binary, Unary, Case, Mapped, TextTest, Scalar, Parameter, Translated>;
 /// What a Parameter stands for in one execution.
 struct ParameterValue {
   int64_t value = 0; // of a double its bits
@@ -194,6 +230,7 @@ struct HashBuild {
   List<ExprId> keys;
   Duplicates duplicates = Duplicates::Refuse;
   Placement placement = Placement::Hashed;
+  bool readFirst = false; // for Duplicates::Drop in a Direct table, see GroupJoin
 };
 enum class Join : uint8_t {
   Inner, // a row for each entry with these keys
@@ -226,6 +263,7 @@ struct Aggregate {
   NodeId input;
   List<ExprId> keys;
   Grouping grouping = Grouping::Array;
+  bool readFirst = false; // for Grouping::Shared, see GroupJoin
 };
 /// Keeps its Computed columns of all rows.
 struct Collect {
@@ -236,6 +274,13 @@ struct Collect {
 struct GroupJoin {
   NodeId input, build;
   List<ExprId> keys;
+  /// Each worker adds up in arrays of its own, which are added to the entries at the end, like with Grouping::Local. Only
+  /// for entries in a Direct table, and only the first counts and sums of numbers that are never negative; all others go to
+  /// the entry at once. Better if there are many rows for an entry, or for some of them.
+  bool own = false;
+  /// Rows look at a minimum or a maximum before they change it, and most find that they need not. Better if many rows have the
+  /// same key, as workers can read a field at the same time but have to wait for each other to write it. Else the branch costs more.
+  bool readFirst = false;
 };
 struct SortKey {
   ColumnId column;
@@ -332,6 +377,10 @@ public:
   Value toDouble() const { return with(UnaryOp::ToDouble); }
   Value rescale(uint32_t digits) const { return with(UnaryOp::Rescale, digits); }
   Value year() const { return with(UnaryOp::Year); }
+  Value days() const { return with(UnaryOp::Days); }
+  Value floor() const { return with(UnaryOp::Floor); }
+  Value ceiling() const { return with(UnaryOp::Ceiling); }
+  Value round(uint32_t digits) const { return with(UnaryOp::Round, digits); }
   Value choose(Value then, Value otherwise) const { return {plan_, plan_->add(Expr(Case{id_, then.id_, otherwise.id_}))}; }
   friend Value operator<(Value a, Value b) { return a.with(BinaryOp::Less, b); }
   friend Value operator<=(Value a, Value b) { return a.with(BinaryOp::LessEqual, b); }

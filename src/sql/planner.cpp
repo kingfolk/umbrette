@@ -24,6 +24,9 @@ constexpr double kMost = .9;            // of the rows
 constexpr double kMisprediction = 5;    // nanoseconds
 constexpr double kSmallTable = 1 << 18; // bytes, which fit a cache in any case
 constexpr double kRowsToAddUp = 4;       // for each possible group, if workers have arrays of their own, which are added up
+constexpr double kContention = 50;       // nanoseconds until the next worker can add to the same entry, if all want to
+constexpr double kToReadFirst = .8;      // nanoseconds for a branch on whether a row changes what its entry has
+constexpr double kToAddUp = .07;         // nanoseconds for a byte in the arrays of workers, which are cleared and added up by all of them
 constexpr double kFewerRows = 10;        // how many times as many rows a subquery reads as there are keys, to make only the groups for these
 constexpr double kMostEmpty = 2;        // how many times as large as a hash table an array with all possible groups may be
 constexpr double kGroupsOfWorker = 1 << 17; // that it finds in a hash table, see RowStore
@@ -144,6 +147,7 @@ private:
     case Kind::Binary: return e->binary < BinaryOp::And && (isStrict(e->a) || isStrict(e->b));
     case Kind::Unary: return e->unary != UnaryOp::IsNull && isStrict(e->a);
     case Kind::Map:
+    case Kind::Translated:
     case Kind::Test: return isStrict(e->a);
     case Kind::Aggregate: return e->function != Function::Count && e->function != Function::CountRows;
     default: return false;
@@ -218,6 +222,10 @@ private:
         if (known == e) return plan_.add(Expr(Mapped{a, e->value, bytes, e->type}));
       lists_.push_back({e, plan_.list(e->bytes)});
       return plan_.add(Expr(Mapped{a, e->value, lists_.back().second, e->type}));
+    }
+    case Kind::Translated: {
+      const ExprId a = f(e->a);
+      return plan_.add(Expr(plan::Translated{a, e->translation, e->type}));
     }
     case Kind::Test: {
       const ExprId a = f(e->a);
@@ -385,14 +393,34 @@ private:
     const Relation& r = *q_.relations[key->relation];
     return !r.block && q_.tables[r.table].table()->isClustered(key->column);
   }
+  /// The share of the rows that have the most common key, as far as it is known. With filters it may be another one.
+  double mostCommon(const Ex* key, bool orNull) const {
+    while (key->kind == Kind::Translated || key->kind == Kind::Map) key = key->a;
+    const ColumnSample* const sample = sampleOf(key);
+    return !sample ? 0 : orNull ? std::max(sample->mostCommon, sample->share(sample->nulls)) : sample->mostCommon;
+  }
+  /// Nanoseconds that workers wait for each other if they add all rows to groups that they share.
+  double contention(double rows, double mostCommon) const { return options_.workers > 1 ? rows * mostCommon * kContention : 0; }
+  double mostCommon(std::span<const Ex* const> keys, bool orNull) const {
+    double all = 1;
+    for (const Ex* k : keys) all *= mostCommon(k, orNull);
+    return all;
+  }
+  /// Whether they better look first if there is something to change.
+  bool readsFirst(double mostCommon) const { return contention(1, mostCommon) > kToReadFirst; }
   /// A table with the rows of a pipeline, in which `probes` rows of another one look for their keys.
   NodeId addTable(const Pipe& rows, std::span<const ExprId> keys, std::span<const KeyPair> pairs, Duplicates duplicates, const Pipe& prober, double probes, bool hasGroups = false) {
     const NodeId build = plan_.add(HashBuild{rows.node, plan_.list(keys), duplicates});
     double combinations = 1, partners = rows.rows;
-    for (const KeyPair& k : pairs) combinations *= valuesOf(k.build), partners /= distinct(k.probe, k.build);
+    for (const KeyPair& k : pairs) combinations *= valuesOf(k.build), partners *= equality(k.probe, k.build);
     const bool single = pairs.size() == 1;
+    double common = hasGroups, filled = duplicates == Duplicates::Drop;
+    for (const KeyPair& k : pairs) {
+      if (hasGroups) common *= mostCommon(k.probe, false);
+      if (filled > 0) filled *= mostCommon(k.build, false);
+    }
     tables_.push_back({build, {.rows = std::max(rows.rows, 1.0), .combinations = combinations, .bytes = hasGroups ? 16.0 : 0.0, .probes = probes, .found = probes * std::min(partners, 1.0),
-                               .filledInOrder = single && isInOrder(pairs[0].build, readBy(rows)), .probedInOrder = single && isInOrder(pairs[0].probe, readBy(prober))}, pairs.empty() ? 0 : pairs[0].build->uses});
+                               .filledInOrder = single && isInOrder(pairs[0].build, readBy(rows)), .probedInOrder = single && isInOrder(pairs[0].probe, readBy(prober)), .mostCommon = common, .mostFilled = filled}, pairs.empty() ? 0 : pairs[0].build->uses});
     return build;
   }
   /// A column that the entries of a table keep.
@@ -418,6 +446,8 @@ private:
     double bytes;              // of what an entry keeps
     double probes, found;      // how many of them have a partner
     bool filledInOrder = false, probedInOrder = false; // by key, more or less
+    double mostCommon = 0;     // share of the probes with the most common key, if they add to groups
+    double mostFilled = 0;     // share of the rows with the most common key, if only one of them stays
     double direct() const { return combinations * std::max(bytes, 1.0); }
     double buckets() const { return std::exp2(std::ceil(std::log2(std::max(rows, 1.0))) + 1) * 8; }
     double entries() const { return rows * (16 + bytes); }
@@ -455,14 +485,28 @@ private:
   void placeTables() {
     for (const Table& t : tables_) {
       auto& build = std::get<HashBuild>(plan_.nodes[t.build.index]);
+      if (readsFirst(t.size.mostCommon))
+        for (plan::Node& n : plan_.nodes)
+          if (auto* join = std::get_if<GroupJoin>(&n); join && join->build == t.build) join->readFirst = true;
       if (build.duplicates == Duplicates::Keep || !canBeDirect(t.size)) continue;
       const bool places = isBetterDirect(t.size);
       if (places) build.placement = Placement::Direct;
+      if (places) build.readFirst = readsFirst(t.size.mostFilled);
+      if (places) placeSums(t.build, t.size);
       if (options_.notes) {
         const auto r = t.relations ? q_.relations[static_cast<size_t>(std::countr_zero(t.relations))] : nullptr;
         note("table of {}: {}, about {:.0f} rows for {:.0f} keys and {:.0f} probes; direct {:.0f} KB and {:.0f} us, hashed {:.0f} KB and {:.0f} us", r ? nameOf(*r) : "one key", places ? "direct" : "hashed", t.size.rows, t.size.combinations, t.size.probes, t.size.direct() / 1024, costOfDirect(t.size) / 1e3, (t.size.buckets() + t.size.entries()) / 1024, costOfHashed(t.size) / 1e3);
       }
     }
+  }
+
+  /// Decides whether workers that aggregate into the entries of a direct table have sums of their own.
+  void placeSums(NodeId build, const TableSize& t) {
+    const double arrays = t.combinations * 8 * 4 * std::max(options_.workers, 1u); // bytes, if there are as many as possible
+    if (options_.own == Use::Never || arrays > static_cast<double>(memoryLimit()) / 8) return;
+    if (options_.own != Use::IfPossible && t.found < t.combinations * kRowsToAddUp && contention(t.found, t.mostCommon) < arrays / 4 * kToAddUp) return;
+    for (plan::Node& n : plan_.nodes)
+      if (auto* join = std::get_if<GroupJoin>(&n); join && join->build == build) join->own = true;
   }
 
   List<ExprId> valuesOf(Pipe& p, std::span<const Ex* const> all) {
@@ -596,19 +640,54 @@ private:
     if (isUniqueColumn(b)) return distinct(b);
     return std::max(distinct(a), distinct(b));
   }
+  /// The share of the rows that have a value, as the key of a join needs one. If the query has a condition for it, that
+  /// counts the nulls already.
+  double notNull(const Ex* e) const {
+    while (e->a && (e->kind == Kind::Translated || e->kind == Kind::Map || (e->kind == Kind::Unary && e->unary != UnaryOp::IsNull))) e = e->a;
+    const ColumnSample* const sample = e->nullable ? sampleOf(e) : nullptr;
+    if (!sample || !sample->nulls) return 1;
+    for (const Ex* x : q_.expressions.all())
+      if ((x->kind == Kind::Unary && x->unary == UnaryOp::IsNull && x->a == e) || (x->kind == Kind::Map && x->a == e && x->type.kind == TypeKind::Bool) || (x->kind == Kind::Binary && x->binary >= BinaryOp::Less && ((x->a == e && isFixed(x->b)) || (x->b == e && isFixed(x->a))))) return 1;
+    return std::max(1 - sample->share(sample->nulls), 1e-3);
+  }
+  /// How many of all pairs of rows have the same value in both columns.
+  double equality(const Ex* a, const Ex* b) { return notNull(a) * notNull(b) / distinct(a, b); }
   bool isUniqueColumn(const Ex* e) const {
     if (e->kind != Kind::Column || e->column == Ex::kFound) return false;
     const Relation& r = *q_.relations[e->relation];
     return !r.block && q_.tables[r.table].table()->schema().columns[e->column].unique;
   }
+  const ColumnSample* sampleOf(const Ex* e) const { return q_.sampleOf(e).get(); }
+  /// The value of a constant or of a parameter, as far as it is known.
+  std::optional<int64_t> valueOf(const Ex* fixed) const {
+    if (fixed->kind == Kind::Constant) return fixed->isNull ? std::nullopt : std::optional(fixed->value);
+    if (q_.expected.empty() || q_.expected[fixed->column].null) return std::nullopt;
+    return q_.expected[fixed->column].value;
+  }
+  double selectivityOfEqual(const Ex* a, const Ex* b) {
+    const double usual = 1 / distinct(a, b);
+    if (isDouble(a) || (!isFixed(a) && !isFixed(b))) return usual;
+    const ColumnSample* const sample = sampleOf(isFixed(a) ? b : a);
+    const auto value = valueOf(isFixed(a) ? a : b);
+    return sample && value ? sample->share(sample->below(*value, true) - sample->below(*value, false), usual) : usual;
+  }
+
   double selectivity(const Ex* e) {
     switch (e->kind) {
     case Kind::Constant: return e->isNull || !e->value ? 0 : 1;
     case Kind::Unary:
       if (e->unary == UnaryOp::Not) return 1 - selectivity(e->a);
-      return e->unary == UnaryOp::IsNull ? .05 : .3;
+      if (e->unary != UnaryOp::IsNull) return .3;
+      if (const ColumnSample* const sample = sampleOf(e->a); sample && q_.relations[e->a->relation]->join != Join::Outer) return sample->share(sample->nulls);
+      return .05; // for example because there is no partner
     case Kind::Map: {
       size_t ones = 0;
+      if (const ColumnSample* const sample = sampleOf(e->a); sample && sample->values.size() >= 64) { // some of them are enough
+        size_t n = 0;
+        for (size_t i = 0; i < sample->values.size(); i += 4, ++n)
+          if (const __int128 at = __int128{sample->base} + sample->values[i] - e->value; i >= sample->nulls && at >= 0 && at < static_cast<__int128>(e->bytes.size())) ones += e->bytes[static_cast<size_t>(at)] != 0;
+        return std::max(static_cast<double>(ones), .5) / static_cast<double>(n);
+      }
       for (uint8_t b : e->bytes) ones += b != 0;
       return static_cast<double>(ones) / static_cast<double>(e->bytes.size());
     }
@@ -620,8 +699,8 @@ private:
     switch (e->binary) {
     case BinaryOp::And: return selectivity(a) * selectivity(b);
     case BinaryOp::Or: return 1 - (1 - selectivity(a)) * (1 - selectivity(b));
-    case BinaryOp::Equal: return 1 / distinct(a, b);
-    case BinaryOp::NotEqual: return 1 - 1 / distinct(a, b);
+    case BinaryOp::Equal: return selectivityOfEqual(a, b);
+    case BinaryOp::NotEqual: return 1 - selectivityOfEqual(a, b);
     default: break;
     }
     if (isDouble(a) || (!isFixed(a) && !isFixed(b))) return .4;
@@ -641,7 +720,11 @@ private:
     const double width = static_cast<double>(v->hi) - static_cast<double>(v->lo) + 1;
     double below = (static_cast<double>(bound) - static_cast<double>(v->lo) + ((e->binary == BinaryOp::LessEqual) == (k == b))) / width;
     below = std::clamp(below, 0.0, 1.0);
-    return k == b ? below : 1 - below;
+    const double passes = k == b ? below : 1 - below;
+    const ColumnSample* const sample = sampleOf(v);
+    if (!sample) return passes;
+    const size_t less = sample->below(bound, (e->binary == BinaryOp::LessEqual) == (k == b)), n = k == b ? less : sample->count() - less;
+    return sample->share(n, passes * (1 - sample->share(sample->nulls)));
   }
   /// Of all these at once. Two bounds of one value are an interval.
   double selectivity(std::span<const Ex* const> conditions, double perGroup) {
@@ -658,8 +741,9 @@ private:
         for (size_t j = 0; j < i && !paired; ++j)
           if (boundedBy(conditions[j]) == v && (conditions[j]->a == v) != (e->a == v)) {
             const double other = selectivity(conditions[j]);
+            const ColumnSample* const sample = sampleOf(v);
             const bool unknown = q_.expected.empty() && (hasParameter(e) || hasParameter(conditions[j]));
-            if (other > 0) all = all / other * (unknown ? kUnknownInterval : std::max(s + other - 1, 1 / std::max(distinct(v), 1e3))), paired = true;
+            if (other > 0) all = all / other * (unknown ? kUnknownInterval : std::max(s + other - 1 + (sample ? sample->share(sample->nulls) : 0), 1 / std::max(distinct(v), 1e3))), paired = true;
           }
       if (!paired) all *= s;
     }
@@ -731,7 +815,7 @@ private:
       if (!((e.ra == x && e.rb == y) || (e.ra == y && e.rb == x))) continue;
       const uint64_t bit = e.equal ? uint64_t{1} << (e.equal & 63) : 0;
       if (before & bit) isKnown = true;
-      else all /= distinct(e.a, e.b), counted |= bit;
+      else all *= equality(e.a, e.b), counted |= bit;
     }
     if (isKnown) return all;
     // Keys of several columns are not independent.
@@ -1267,7 +1351,7 @@ private:
     else for (const Relation* x : r.block->relations) rows = std::min(rows, rowsIn(*x));
     double partners = rows * selectivity(on.inside);
     if (r.block) partners *= selectivity(r.block->having, rowsIn(r) / groupsOf(r.block->keys, rowsIn(r)));
-    for (const KeyPair& k : on.pairs) partners /= r.block ? distinct(k.probe) : distinct(k.probe, k.build);
+    for (const KeyPair& k : on.pairs) partners *= r.block ? notNull(k.probe) / distinct(k.probe) : equality(k.probe, k.build);
     return partners < .5;
   }
   /// How many rows a relation has before anything is filtered, or the largest one in its block.
@@ -1385,7 +1469,7 @@ private:
     const double before = rows;
     TableSize t{.rows = std::max(wanted.rows, 1.0), .combinations = 1, .bytes = 16, .probes = 0, .found = 0};
     double partners = wanted.rows;
-    for (const KeyPair& k : pairs) t.combinations *= valuesOf(k.build), partners /= distinct(k.probe, k.build);
+    for (const KeyPair& k : pairs) t.combinations *= valuesOf(k.build), partners *= equality(k.probe, k.build);
     partners = std::min(partners, 1.0);
     const auto look = [&](double probes, double share) { return t.probes = probes, t.found = probes * share, costOf(t, true); };
     e.rows = rows = before * partners;
@@ -1416,7 +1500,7 @@ private:
   }
   /// How many of `rows` are left after a join with so many.
   double rowsAfter(double rows, double partners, const Relation& r, const std::pmr::vector<KeyPair>& pairs) {
-    for (const KeyPair& k : pairs) partners /= distinct(k.probe, k.build); // for a row
+    for (const KeyPair& k : pairs) partners *= equality(k.probe, k.build); // for a row
     const double found = std::clamp(partners, 0.01, 1.0);
     if (r.join == Join::Semi) return rows * found;
     if (r.join == Join::Anti) return rows * std::max(1 - found, .1);
@@ -1430,7 +1514,7 @@ private:
 
   /// A semi join the other way around: the rows of `p` are the table, and `b` marks those that it finds.
   void keepFound(Pipe& p, Pipe& b, const std::pmr::vector<KeyPair>& pairs) {
-    Pipe* before = newPipe(p);
+    Pipe* before = p.multiplies ? materialize(*newPipe(p)) : newPipe(p);
     std::pmr::vector<ExprId> mine(arena_), theirs(arena_);
     for (const KeyPair& k : pairs) mine.push_back(value(*before, k.probe)), theirs.push_back(value(b, k.build));
     const NodeId build = addTable(*before, mine, swapped(pairs), Duplicates::Refuse, b, b.rows, true);
@@ -1524,7 +1608,7 @@ private:
       groups = newPipe();
       groups->rows = groupsOf(keys, b.rows);
       const Grouping grouping = chooseGrouping(b, keys, aggregates, groups->rows);
-      groups->node = plan_.add(Aggregate{b.node, valuesOf(b, keys), grouping});
+      groups->node = plan_.add(Aggregate{b.node, valuesOf(b, keys), grouping, grouping == Grouping::Shared && readsFirst(mostCommon(keys, true))});
       if (isDirect(grouping)) groups->groups = groups->node;
       note("{}: the smallest and the largest value for each key {}, about {:.0f}", nameOf(r), nameOf(grouping), groups->rows);
       groups->sources.push_back({.kind = Source::Kind::Groups, .relations = r.bit(), .node = groups->node, .inner = &b, .keys = keep(keys)});
@@ -1577,6 +1661,7 @@ private:
       const bool counts = a->function == Function::Count || a->function == Function::CountRows;
       const bool adds = a->function == Function::Sum || a->function == Function::Average;
       if (a->a) states += !counts + ((counts || adds) && a->a->nullable); // and how many are not null
+      else states += second; // the sum of all rows, apart from how many first groups there are
       if (second && !a->distinct) canBeLocal &= counts && most * most < 0x1p62; // it adds up what the first groups have
       if (counts) continue;
       canBeShared &= canBeKey(a->a) && a->a->type.kind != TypeKind::Bool;
@@ -1589,7 +1674,8 @@ private:
     if (isCounted) combinations = std::min(combinations, most);
     const double shared = combinations * bytes, hashed = groups * (bytes + 32);
     if (shared * (isCounted ? workers : 1) > limit || combinations > 0x1p31) return inHashTable(input, keys, groups);
-    bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp) && shared * workers <= limit));
+    const double waiting = contention(input.rows, mostCommon(keys, true));
+    bool local = canBeLocal && states <= 4 && (isCounted || ((options_.own == Use::IfPossible || input.rows >= combinations * kRowsToAddUp || waiting > shared * workers * kToAddUp) && shared * workers <= limit));
     if (local) {
       for (const Ex* a : aggregates) states += a->a && !a->a->nullable && canBeNull(input, a->a);
       local = states <= 4;
@@ -1732,7 +1818,7 @@ private:
     }
     groups->rows = groupsOf(keys, p->rows), groups->perGroup = p->rows / groups->rows;
     const Grouping grouping = dropped ? inHashTable(*p, keys, groups->rows) : chooseGrouping(*p, keys, aggregates, groups->rows, different != nullptr);
-    groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), grouping});
+    groups->node = plan_.add(Aggregate{p->node, valuesOf(*p, keys), grouping, grouping == Grouping::Shared && readsFirst(mostCommon(keys, true))});
     if (isDirect(grouping)) groups->groups = groups->node;
     groups->sources.push_back({.kind = Source::Kind::Groups, .relations = p->relations(), .node = groups->node, .inner = p, .keys = keep(keys), .determined = determined, .second = different != nullptr});
     if (!keys.empty()) note("groups: {}, about {:.0f}{}", nameOf(grouping), groups->rows, dropped ? ", without keys that follow from others" : "");

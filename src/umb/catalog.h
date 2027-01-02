@@ -46,6 +46,49 @@ struct LoadedColumn {
   const Dictionary* names = nullptr; // if the type is a dictionary
   std::vector<std::shared_ptr<const void>> owners; // of the data and the names
 };
+/// What the strings of a dictionary become, for columns with positions in it.
+struct NewStrings {
+  std::vector<uint32_t> numbers;        // one for null, which means nothing, and one for each string
+  uint32_t largest = 0;                 // that there can be
+  std::shared_ptr<const Strings> names; // if the numbers are positions in it
+};
+/// Which of these it is.
+struct StringChange {
+  enum class Kind : uint8_t {
+    Same,   // the position of the same string in `to`, or that behind the last one
+    Before, // how many strings in `to` are less
+    After,  // how many in `to` are less or the same
+    Length, // in characters
+    Lower,  // throws std::runtime_error if there are characters apart from ASCII
+    Upper,
+    Part, // `length` characters from position `from` on
+  };
+  Kind kind;
+  const Dictionary* to = nullptr;
+  uint32_t from = 0, length = 0;
+  bool operator==(const StringChange&) const = default;
+};
+NewStrings changed(const Dictionary& names, const StringChange& change);
+
+/// What a column has in kRows of its rows, or in all if there are not more.
+struct ColumnSample {
+  static constexpr uint32_t kRows = 1024;
+  std::vector<uint64_t> values; // as the column keeps them, sorted. Nulls are zeros, so they come first. For a text there are only ones, and zeros for nulls
+  int64_t base = 0;             // of the column
+  size_t nulls = 0;
+  uint32_t different = 0, single = 0; // values apart from null, and how many of them are there only once
+  double mostCommon = 0;              // the share of the most common value apart from null, or zero if none stands out
+  bool isAll = false;
+
+  double share(size_t n) const { return static_cast<double>(n) / static_cast<double>(values.size()); }
+  /// The share of all rows that pass a condition if `n` of these do, and `usual` is the share without skew. Both agree if
+  /// the difference can be chance, and then the latter says more.
+  double share(size_t n, double usual) const;
+  /// How many values there are that are less, or also those that are the same. Without nulls.
+  size_t below(int64_t v, bool orSame) const;
+  size_t count() const { return values.size() - nulls; }
+};
+
 /// A column that is made or mapped when it is needed.
 struct ColumnSource {
   std::string name;    // empty if it only belongs to another column
@@ -77,6 +120,9 @@ public:
   /// 0. They are in a dictionary. The first call makes it, which takes time. Throws std::runtime_error if that is not
   /// possible, also if there are too many such columns already.
   uint32_t part(uint32_t text, uint32_t from, uint32_t length) const;
+  /// The same as `changed` for a dictionary of this table. It is only made once, as long as `other` exists, which is the
+  /// table that change.to belongs to.
+  std::shared_ptr<const NewStrings> changed(const Dictionary& names, const StringChange& change, const std::shared_ptr<const Table>& other = nullptr) const;
   std::span<const std::vector<uint32_t>> uniques() const { return uniques_; }
   /// The column here that is made in the same way as one of another table: the one with the same name, or if that has no
   /// name, what belongs to the one with the same name. Can take time, like `part`.
@@ -85,12 +131,14 @@ public:
   /// The column as it is in memory. Loads it if nobody has needed it before, also while other threads do so. Throws
   /// std::runtime_error if its values are not what the schema says. The schema of a column is complete only afterwards.
   const void* load(uint32_t column) const;
-  /// About how many different values the column has: probably not much less if they have more than a byte, and else probably
-  /// only some rare ones more.
+  /// About how many different values the column has. If a sample has most of them several times, there are probably only some
+  /// rare ones more, and else probably not much less.
   uint64_t distinct(uint32_t column) const;
   /// Whether neighboring rows mostly have values that are close to each other, such as in a table that is sorted by them.
   /// Looks only at some rows.
   bool isClustered(uint32_t column) const;
+  /// Null for doubles and if there are no rows. The first call makes it.
+  const std::shared_ptr<const ColumnSample>& sample(uint32_t column) const;
 
 private:
   struct Column {
@@ -98,7 +146,8 @@ private:
     std::once_flag once;
     LoadedColumn loaded;
     std::atomic<uint8_t> clustered = 0; // 1 if not, 2 if so, and 0 if nobody has asked yet
-    std::atomic<uint16_t> distinct = 0; // if it has bytes and somebody has asked
+    std::once_flag sampled;
+    std::shared_ptr<const ColumnSample> sample;
   };
   static uint64_t nextVersion();
   /// Positions of the texts that f makes of those in a column, in a dictionary of all of them.
@@ -119,6 +168,14 @@ private:
   uint32_t firstPart_ = 0; // the column of parts_[0]
   mutable std::mutex partsMutex_;
   mutable std::vector<Part> parts_;
+  struct Change {
+    const Dictionary* names;
+    StringChange change;
+    std::weak_ptr<const Table> other;
+    std::shared_ptr<const NewStrings> strings;
+  };
+  mutable std::mutex changesMutex_;
+  mutable std::vector<Change> changes_;
   mutable std::vector<ColumnSchema> schemas_;
   const std::shared_ptr<TableSchema> schema_ = std::make_shared<TableSchema>();
   const std::vector<std::vector<uint32_t>> uniques_;

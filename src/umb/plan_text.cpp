@@ -16,6 +16,8 @@ struct Overloaded : F... {
   using F::operator()...;
 };
 
+constexpr const char* kReadFirst = ", read before written";
+
 class Writer {
 public:
   explicit Writer(const Plan& plan) : plan_(plan) {}
@@ -31,7 +33,7 @@ public:
           constexpr std::array kDuplicates{"", ", with duplicates", ", without duplicates"};
           if (std::ranges::contains(tables_, id)) return line(depth, "the same table by " + exprs(n.keys)), std::array<NodeId, 2>{};
           tables_.push_back(id);
-          return line(depth, (n.placement == Placement::Direct ? "direct table by " : "table by ") + exprs(n.keys) + kDuplicates[static_cast<size_t>(n.duplicates)], id), std::array{n.input, NodeId{}};
+          return line(depth, (n.placement == Placement::Direct ? "direct table by " : "table by ") + exprs(n.keys) + kDuplicates[static_cast<size_t>(n.duplicates)] + (n.readFirst ? kReadFirst : ""), id), std::array{n.input, NodeId{}};
         },
         [&](const HashProbe& n) {
           constexpr std::array kJoins{"join", "semi join", "anti join", "outer join", "mark join"};
@@ -39,10 +41,10 @@ public:
         },
         [&](const Aggregate& n) {
           constexpr std::array kGroupings{"group", "hash group", "partitioned group", "shared group", "local group"};
-          return line(depth, n.keys.count ? std::format("{} by {}", kGroupings[static_cast<size_t>(n.grouping)], exprs(n.keys)) : "aggregate", id), std::array{n.input, NodeId{}};
+          return line(depth, n.keys.count ? std::format("{} by {}", kGroupings[static_cast<size_t>(n.grouping)], exprs(n.keys)) + (n.readFirst ? kReadFirst : "") : "aggregate", id), std::array{n.input, NodeId{}};
         },
         [&](const Collect& n) { return line(depth, "collect", id), std::array{n.input, NodeId{}}; },
-        [&](const GroupJoin& n) { return line(depth, "group join on " + exprs(n.keys), id), std::array{n.build, n.input}; },
+        [&](const GroupJoin& n) { return line(depth, std::string("group join on ") + exprs(n.keys) + (n.own ? ", own sums" : "") + (n.readFirst ? kReadFirst : ""), id), std::array{n.build, n.input}; },
         [&](const TopK& n) {
           std::string text = n.limit == TopK::kAll ? "sort by " : std::format("first {} by ", n.limit);
           for (uint32_t i = 0; i < n.order.count; ++i) {
@@ -77,6 +79,10 @@ public:
           case UnaryOp::ToDouble: return std::format("double({})", expr(u.a));
           case UnaryOp::Rescale: return std::format("rescale({}, {})", expr(u.a), u.amount);
           case UnaryOp::Year: return std::format("year({})", expr(u.a));
+          case UnaryOp::Days: return std::format("days({})", expr(u.a));
+          case UnaryOp::Floor: return std::format("floor({})", expr(u.a));
+          case UnaryOp::Ceiling: return std::format("ceiling({})", expr(u.a));
+          case UnaryOp::Round: return std::format("round({}, {})", expr(u.a), u.amount);
           }
           std::unreachable();
         },
@@ -85,6 +91,11 @@ public:
           std::string values;
           for (uint32_t i = 0; i < std::min(m.bytes.count, 20u); ++i) values += std::format("{}{}", i ? " " : "", plan_.bytes[m.bytes.first + i]);
           return std::format("map({}, {}: {}{})", expr(m.value), m.first, values, m.bytes.count > 20 ? " ..." : "");
+        },
+        [&](const Translated& t) {
+          std::string values;
+          for (size_t i = 1; i < std::min<size_t>(t.by->numbers.size(), 9); ++i) values += std::format("{}{}", i > 1 ? " " : "", t.by->base + t.by->numbers[i]);
+          return std::format("translated({}, {}: {}{})", expr(t.value), t.by->first, values, t.by->numbers.size() > 9 ? " ..." : "");
         },
         [&](const TextTest& t) {
           constexpr std::array kTests{"like", "<", "<="};
